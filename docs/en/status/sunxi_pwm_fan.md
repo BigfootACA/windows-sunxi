@@ -10,7 +10,7 @@
 | **Hardware ID / Binding** | `ACPI\RADXA511` |
 | **Windows Setup Class** | System (`{4d36e97d-e325-11ce-bfc1-08002be10318}`) |
 | **Driver Model** | KMDF active cooling client (controls fan duty cycle via `sunxi_pwm`) |
-| **Verification** | Radxa Cubie A7Z (board-verified) |
+| **Verification** | Radxa Cubie A7Z & CM-A7 (board-verified) |
 
 Legend: ✅ Board-verified · 🟡 Build-only / Partial · 🚧 In progress · ⏳ Planned · ⏸️ Paused
 
@@ -18,7 +18,7 @@ Legend: ✅ Board-verified · 🟡 Build-only / Partial · 🚧 In progress · �
 
 | Feature | Status | Notes |
 |---|---|---|
-| Thermal-Driven PWM Fan Speed Control | ✅ | Works cleanly with `sunxi_pwm` and `sunxi_thermal_sensor` on A7Z |
+| Thermal-Driven PWM Fan Speed Control | ✅ | Dynamically parses `_DSD` `pwms` / `cooling-levels`; works cleanly with `sunxi_pwm` and `sunxi_thermal_sensor` on A7Z & CM-A7 |
 
 ## Known Limitations & Notes
 

@@ -5,13 +5,14 @@
 #include <poclass.h>
 #include <ntstrsafe.h>
 
-static NTSTATUS IntegerAt(SUNXI_ARG package, ULONG index, ULONG expected)
+static NTSTATUS ReadUlongAt(SUNXI_ARG package, ULONG index, PULONG out)
 {
     SUNXI_ARG item;
     ULONGLONG value = 0;
     NTSTATUS status = SunxiElement(package, index, &item);
     if (NT_SUCCESS(status)) status = SunxiInteger(item, &value);
-    if (NT_SUCCESS(status) && value != expected) status = STATUS_ACPI_INVALID_DATA;
+    if (NT_SUCCESS(status) && value > MAXULONG) status = STATUS_ACPI_INVALID_DATA;
+    if (NT_SUCCESS(status)) *out = (ULONG)value;
     return status;
 }
 
@@ -41,6 +42,8 @@ NTSTATUS Prepare(WDFDEVICE device, WDFCMRESLIST raw, WDFCMRESLIST resources)
     SUNXI_DSD dsd = NULL;
     SUNXI_ARG pwms = NULL, levels = NULL, item = NULL;
     PCSTR provider = NULL;
+    FAN *fan = FanContext(device);
+    ULONG channel = 0, periodNs = 0, flags = 0;
     NTSTATUS status = SunxiEvaluateDsd(WdfDeviceWdmGetPhysicalDevice(device), &dsd);
     if (!NT_SUCCESS(status)) return status;
     status = SunxiCheckInterface(dsd);
@@ -49,18 +52,38 @@ NTSTATUS Prepare(WDFDEVICE device, WDFCMRESLIST raw, WDFCMRESLIST resources)
     if (NT_SUCCESS(status)) status = SunxiElement(pwms, 0, &item);
     if (NT_SUCCESS(status)) status = SunxiString(item, &provider);
     if (NT_SUCCESS(status) && !ValidRootedPath(provider)) status = STATUS_ACPI_INVALID_DATA;
-    if (NT_SUCCESS(status)) status = RtlStringCchCopyA(FanContext(device)->Provider,
-        RTL_NUMBER_OF(FanContext(device)->Provider), provider);
-    static const ULONG channel[] = {9, 25000, 0};
-    static const ULONG duties[] = {0, 50, 102, 170, 255};
-    for (ULONG i = 0; NT_SUCCESS(status) && i < RTL_NUMBER_OF(channel); ++i)
-        status = IntegerAt(pwms, i+1, channel[i]);
+    if (NT_SUCCESS(status)) status = RtlStringCchCopyA(fan->Provider,
+        RTL_NUMBER_OF(fan->Provider), provider);
+    if (NT_SUCCESS(status)) status = ReadUlongAt(pwms, 1, &channel);
+    if (NT_SUCCESS(status)) status = ReadUlongAt(pwms, 2, &periodNs);
+    if (NT_SUCCESS(status)) status = ReadUlongAt(pwms, 3, &flags);
     if (NT_SUCCESS(status) && SunxiElement(pwms, 4, &item) != STATUS_NO_MORE_ENTRIES)
         status = STATUS_ACPI_INVALID_DATA;
-    if (NT_SUCCESS(status)) status = SunxiProperty(dsd, "cooling-levels", &levels);
-    for (ULONG i = 0; NT_SUCCESS(status) && i < RTL_NUMBER_OF(duties); ++i)
-        status = IntegerAt(levels, i, duties[i]);
-    if (NT_SUCCESS(status) && SunxiElement(levels, RTL_NUMBER_OF(duties), &item) != STATUS_NO_MORE_ENTRIES)
+    if (NT_SUCCESS(status) && (channel >= 32 || periodNs == 0 || (flags & ~1u) != 0))
+        status = STATUS_ACPI_INVALID_DATA;
+    if (NT_SUCCESS(status)) {
+        fan->Channel = channel;
+        fan->PeriodPs = (ULONGLONG)periodNs * 1000ULL;
+        fan->ActiveLow = (flags & 1u) != 0;
+        status = SunxiProperty(dsd, "cooling-levels", &levels);
+    }
+    fan->LevelCount = 0;
+    for (ULONG i = 0; NT_SUCCESS(status); ++i) {
+        ULONGLONG value = 0;
+        NTSTATUS elemStatus = SunxiElement(levels, i, &item);
+        if (elemStatus == STATUS_NO_MORE_ENTRIES) break;
+        if (!NT_SUCCESS(elemStatus)) { status = elemStatus; break; }
+        if (i >= FAN_MAX_LEVELS) { status = STATUS_ACPI_INVALID_DATA; break; }
+        status = SunxiInteger(item, &value);
+        if (!NT_SUCCESS(status)) break;
+        if (value > 255 || (i > 0 && value < fan->Levels[i - 1])) {
+            status = STATUS_ACPI_INVALID_DATA;
+            break;
+        }
+        fan->Levels[i] = (ULONG)value;
+        fan->LevelCount = i + 1;
+    }
+    if (NT_SUCCESS(status) && (fan->LevelCount == 0 || fan->Levels[fan->LevelCount - 1] == 0))
         status = STATUS_ACPI_INVALID_DATA;
     ExFreePool(dsd);
     return status;
@@ -132,6 +155,7 @@ NTSTATUS Add(WDFDRIVER driver, PWDFDEVICE_INIT init)
     WDF_QUERY_INTERFACE_CONFIG_INIT(&cfg, (PINTERFACE)&iface, &GUID_THERMAL_COOLING_INTERFACE, Check);
     return WdfDeviceAddQueryInterface(device, &cfg);
 }
+
 DRIVER_INITIALIZE DriverEntry;
 NTSTATUS DriverEntry(PDRIVER_OBJECT object, PUNICODE_STRING path)
 {

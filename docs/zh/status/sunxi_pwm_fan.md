@@ -10,7 +10,7 @@
 | **硬件 ID / 匹配方式** | `ACPI\RADXA511` |
 | **Windows 安装类** | System (`{4d36e97d-e325-11ce-bfc1-08002be10318}`) |
 | **驱动模型** | KMDF 主动冷却客户端（经 `sunxi_pwm` 按温度曲线调节风扇占空比） |
-| **验证状态** | Radxa Cubie A7Z（实机验证通过） |
+| **验证状态** | Radxa Cubie A7Z & CM-A7（实机验证通过） |
 
 状态图例：✅ 已实机验证 · 🟡 仅构建 / 部分实现 · 🚧 进行中 · ⏳ 待办 · ⏸️ 已暂停
 
@@ -18,7 +18,7 @@
 
 | 子功能 | 状态 | 说明 |
 |---|---|---|
-| 热区联动 PWM 风扇自动调速 | ✅ | 在 A7Z 上与 `sunxi_pwm`、`sunxi_thermal_sensor` 协同正常工作 |
+| 热区联动 PWM 风扇自动调速 | ✅ | 在 A7Z 与 CM-A7 上动态解析 `_DSD` `pwms` / `cooling-levels`，与 `sunxi_pwm`、`sunxi_thermal_sensor` 协同正常工作 |
 
 ## 已知限制与备注
 

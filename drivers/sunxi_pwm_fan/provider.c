@@ -92,25 +92,29 @@ static BOOLEAN Matches(PDEVICE_OBJECT pdo, PCSTR expected)
     return match;
 }
 
-static NTSTATUS ValidateLease(HANDLE controller, PCUNICODE_STRING path, PDEVICE_OBJECT pdo, PHANDLE lease)
+static NTSTATUS ValidateLease(const FAN *fan, HANDLE controller, PCUNICODE_STRING path, PDEVICE_OBJECT pdo, PHANDLE lease)
 {
     PWM_CONTROLLER_GET_INFO_OUTPUT info = {0};
     PWM_CONTROLLER_GET_ACTUAL_PERIOD_OUTPUT period = {0};
     NTSTATUS status = Get(controller, IOCTL_PWM_CONTROLLER_GET_INFO, &info, sizeof(info));
-    const PWM_PERIOD expected = 25000000;
+    const PWM_PERIOD expected = fan->PeriodPs;
     if (!NT_SUCCESS(status)) return status;
-    if (info.Size < sizeof(info) || info.PinCount <= 9 || info.MinimumPeriod > expected ||
+    if (info.Size < sizeof(info) || info.PinCount <= fan->Channel || info.MinimumPeriod > expected ||
         info.MaximumPeriod < expected) return STATUS_DEVICE_CONFIGURATION_ERROR;
     status = Get(controller, IOCTL_PWM_CONTROLLER_GET_ACTUAL_PERIOD, &period, sizeof(period));
     if (!NT_SUCCESS(status)) return status;
     if (period.ActualPeriod != expected) return STATUS_DEVICE_CONFIGURATION_ERROR;
-    if (path->Length > MAXUSHORT - 3*sizeof(WCHAR)) return STATUS_NAME_TOO_LONG;
+    WCHAR suffix[16];
+    status = RtlStringCchPrintfW(suffix, RTL_NUMBER_OF(suffix), L"\\%lu", fan->Channel);
+    if (!NT_SUCCESS(status)) return status;
+    SIZE_T suffixBytes = wcslen(suffix) * sizeof(WCHAR);
+    if (path->Length > MAXUSHORT - suffixBytes - sizeof(WCHAR)) return STATUS_NAME_TOO_LONG;
     UNICODE_STRING pin = {0};
-    pin.MaximumLength = (USHORT)(path->Length + 3*sizeof(WCHAR));
+    pin.MaximumLength = (USHORT)(path->Length + suffixBytes + sizeof(WCHAR));
     pin.Buffer = ExAllocatePool2(POOL_FLAG_PAGED, pin.MaximumLength, 'nFaS');
     if (!pin.Buffer) return STATUS_INSUFFICIENT_RESOURCES;
     RtlCopyUnicodeString(&pin, path);
-    status = RtlAppendUnicodeToString(&pin, L"\\9");
+    status = RtlAppendUnicodeToString(&pin, suffix);
     HANDLE file = NULL;
     if (NT_SUCCESS(status)) status = OpenPath(&pin, FILE_GENERIC_READ | FILE_GENERIC_WRITE, FILE_SHARE_READ, &file);
     ExFreePool(pin.Buffer);
@@ -124,8 +128,13 @@ static NTSTATUS ValidateLease(HANDLE controller, PCUNICODE_STRING path, PDEVICE_
     if (NT_SUCCESS(status)) status = Get(file, IOCTL_PWM_PIN_GET_POLARITY, &pol, sizeof(pol));
     if (NT_SUCCESS(status)) status = Get(file, IOCTL_PWM_PIN_IS_STARTED, &started, sizeof(started));
     if (NT_SUCCESS(status)) status = Get(file, IOCTL_PWM_PIN_GET_ACTIVE_DUTY_CYCLE_PERCENTAGE, &duty, sizeof(duty));
-    if (NT_SUCCESS(status) && (pol.Polarity != PWM_ACTIVE_HIGH || !started.IsStarted ||
-        duty.Percentage != MAXULONGLONG)) status = STATUS_DEVICE_CONFIGURATION_ERROR;
+    if (NT_SUCCESS(status)) {
+        PWM_POLARITY expectedPol = fan->ActiveLow ? PWM_ACTIVE_LOW : PWM_ACTIVE_HIGH;
+        BOOLEAN fullMax = fan->LevelCount > 0 && fan->Levels[fan->LevelCount - 1] == 255;
+        BOOLEAN dutyOk = fullMax ? (duty.Percentage == MAXULONGLONG) : (duty.Percentage != 0);
+        if (pol.Polarity != expectedPol || !started.IsStarted || !dutyOk)
+            status = STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
     if (NT_SUCCESS(status)) *lease = file;
     else ZwClose(file);
     return status;
@@ -144,7 +153,7 @@ NTSTATUS FanAcquire(FAN *fan)
         if (!NT_SUCCESS(OpenPath(&path, FILE_GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &controller))) continue;
         PDEVICE_OBJECT pdo = Base(controller);
         BOOLEAN match = pdo && Matches(pdo, fan->Provider);
-        if (match) status = ValidateLease(controller, &path, pdo, &fan->Lease);
+        if (match) status = ValidateLease(fan, controller, &path, pdo, &fan->Lease);
         if (pdo) ObDereferenceObject(pdo);
         ZwClose(controller);
         if (match) break;
