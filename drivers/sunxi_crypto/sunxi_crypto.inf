@@ -1,0 +1,46 @@
+; SPDX-License-Identifier: GPL-2.0-or-later
+[Version]
+Signature="$WINDOWS NT$"
+Class=SecurityAccelerator
+ClassGuid={268c95a1-edfe-11d3-95c3-0010dc4050a5}
+Provider=%Provider%
+CatalogFile=sunxi_crypto.cat
+DriverVer=12/15/2026,1.0.0.2
+PnpLockdown=1
+
+[DestinationDirs]
+DefaultDestDir=13
+
+[SourceDisksNames]
+1=%Media%
+
+[SourceDisksFiles]
+sunxi_crypto.sys=1
+
+[Manufacturer]
+%Provider%=Models,NTarm64.10.0...26100
+
+[Models.NTarm64.10.0...26100]
+%DeviceDesc%=SunxiCe,ACPI\RADXAA00
+
+[SunxiCe.NTarm64]
+CopyFiles=DriverFiles
+
+[DriverFiles]
+sunxi_crypto.sys
+
+[SunxiCe.NTarm64.Services]
+AddService=sunxi_crypto,2,SunxiCeService
+
+[SunxiCeService]
+DisplayName=%ServiceDesc%
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%13%\sunxi_crypto.sys
+
+[Strings]
+Provider="ClassFun"
+Media="Allwinner Crypto Engine Driver Disk"
+DeviceDesc="Allwinner Cryptographic Engine"
+ServiceDesc="Allwinner Cryptographic Engine Service"

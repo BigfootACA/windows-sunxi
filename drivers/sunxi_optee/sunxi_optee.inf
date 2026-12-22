@@ -1,0 +1,60 @@
+; SPDX-License-Identifier: GPL-2.0-or-later
+[Version]
+Signature="$WINDOWS NT$"
+Class=SecurityDevices
+ClassGuid={d94ee5d8-d189-4994-83d2-f68d7d41b0e6}
+Provider=%ProviderName%
+CatalogFile=sunxi_optee.cat
+DriverVer=12/16/2026,1.0.0.3
+PnpLockdown=1
+
+[Manufacturer]
+%ProviderName%=OpteeModels,NTarm64.10.0...26100
+
+[OpteeModels.NTarm64.10.0...26100]
+%DeviceDescription%=OpteeInstall,ACPI\RADXA040
+
+[DestinationDirs]
+OpteeCopy=13
+
+[SourceDisksNames]
+1=%DiskName%
+
+[SourceDisksFiles]
+sunxi_optee.sys=1
+
+[OpteeInstall.NT]
+CopyFiles=OpteeCopy
+
+[OpteeCopy]
+sunxi_optee.sys
+
+[OpteeInstall.NT.HW]
+AddReg=OpteeSecurity
+
+; Device object access: SYSTEM and Administrators only.
+[OpteeSecurity]
+HKR,,Security,,"D:P(A;;GA;;;SY)(A;;GA;;;BA)"
+
+[OpteeInstall.NT.Services]
+AddService=sunxi_optee,0x00000002,OpteeService
+
+; Demand start: the fTPM works without this driver (CRB); this driver only
+; writes the TPM NV back, and it opens the disk after the disk stack is up.
+[OpteeService]
+DisplayName=%DeviceDescription%
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%13%\sunxi_optee.sys
+
+[OpteeInstall.NT.Wdf]
+KmdfService=sunxi_optee,OpteeWdf
+
+[OpteeWdf]
+KmdfLibraryVersion=$KMDFVERSION$
+
+[Strings]
+ProviderName="ClassFun"
+DeviceDescription="OP-TEE Trusted OS Supplicant"
+DiskName="OP-TEE Trusted OS Supplicant Driver"

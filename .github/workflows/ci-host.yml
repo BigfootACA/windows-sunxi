@@ -1,0 +1,78 @@
+name: Host checks and unit tests
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-host-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  LLVM_MINGW_VER: "20261202"
+  LLVM_MINGW_NAME: "llvm-mingw-20261202-ucrt-ubuntu-22.04-x86_64"
+  LLVM_MINGW_SHA256: "a6e2251b0e80035795726afe6b8f5be7c095826ff28434188ce18c4b82f0802b"
+
+jobs:
+  host-unit-tests:
+    name: Kernel host C tests and repo lint
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run kernel host C/Python unit tests and script syntax checks
+        run: bash tools/ci/run-host-tests.sh
+
+      - name: Validate docs links, licenses, firmware policy, and CI ASCII rules
+        run: python3 tools/ci/check-repo-policy.py
+
+  mesa-host-tests:
+    name: Mesa and DXVA host C tests (ASan/UBSan)
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: false
+          token: ${{ secrets.SUBMODULE_TOKEN || github.token }}
+
+      - name: Init external/mesa submodule
+        run: git submodule update --init --depth 1 external/mesa
+
+      - name: Build and run Mesa/DXVA host tests
+        run: bash tools/ci/run-mesa-host-tests.sh
+
+  mingw-cross-mft:
+    name: LLVM-MinGW cross-build (Video MFT and VE2 tests)
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: false
+          token: ${{ secrets.SUBMODULE_TOKEN || github.token }}
+
+      - name: Init external/mesa submodule
+        run: git submodule update --init --depth 1 external/mesa
+
+      - name: Cache llvm-mingw toolchain
+        id: cache-llvm-mingw
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/llvm-mingw
+          key: llvm-mingw-${{ env.LLVM_MINGW_NAME }}-${{ env.LLVM_MINGW_SHA256 }}
+
+      - name: Download llvm-mingw toolchain
+        if: steps.cache-llvm-mingw.outputs.cache-hit != 'true'
+        run: bash tools/ci/fetch-llvm-mingw.sh "${{ runner.temp }}/llvm-mingw"
+
+      - name: Build Video MFT (ARM64 and WOW64 x86) and VE2 writer tests
+        env:
+          LLVM_MINGW_BIN: ${{ runner.temp }}/llvm-mingw/bin
+        run: bash tools/ci/build-video-mft.sh all

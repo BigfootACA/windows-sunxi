@@ -1,0 +1,51 @@
+; SPDX-License-Identifier: GPL-2.0-or-later
+[Version]
+Signature="$WINDOWS NT$"
+Class=System
+ClassGuid={4d36e97d-e325-11ce-bfc1-08002be10318}
+Provider=%ProviderName%
+CatalogFile=sunxi_gpadc.cat
+DriverVer=12/14/2026,1.0.0.3
+PnpLockdown=1
+
+[Manufacturer]
+%ProviderName%=Models,NTarm64.10.0...26100
+
+[Models.NTarm64.10.0...26100]
+%Description%=Gpadc,ACPI\RADXA170
+
+[DestinationDirs]
+GpadcFiles=13
+
+[SourceDisksNames]
+1=%DiskName%
+
+[SourceDisksFiles]
+sunxi_gpadc.sys=1
+
+[Gpadc.NT]
+CopyFiles=GpadcFiles
+
+[GpadcFiles]
+sunxi_gpadc.sys
+
+[Gpadc.NT.Services]
+AddService=sunxi_gpadc,0x00000002,GpadcService
+
+[GpadcService]
+DisplayName=%Description%
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%13%\sunxi_gpadc.sys
+
+[Gpadc.NT.Wdf]
+KmdfService=sunxi_gpadc,GpadcWdf
+
+[GpadcWdf]
+KmdfLibraryVersion=$KMDFVERSION$
+
+[Strings]
+ProviderName="ClassFun"
+Description="Allwinner General Purpose ADC"
+DiskName="Allwinner GPADC Driver"

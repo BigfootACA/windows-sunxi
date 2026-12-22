@@ -1,0 +1,70 @@
+; SPDX-License-Identifier: GPL-2.0-or-later
+[Version]
+Signature="$WINDOWS NT$"
+Class=System
+ClassGuid={4d36e97d-e325-11ce-bfc1-08002be10318}
+Provider=%ProviderName%
+CatalogFile=sunxi_watchdog.cat
+DriverVer=04/01/2025,1.0.0.0
+PnpLockdown=1
+
+[Manufacturer]
+%ProviderName%=WdtModels,NTarm64.10.0...26100
+
+[WdtModels.NTarm64.10.0...26100]
+%DeviceDescription%=WdtInstall,ACPI\RADXA020
+
+[DestinationDirs]
+WdtCopy=13
+
+[SourceDisksNames]
+1=%DiskName%
+
+[SourceDisksFiles]
+sunxi_watchdog.sys=1
+
+[WdtInstall.NT]
+CopyFiles=WdtCopy
+
+[WdtCopy]
+sunxi_watchdog.sys
+
+[WdtInstall.NT.HW]
+AddReg=WdtSecurity
+
+; Device object access: SYSTEM and Administrators only (QUERY included).
+[WdtSecurity]
+HKR,,Security,,"D:P(A;;GA;;;SY)(A;;GA;;;BA)"
+
+[WdtInstall.NT.Services]
+AddService=sunxi_watchdog,0x00000002,WdtService
+
+[WdtService]
+DisplayName=%DeviceDescription%
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%13%\sunxi_watchdog.sys
+AddReg=WdtParameters
+
+; Defaults only (NOCLOBBER): values an administrator changed survive updates.
+;   Enabled            1: arm in D0
+;   TimeoutSeconds     1..16 (rounded up to 1-6, 8, 10, 12, 14, 16)
+;   ArmWithDebugger    0: stay off while a kernel debugger is enabled
+;   ResetAfterBugcheck 1: reset after the crash dump; 0: keep the bugcheck screen
+[WdtParameters]
+HKR,Parameters,Enabled,0x00010003,1
+HKR,Parameters,TimeoutSeconds,0x00010003,16
+HKR,Parameters,ArmWithDebugger,0x00010003,0
+HKR,Parameters,ResetAfterBugcheck,0x00010003,1
+
+[WdtInstall.NT.Wdf]
+KmdfService=sunxi_watchdog,WdtWdf
+
+[WdtWdf]
+KmdfLibraryVersion=$KMDFVERSION$
+
+[Strings]
+ProviderName="ClassFun"
+DeviceDescription="Allwinner System Watchdog"
+DiskName="Allwinner System Watchdog Driver"

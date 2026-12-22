@@ -1,0 +1,53 @@
+; SPDX-License-Identifier: GPL-2.0-or-later
+[Version]
+Signature="$WINDOWS NT$"
+Class=Thermal
+ClassGuid={ca301ce1-74fc-45ea-a557-461ef48b9e37}
+Provider=%ProviderName%
+CatalogFile=sunxi_thermal_sensor.cat
+DriverVer=12/15/2026,1.1.0.1
+PnpLockdown=1
+
+[Manufacturer]
+%ProviderName%=ThsModels,NTarm64.10.0...26100
+
+[ThsModels.NTarm64.10.0...26100]
+%DeviceDescription%=ThsInstall,ACPI\RADXA510
+%ChannelDescription%=ThsInstall,ACPI\RADXA512
+
+[DestinationDirs]
+ThsCopy=13
+
+[SourceDisksNames]
+1=%DiskName%
+
+[SourceDisksFiles]
+sunxi_thermal_sensor.sys=1
+
+[ThsInstall.NT]
+CopyFiles=ThsCopy
+
+[ThsCopy]
+sunxi_thermal_sensor.sys
+
+[ThsInstall.NT.Services]
+AddService=sunxi_thermal_sensor,0x00000002,ThsService
+
+[ThsService]
+DisplayName=%DeviceDescription%
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%13%\sunxi_thermal_sensor.sys
+
+[ThsInstall.NT.Wdf]
+KmdfService=sunxi_thermal_sensor,ThsWdf
+
+[ThsWdf]
+KmdfLibraryVersion=$KMDFVERSION$
+
+[Strings]
+ProviderName="ClassFun"
+DeviceDescription="Allwinner Hotspot Thermal Sensor"
+ChannelDescription="Allwinner Thermal Sensor Channel"
+DiskName="Allwinner Hotspot Thermal Sensor Driver"

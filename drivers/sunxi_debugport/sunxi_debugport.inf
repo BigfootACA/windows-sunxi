@@ -1,0 +1,32 @@
+; SPDX-License-Identifier: GPL-2.0-or-later
+; sunxi_debugport: null-service install for ports that firmware or the kernel
+; debugger owns, so they report working instead of "no driver" (Code 28).
+;  - RADXA300: USB0 DWC3, the KDNET transport named by DBG2 (\_SB.USB0).
+;  - HISI0031: UART0, the SPCR console (firmware and serial log).
+; No driver is loaded and no register is touched. A real function driver for
+; either (USB host/device, COM port) must outrank this INF (newer DriverVer).
+[Version]
+Signature="$WINDOWS NT$"
+Class=System
+ClassGuid={4d36e97d-e325-11ce-bfc1-08002be10318}
+Provider=%ProviderName%
+CatalogFile=sunxi_debugport.cat
+DriverVer=12/14/2026,1.0.0.2
+PnpLockdown=1
+
+[Manufacturer]
+%ProviderName%=Models,NTarm64.10.0...26100
+
+[Models.NTarm64.10.0...26100]
+%KdnetUsb.Desc%=Reserved_Inst,ACPI\RADXA300
+%Console.Desc%=Reserved_Inst,ACPI\HISI0031
+
+[Reserved_Inst.NT]
+
+[Reserved_Inst.NT.Services]
+AddService=,0x00000002
+
+[Strings]
+ProviderName="ClassFun"
+KdnetUsb.Desc="Allwinner DesignWare USB3 Controller"
+Console.Desc="Allwinner UART Controller"

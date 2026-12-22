@@ -1,0 +1,52 @@
+; SPDX-License-Identifier: GPL-2.0-or-later
+[Version]
+Signature="$WINDOWS NT$"
+Class=MEDIA
+ClassGuid={4d36e96c-e325-11ce-bfc1-08002be10318}
+Provider=%Provider%
+CatalogFile=sunxi_audio.cat
+DriverVer=12/10/2026,1.0.0.1
+PnpLockdown=1
+
+[Manufacturer]
+%Provider%=Models,NTarm64.10.0...26100
+
+[Models.NTarm64.10.0...26100]
+%DevI2s%=SunxiAudio,ACPI\RADXA700
+%DevHdmi%=SunxiAudio,ACPI\RADXA710
+%DevDmic%=SunxiAudio,ACPI\RADXA720
+%DevSpdif%=SunxiAudio,ACPI\RADXA730
+
+[DestinationDirs]
+DriverFiles=13
+
+[SourceDisksNames]
+1=%Media%
+
+[SourceDisksFiles]
+sunxi_audio.sys=1
+
+[SunxiAudio.NT]
+CopyFiles=DriverFiles
+
+[DriverFiles]
+sunxi_audio.sys
+
+[SunxiAudio.NT.Services]
+AddService=sunxi_audio,0x00000002,SunxiAudioService
+
+[SunxiAudioService]
+DisplayName=%ServiceDesc%
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%13%\sunxi_audio.sys
+
+[Strings]
+Provider="ClassFun"
+ServiceDesc="Allwinner Unified Audio Driver"
+DevI2s="Allwinner I2S Audio Controller"
+DevHdmi="Allwinner HDMI Audio Codec"
+DevDmic="Allwinner Digital Microphone (DMIC) Controller"
+DevSpdif="Allwinner S/PDIF (OWA) Audio Controller"
+Media="Allwinner ARM64 Audio Driver Package"

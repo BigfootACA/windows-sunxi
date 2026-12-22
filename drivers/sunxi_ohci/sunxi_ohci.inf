@@ -1,0 +1,46 @@
+; SPDX-License-Identifier: GPL-2.0-or-later
+[Version]
+Signature="$WINDOWS NT$"
+Class=USB
+ClassGuid={36fc9e60-c465-11cf-8056-444553540000}
+Provider=%Provider%
+CatalogFile=sunxi_ohci.cat
+DriverVer=12/12/2026,1.0.0.3
+PnpLockdown=1
+
+[DestinationDirs]
+DefaultDestDir=13
+
+[SourceDisksNames]
+1=%Media%
+
+[SourceDisksFiles]
+sunxi_ohci.sys=1
+
+[Manufacturer]
+%Provider%=Models,NTarm64.10.0...26100
+
+[Models.NTarm64.10.0...26100]
+%DeviceDesc%=SunxiOhci,ACPI\RADXA320
+
+[SunxiOhci.NTarm64]
+CopyFiles=DriverFiles
+
+[DriverFiles]
+sunxi_ohci.sys
+
+[SunxiOhci.NTarm64.Services]
+AddService=sunxi_ohci,2,SunxiOhciService
+
+[SunxiOhciService]
+DisplayName=%ServiceDesc%
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%13%\sunxi_ohci.sys
+
+[Strings]
+Provider="ClassFun"
+Media="Allwinner USB OHCI Driver Disk"
+DeviceDesc="Allwinner USB OHCI Host Controller"
+ServiceDesc="Allwinner USB OHCI Host Controller Service"

@@ -1,0 +1,52 @@
+; SPDX-License-Identifier: GPL-2.0-or-later
+[Version]
+Signature="$WINDOWS NT$"
+Class=UCM
+ClassGuid={e6f1aa1c-7f3b-4473-b2e8-c97d8ac71d53}
+Provider=%ProviderName%
+CatalogFile=sunxi_usb_typec.cat
+DriverVer=12/18/2026,13.46.21.605
+PnpLockdown=1
+
+[Manufacturer]
+%ProviderName%=PmicModels,NTarm64.10.0...26100
+
+[PmicModels.NTarm64.10.0...26100]
+%DeviceDescription%=PmicInstall,ACPI\RADXA310
+
+[DestinationDirs]
+PmicCopy=13
+
+[SourceDisksNames]
+1=%DiskName%
+
+[SourceDisksFiles]
+sunxi_usb_typec.sys=1
+
+[PmicInstall.NT]
+CopyFiles=PmicCopy
+
+[PmicCopy]
+sunxi_usb_typec.sys
+
+[PmicInstall.NT.Services]
+AddService=sunxi_usb_typec,0x00000002,PmicService
+
+[PmicService]
+DisplayName=%DeviceDescription%
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%13%\sunxi_usb_typec.sys
+Dependencies=UcmTcpciCx
+
+[PmicInstall.NT.Wdf]
+KmdfService=sunxi_usb_typec,PmicWdf
+
+[PmicWdf]
+KmdfLibraryVersion=$KMDFVERSION$
+
+[Strings]
+ProviderName="ClassFun"
+DeviceDescription="ET7304 Type-C Port Controller"
+DiskName="ET7304 Type-C Port Controller Driver"

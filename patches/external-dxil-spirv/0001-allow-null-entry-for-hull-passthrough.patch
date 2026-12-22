@@ -1,0 +1,48 @@
+From: BigfootACA <bigfoot@classfun.cn>
+Subject: [PATCH] dxil_converter: allow null entry function for passthrough hull shaders
+
+SM 6.x passthrough hull shaders (ExecutionModelTessellationControl) may
+declare a null main entry point, which build_hull_passthrough_function()
+already handles later in convert_entry_point(). Skip the early non-null
+entry-point guard, visit-order build, and instruction analysis when
+compiling a passthrough hull shader.
+
+Signed-off-by: BigfootACA <bigfoot@classfun.cn>
+---
+ dxil_converter.cpp | 10 +++++++---
+ 1 file changed, 7 insertions(+), 3 deletions(-)
+
+diff --git a/dxil_converter.cpp b/dxil_converter.cpp
+index 1be4db0..3d7c6e3 100644
+--- a/dxil_converter.cpp
++++ b/dxil_converter.cpp
+@@ -9323,14 +9323,18 @@ ConvertedFunction Converter::Impl::convert_entry_point()
+ 	spirv_module.set_instruction_instrumentation_info(options.instruction_instrumentation);
+ 
+ 	llvm::Function *func = get_entry_point_function(entry_point_meta);
+-	if (!func || func->empty())
++	const bool is_hull_passthrough =
++		(execution_model == spv::ExecutionModelTessellationControl && !func);
++	if (!is_hull_passthrough && (!func || func->empty()))
+ 	{
+ 		LOGE("Entry point function '%s' is declared but has no definition.\n",
+ 		     func ? get_function_name(func).c_str() : "unknown");
+ 		return result;
+ 	}
+ 
+-	auto visit_order = build_function_bb_visit_order_and_register(func, pool);
++	Vector<llvm::BasicBlock *> visit_order;
++	if (func)
++		visit_order = build_function_bb_visit_order_and_register(func, pool);
+ 	Vector<llvm::BasicBlock *> patch_visit_order;
+ 
+ 	// dxilconv emits somewhat broken code for min16float for resource access.
+@@ -9363,7 +9367,7 @@ ConvertedFunction Converter::Impl::convert_entry_point()
+ 		return result;
+ 	if (!emit_resources_global_mapping())
+ 		return result;
+-	if (!analyze_instructions(func, visit_order))
++	if (func && !analyze_instructions(func, visit_order))
+ 		return result;
+ 
+ 	if (options.quirks.legacy_memory_model_coherent_images &&

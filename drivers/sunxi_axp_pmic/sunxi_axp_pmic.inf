@@ -1,0 +1,69 @@
+; SPDX-License-Identifier: GPL-2.0-or-later
+[Version]
+Signature="$WINDOWS NT$"
+Class=System
+ClassGuid={4d36e97d-e325-11ce-bfc1-08002be10318}
+Provider=%ProviderName%
+CatalogFile=sunxi_axp_pmic.cat
+DriverVer=12/07/2026,2.0.0.0
+PnpLockdown=1
+
+[Manufacturer]
+%ProviderName%=PmicModels,NTarm64.10.0...26100
+
+[PmicModels.NTarm64.10.0...26100]
+%DeviceDescription%=PmicInstall,ACPI\RADXA500
+
+[DestinationDirs]
+PmicCopy=13
+
+[SourceDisksNames]
+1=%DiskName%
+
+[SourceDisksFiles]
+sunxi_axp_pmic.sys=1
+
+[PmicInstall.NT]
+CopyFiles=PmicCopy
+
+[PmicInstall.NT.HW]
+AddReg=PmicModelReg
+
+; Model list for the Device Manager name. The driver picks the entry that matches
+; the chip it finds: "<compatible>#<ID register, 2 hex digits>" first, then
+; "<compatible>"; no match keeps %DeviceDescription%.
+[PmicModelReg]
+HKR,Models,"x-powers,axp8191#03",0x00000000,%Axp8191%
+HKR,Models,"x-powers,axp2202",0x00000000,%Axp2202%
+HKR,Models,"x-powers,axp717",0x00000000,%Axp717%
+HKR,Models,"x-powers,axp313a",0x00000000,%Axp313a%
+HKR,Models,"x-powers,axp323",0x00000000,%Axp323%
+
+[PmicCopy]
+sunxi_axp_pmic.sys
+
+[PmicInstall.NT.Services]
+AddService=sunxi_axp_pmic,0x00000002,PmicService
+
+[PmicService]
+DisplayName=%DeviceDescription%
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%13%\sunxi_axp_pmic.sys
+
+[PmicInstall.NT.Wdf]
+KmdfService=sunxi_axp_pmic,PmicWdf
+
+[PmicWdf]
+KmdfLibraryVersion=$KMDFVERSION$
+
+[Strings]
+ProviderName="ClassFun"
+DeviceDescription="X-Powers AXP PMIC"
+DiskName="X-Powers AXP PMIC Driver"
+Axp8191="X-Powers AXP8191 PMIC"
+Axp2202="X-Powers AXP2202 PMIC"
+Axp717="X-Powers AXP717 PMIC"
+Axp313a="X-Powers AXP313A PMIC"
+Axp323="X-Powers AXP323 PMIC"

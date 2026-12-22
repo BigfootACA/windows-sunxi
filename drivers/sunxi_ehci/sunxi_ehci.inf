@@ -1,0 +1,46 @@
+; SPDX-License-Identifier: GPL-2.0-or-later
+[Version]
+Signature="$WINDOWS NT$"
+Class=USB
+ClassGuid={36fc9e60-c465-11cf-8056-444553540000}
+Provider=%Provider%
+CatalogFile=sunxi_ehci.cat
+DriverVer=12/14/2026,1.0.0.0
+PnpLockdown=1
+
+[DestinationDirs]
+DefaultDestDir=13
+
+[SourceDisksNames]
+1=%Media%
+
+[SourceDisksFiles]
+sunxi_ehci.sys=1
+
+[Manufacturer]
+%Provider%=Models,NTarm64.10.0...26100
+
+[Models.NTarm64.10.0...26100]
+%DeviceDesc%=SunxiEhci,ACPI\RADXA321
+
+[SunxiEhci.NTarm64]
+CopyFiles=DriverFiles
+
+[DriverFiles]
+sunxi_ehci.sys
+
+[SunxiEhci.NTarm64.Services]
+AddService=sunxi_ehci,2,SunxiEhciService
+
+[SunxiEhciService]
+DisplayName=%ServiceDesc%
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%13%\sunxi_ehci.sys
+
+[Strings]
+Provider="ClassFun"
+Media="Allwinner USB EHCI Driver Disk"
+DeviceDesc="Allwinner USB EHCI Host Controller"
+ServiceDesc="Allwinner USB EHCI Host Controller Service"

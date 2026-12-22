@@ -1,0 +1,4 @@
+; SPDX-License-Identifier: GPL-2.0-or-later
+EXPORTS
+    OpenAdapter12
+    SunxiD3D12ProbeState

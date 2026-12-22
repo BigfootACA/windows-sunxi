@@ -1,0 +1,4 @@
+; SPDX-License-Identifier: GPL-2.0-or-later
+LIBRARY sunxi_npu_umd12
+EXPORTS
+    OpenAdapter12

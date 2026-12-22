@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<WindowsPerformanceRecorder Version="1.0" Author="Windows Sunxi">
+ <Profiles>
+  <SystemCollector Id="Sys" Name="CM-A7 GPU interrupts">
+   <BufferSize Value="64"/><Buffers Value="128"/>
+  </SystemCollector>
+  <SystemProvider Id="Interrupts"><Keywords>
+   <Keyword Value="Interrupt"/><Keyword Value="DPC"/><Keyword Value="CSwitch"/>
+  </Keywords></SystemProvider>
+  <Profile Id="SunxiJob.Verbose.Memory" Name="SunxiJob" Description="PowerVR driver and interrupt latency" LoggingMode="Memory" DetailLevel="Verbose">
+   <Collectors>
+    <SystemCollectorId Value="Sys"><SystemProviderId Value="Interrupts"/></SystemCollectorId>
+   </Collectors>
+  </Profile>
+ </Profiles>
+</WindowsPerformanceRecorder>

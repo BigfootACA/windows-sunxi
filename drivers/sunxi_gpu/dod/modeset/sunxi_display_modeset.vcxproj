@@ -1,0 +1,11 @@
+<Project DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+<ItemGroup Label="ProjectConfigurations">
+<ProjectConfiguration Include="Debug|ARM64"><Configuration>Debug</Configuration><Platform>ARM64</Platform></ProjectConfiguration>
+<ProjectConfiguration Include="Release|ARM64"><Configuration>Release</Configuration><Platform>ARM64</Platform></ProjectConfiguration>
+</ItemGroup>
+<PropertyGroup Label="Globals"><ProjectGuid>{4E060F01-4FF4-4C49-BA55-75CB93DF711C}</ProjectGuid></PropertyGroup>
+<Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props"/>
+<PropertyGroup Label="Configuration"><ConfigurationType>StaticLibrary</ConfigurationType><PlatformToolset>WindowsKernelModeDriver10.0</PlatformToolset><DriverType>WDM</DriverType></PropertyGroup>
+<Import Project="$(VCTargetsPath)\Microsoft.Cpp.props"/><Import Project="..\..\..\..\props\sunxi.props"/>
+<ItemGroup><ClCompile Include="windows_witness.c"/><ClCompile Include="witness.c"/><ClCompile Include="windows_backend.c"/><ClCompile Include="vidpn_gate.c"/><ClCompile Include="transaction.c"/><ClCompile Include="..\mode_lab\plan.c"/></ItemGroup>
+<Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets"/></Project>

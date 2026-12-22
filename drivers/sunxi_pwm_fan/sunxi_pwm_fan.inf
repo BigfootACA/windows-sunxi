@@ -1,0 +1,51 @@
+; SPDX-License-Identifier: GPL-2.0-or-later
+[Version]
+Signature="$WINDOWS NT$"
+Class=System
+ClassGuid={4d36e97d-e325-11ce-bfc1-08002be10318}
+Provider=%ProviderName%
+CatalogFile=sunxi_pwm_fan.cat
+DriverVer=04/01/2025,1.0.0.0
+PnpLockdown=1
+
+[Manufacturer]
+%ProviderName%=FanModels,NTarm64.10.0...26100
+
+[FanModels.NTarm64.10.0...26100]
+%DeviceDescription%=FanInstall,ACPI\RADXA511
+
+[DestinationDirs]
+FanCopy=13
+
+[SourceDisksNames]
+1=%DiskName%
+
+[SourceDisksFiles]
+sunxi_pwm_fan.sys=1
+
+[FanInstall.NT]
+CopyFiles=FanCopy
+
+[FanCopy]
+sunxi_pwm_fan.sys
+
+[FanInstall.NT.Services]
+AddService=sunxi_pwm_fan,0x00000002,FanService
+
+[FanService]
+DisplayName=%DeviceDescription%
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%13%\sunxi_pwm_fan.sys
+
+[FanInstall.NT.Wdf]
+KmdfService=sunxi_pwm_fan,FanWdf
+
+[FanWdf]
+KmdfLibraryVersion=$KMDFVERSION$
+
+[Strings]
+ProviderName="ClassFun"
+DeviceDescription="Allwinner PWM Cooling Fan"
+DiskName="Allwinner PWM Cooling Fan Driver"

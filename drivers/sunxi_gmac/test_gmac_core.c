@@ -1,0 +1,332 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+#include "gmac_core.h"
+#include "gmac_drain.h"
+#include "gmac_media.h"
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+
+enum { Control = 0x04, IntStatus = 0x08, MdioCommand = 0x48, MdioData = 0x4c, TxStatus = 0xb0 };
+
+typedef struct {
+    GMAC_U32 Reg[0xd4 / 4];
+    GMAC_U16 Phy[32];
+    unsigned Steps, Releases, Acquires, MdioWrites, LastMdio, IrqAck;
+    unsigned Delay, BmsrReads;
+    int MdioStuck, DmaStuck, ResetStuck;
+} MOCK;
+
+static GMAC_U32 Read(void *context, GMAC_U32 offset)
+{
+    MOCK *mock = context;
+    assert(offset < sizeof(mock->Reg) && !(offset % 4));
+    return mock->Reg[offset / 4];
+}
+
+static void Write(void *context, GMAC_U32 offset, GMAC_U32 value)
+{
+    MOCK *mock = context;
+    assert(offset < sizeof(mock->Reg) && !(offset % 4));
+    if (offset == IntStatus) {
+        mock->IrqAck = value;
+        mock->Reg[offset / 4] &= ~value;
+        return;
+    }
+    if (offset == MdioCommand) {
+        assert(!(mock->Reg[offset / 4] & 1) && (value & 3) == 1);
+        mock->LastMdio = value;
+        ++mock->MdioWrites;
+        mock->Delay = 2;
+    }
+    mock->Reg[offset / 4] = value;
+}
+
+static void Step(void *context)
+{
+    MOCK *mock = context;
+    ++mock->Steps;
+    if (!mock->DmaStuck) mock->Reg[TxStatus / 4] = 0;
+    if (!mock->ResetStuck) mock->Reg[Control / 4] &= ~1u;
+    if (!mock->MdioStuck && mock->Delay && --mock->Delay == 0) {
+        const unsigned reg = (mock->LastMdio >> 4) & 31;
+        mock->Reg[MdioData / 4] = mock->Phy[reg];
+        if (reg == 1 && mock->BmsrReads++ == 0) mock->Reg[MdioData / 4] &= ~4u;
+        mock->Reg[MdioCommand / 4] &= ~1u;
+    }
+}
+
+static void Release(void *context)
+{
+    ++((MOCK *)context)->Releases;
+}
+
+static void Acquire(void *context)
+{
+    ++((MOCK *)context)->Acquires;
+}
+
+static GMAC_CSR_IO MakeIo(MOCK *mock)
+{
+    const GMAC_CSR_IO io = { mock, Read, Write, Step };
+    return io;
+}
+
+static void TestCandidate(void)
+{
+    GMAC_PLATFORM p = { GMAC_A5E_MMIO_BASE, GMAC_A5E_MMIO_BASE, GMAC_A5E_MMIO_LENGTH,
+        GMAC_A5E_GSIV, 200000000, { 2, 0, 0, 0, 0, 1 } };
+    GMAC_U32 clock = 4;
+    assert(GmacValidPlatform(&p));
+    p.RawMmio = 0x04510000;
+    assert(!GmacValidPlatform(&p));
+    p.RawMmio = GMAC_A5E_MMIO_BASE;
+    p.RawGsiv = 79;
+    assert(!GmacValidPlatform(&p));
+    p.RawGsiv = GMAC_A5E_GSIV;
+    p.Mac[0] = 1;
+    assert(!GmacValidPlatform(&p));
+    p.Mac[0] = 0;
+    p.Mac[5] = 0;
+    assert(!GmacValidPlatform(&p));
+    assert(!GmacMdioClock(0, &clock));
+    assert(GmacMdioClock(40000000, &clock) && clock == 0);
+    assert(GmacMdioClock(40000001, &clock) && clock == 1);
+    assert(GmacMdioClock(80000001, &clock) && clock == 2);
+    assert(GmacMdioClock(160000001, &clock) && clock == 3);
+    assert(!GmacMdioClock(320000001, &clock));
+}
+
+static void TestCsr(void)
+{
+    MOCK mock = {0};
+    const GMAC_CSR_IO io = MakeIo(&mock);
+    GMAC_U16 value;
+    GMAC_U32 bits;
+    GMAC_LINK link;
+    mock.Phy[2] = 0x4f51;
+    mock.Phy[3] = 0xe91b;
+    mock.Phy[0] = 0x1000;
+    mock.Phy[1] = 0x0124;
+    mock.Phy[4] = 0x01e1;
+    mock.Phy[5] = 0x01e1;
+    mock.Phy[9] = 0x0200;
+    mock.Phy[10] = 0x3800;
+    assert(GmacMdioRead(&io, 3, 1, 2, &value) == GmacOk && value == 0x4f51);
+    assert(mock.LastMdio == 0x301021 && mock.Steps == 2);
+    assert(GmacMdioRead(&io, 3, 2, 2, &value) == GmacInvalid);
+    assert(GmacReadLink(&io, 3, &link) == GmacOk && link.Mbps == 1000 && link.FullDuplex);
+    assert(GmacLinkControl(&link, &bits) && bits == 1);
+    mock.Phy[10] = 0;
+    assert(GmacReadLink(&io, 3, &link) == GmacOk && link.Mbps == 100 && link.FullDuplex);
+    assert(GmacLinkControl(&link, &bits) && bits == 13);
+    mock.Phy[5] = 0x0021;
+    assert(GmacReadLink(&io, 3, &link) == GmacOk && link.Mbps == 10 && !link.FullDuplex);
+    assert(GmacLinkControl(&link, &bits) && bits == 8);
+    mock.Phy[1] &= (GMAC_U16)~4u;
+    assert(GmacReadLink(&io, 3, &link) == GmacEmpty && !link.Mbps);
+    mock.Phy[3] = 0xe91a;
+    assert(GmacReadLink(&io, 3, &link) == GmacFailed);
+    mock.MdioStuck = 1;
+    assert(GmacMdioRead(&io, 3, 1, 2, &value) == GmacTimedOut && !value);
+    const unsigned writes = mock.MdioWrites;
+    assert(GmacMdioRead(&io, 3, 1, 2, &value) == GmacTimedOut && mock.MdioWrites == writes);
+    mock.Reg[IntStatus / 4] = 0x80010501u;
+    assert(GmacInterruptAck(&io, 0xffffffffu) == 0x0501u);
+    assert(mock.IrqAck == 0x0501u && mock.Reg[IntStatus / 4] == 0x80010000u);
+    mock.DmaStuck = 1;
+    mock.Reg[TxStatus / 4] = 6;
+    const unsigned steps = mock.Steps;
+    assert(GmacStopDma(&io) == GmacTimedOut && mock.Steps - steps == 128);
+    mock.DmaStuck = 0;
+    assert(GmacStopDma(&io) == GmacOk);
+}
+
+static void TestRings(void)
+{
+    MOCK mock = {0};
+    const GMAC_CSR_IO io = MakeIo(&mock);
+    const GMAC_DMA_ORDER order = { &mock, Release, Acquire };
+    const GMAC_DMA_LAYOUT txLayout = { 0x1000, 0x10000 };
+    const GMAC_DMA_LAYOUT rxLayout = { 0x2000, 0x40000 };
+    const GMAC_DMA_LAYOUT wrap = { 0xfffffc10u, 0x40000 };
+    GMAC_DESCRIPTOR tx[GMAC_RING_SLOTS + 1] = {0}, rx[GMAC_RING_SLOTS] = {0};
+    GMAC_RINGS rings = {0};
+    GMAC_U64 id;
+    GMAC_U32 bytes;
+    GMAC_TICKET stale, current;
+    GMAC_RESULT wire;
+    GMAC_RX_FAULT fault;
+    assert(GmacBindRings(&rings, tx, NULL, &txLayout, &rxLayout, &order, &io) == GmacInvalid);
+    assert(GmacBindRings(&rings, NULL, rx, &txLayout, &rxLayout, &order, &io) == GmacInvalid);
+    assert(GmacBindRings(&rings, tx, rx, &txLayout, &wrap, &order, &io) == GmacInvalid);
+    assert(GmacBindRings(&rings, tx, rx, &txLayout, &txLayout, &order, &io) == GmacInvalid);
+    assert(GmacBindRings(&rings, tx, tx + 1, &txLayout, &rxLayout, &order, &io) == GmacInvalid);
+    mock.Reg[TxStatus / 4] = 1;
+    assert(GmacBindRings(&rings, tx, rx, &txLayout, &rxLayout, &order, &io) == GmacBusy);
+    assert(tx[0].Next == 0 && rx[0].Status == 0);
+    mock.Reg[TxStatus / 4] = 0;
+    assert(GmacBindRings(&rings, tx, rx, &txLayout, &rxLayout, &order, &io) == GmacOk);
+    assert(tx[0].Next == 0x1010 && tx[GMAC_RING_SLOTS - 1].Next == 0x1000);
+    assert(rx[0].Status == 0x80000000u && rx[0].Control == 2044 && mock.Releases == 2);
+    assert(GmacTxQueue(&rings, 59, 1) == GmacInvalid);
+    for (GMAC_U64 i = 1; i <= GMAC_RING_SLOTS; ++i) assert(GmacTxQueue(&rings, 60, i) == GmacOk);
+    assert(tx[0].Control == 0xe000003cu && tx[0].Status == 0x80000000u);
+    assert(GmacTxQueue(&rings, 60, 500) == GmacBusy);
+    assert(GmacTxCancel(&rings, 1) == GmacOk);
+    assert(GmacTxComplete(&rings, &id, &wire) == GmacBusy && !id && wire == GmacEmpty);
+    tx[0].Status = 0;
+    assert(GmacTxComplete(&rings, &id, &wire) == GmacCancelled && id == 1 && wire == GmacOk);
+    tx[1].Status = 2;
+    assert(GmacTxComplete(&rings, &id, &wire) == GmacFailed && id == 2 && wire == GmacFailed);
+    assert(GmacTxQueue(&rings, 60, 3) == GmacInvalid);
+    assert(GmacTxQueue(&rings, 60, 100) == GmacOk && tx[0].Status == 0x80000000u);
+    assert(GmacRxPeek(&rings, &stale, &bytes, &fault) == GmacEmpty);
+    rx[0].Status = 0x00400300u;
+    assert(GmacRxPeek(&rings, &stale, &bytes, &fault) == GmacOk && bytes == 60 && stale.Slot == 0);
+    assert(GmacRxPeek(&rings, &current, &bytes, &fault) == GmacBusy);
+    assert(GmacRxReturn(&rings, &stale) == GmacOk);
+    rx[1].Status = 0x00400200u;
+    rx[2].Status = 0x00400100u;
+    rx[3].Status = 0x00400302u;
+    rx[4].Status = 0x05f30300u;
+    assert(GmacRxPeek(&rings, &current, &bytes, &fault) == GmacDropped && fault == GmacRxNoFault);
+    assert(GmacRxPeek(&rings, &current, &bytes, &fault) == GmacDropped && fault == GmacRxDiscardedFrame);
+    assert(GmacRxPeek(&rings, &current, &bytes, &fault) == GmacDropped && fault == GmacRxErroredFrame);
+    assert(GmacRxPeek(&rings, &current, &bytes, &fault) == GmacDropped && fault == GmacRxErroredFrame);
+    rx[5].Status = 0x05f20300u;
+    assert(GmacRxPeek(&rings, &current, &bytes, &fault) == GmacOk && bytes == 1518);
+    assert(GmacRxReturn(&rings, &stale) == GmacInvalid);
+    GmacCloseAdmission(&rings);
+    assert(GmacTxQueue(&rings, 60, 500) == GmacBusy);
+    assert(GmacRxReturn(&rings, &current) == GmacOk && rx[5].Status != 0x80000000u);
+    assert(GmacResetStopped(&rings, &io) == GmacBusy && !mock.Reg[Control / 4]);
+    mock.Reg[TxStatus / 4] = 6;
+    assert(GmacAbortStopped(&rings, &io, &id) == GmacBusy && !id);
+    assert(GmacStopDma(&io) == GmacOk);
+    for (GMAC_U64 i = 3; i <= GMAC_RING_SLOTS; ++i)
+        assert(GmacAbortStopped(&rings, &io, &id) == GmacCancelled && id == i);
+    assert(GmacAbortStopped(&rings, &io, &id) == GmacCancelled && id == 100);
+    assert(GmacAbortStopped(&rings, &io, &id) == GmacEmpty && !id);
+    mock.ResetStuck = 1;
+    assert(GmacResetStopped(&rings, &io) == GmacTimedOut);
+    mock.ResetStuck = 0;
+    assert(GmacResetStopped(&rings, &io) == GmacOk);
+    assert(GmacBindRings(&rings, tx, rx, &txLayout, &rxLayout, &order, &io) == GmacOk);
+    rx[0].Status = 0x00400300u;
+    assert(GmacRxPeek(&rings, &current, &bytes, &fault) == GmacOk);
+    assert(GmacRxReturn(&rings, &stale) == GmacInvalid);
+    assert(GmacRxReturn(&rings, &current) == GmacOk);
+    assert(GmacTxQueue(&rings, 60, 110) == GmacOk);
+    assert(GmacAbortFenced(&rings, &id) == GmacBusy && !id);
+    GmacCloseAdmission(&rings);
+    // This branch is used only after the driver independently fences DMA.
+    assert(GmacAbortFenced(&rings, &id) == GmacCancelled && id == 110);
+    assert(GmacAbortFenced(&rings, &id) == GmacEmpty && !id);
+}
+
+static void TestNdisRundown(void)
+{
+    GMAC_DRAIN state = { .Phase = GmacRunning, .Sends = 2, .Receives = 1, .Upcalls = 1 };
+    GmacOpenPause(&state);
+    GmacDrainBegin(&state);
+    assert(!GmacClosePauseCallback(&state, 0));
+    assert(!GmacDrainReady(&state) && !GmacDrainCanRelease(&state));
+    // DMA timeout cannot grant ownership of a descriptor or release backing.
+    assert(!GmacDrainClaimPause(&state) && state.Pause == GmacPausePending);
+    state.DmaSafe = 1;
+    assert(!GmacDrainClaimPause(&state));
+    state.Sends = 0;
+    assert(!GmacDrainClaimPause(&state));
+    // Inline Return while NdisMIndicateReceiveNetBufferLists still runs.
+    state.Receives = 0;
+    assert(!GmacDrainClaimPause(&state));
+    state.Upcalls = 0;
+    assert(GmacDrainClaimPause(&state) && GmacDrainCanRelease(&state));
+    assert(!GmacDrainClaimPause(&state));
+    // The reset worker's generation loses its right to restart after Pause.
+    state.Phase = GmacRunning;
+    const GMAC_U64 resetting = GmacRunIntent(&state, 1);
+    assert(GmacRunAllowed(&state, resetting));
+    GmacOpenPause(&state);
+    GmacDrainBegin(&state);
+    assert(!GmacRunAllowed(&state, resetting));
+    assert(!GmacClosePauseCallback(&state, 1));
+    // A failed fence retires the copied NBLs, but not their DMA backing.
+    assert(GmacDrainClaimPause(&state) && GmacDrainCanRelease(&state));
+    assert(!GmacDrainCanFreeDma(&state) && !GmacDrainClaimPause(&state));
+    state.DmaSafe = 1;
+    assert(GmacDrainCanFreeDma(&state));
+    const GMAC_U64 resumed = GmacRunIntent(&state, 1);
+    assert(GmacRunAllowed(&state, resumed) && !GmacRunAllowed(&state, resetting));
+}
+
+static void TestPauseDuringResetFinalDecision(void)
+{
+    GMAC_DRAIN state = { .Phase = GmacRunning, .Receives = 1 };
+    const GMAC_U64 reset = GmacRunIntent(&state, 1);
+    GmacOpenPause(&state);
+    GmacDrainBegin(&state);
+
+    // Reset has stopped or returned before MiniportPause chooses its status.
+    // Neither the stale-reset path nor the rejected-start cleanup may steal
+    // the Paused transition from the still-active MiniportPause callback.
+    assert(!GmacRunAllowed(&state, reset));
+    GmacSetPausedWithoutRequest(&state);
+    assert(state.Phase == GmacDraining && state.Pause == GmacPauseInCallback);
+    assert(!GmacDrainClaimPause(&state));
+
+    // An RX loan is still outstanding. Publish PENDING at the return
+    // decision and permit exactly one completion when the loan is returned.
+    assert(!GmacClosePauseCallback(&state, 0));
+    GmacSetPausedWithoutRequest(&state);
+    assert(state.Phase == GmacDraining && state.Pause == GmacPausePending);
+    assert(!GmacDrainClaimPause(&state));
+    state.Receives = 0;
+    assert(GmacDrainClaimPause(&state));
+    assert(state.Phase == GmacPaused && !GmacDrainClaimPause(&state));
+
+    // The same race with a reentrant Return before the final decision
+    // completes synchronously on the MiniportPause return path instead.
+    state.Phase = GmacRunning;
+    state.Receives = 1;
+    GmacOpenPause(&state);
+    GmacDrainBegin(&state);
+    GmacSetPausedWithoutRequest(&state);
+    state.Receives = 0;
+    assert(!GmacDrainClaimPause(&state));
+    assert(GmacClosePauseCallback(&state, 0));
+    assert(state.Phase == GmacPaused && !GmacDrainClaimPause(&state));
+}
+
+static void TestMedia(void)
+{
+    const GMAC_U8 directed[] = { 2, 0, 0, 0, 0, 1 };
+    const GMAC_U8 multicast[] = { 1, 0, 94, 0, 0, 1 };
+    const GMAC_U8 broadcast[] = { 255, 255, 255, 255, 255, 255 };
+    GMAC_MEDIA_COUNTERS counters = {0};
+    const GMAC_LINK down = {0}, up = {100, 1}, different = {100, 0};
+    assert(GmacAddressKind(directed) == GmacDirected);
+    assert(GmacAddressKind(multicast) == GmacMulticast);
+    assert(GmacAddressKind(broadcast) == GmacBroadcast);
+    GmacCountFrame(&counters, GmacDirected, 60);
+    GmacCountFrame(&counters, GmacMulticast, 1518);
+    GmacCountFrame(&counters, GmacBroadcast, 100);
+    assert(GmacMediaSum(counters.Packets) == 3);
+    assert(GmacMediaSum(counters.Octets) == 1678);
+    assert(!GmacCounterBytes(3) && GmacCounterBytes(4) == 4 && GmacCounterBytes(7) == 4);
+    assert(GmacCounterBytes(8) == 8 && GmacCounterBytes(128) == 8);
+    assert(GmacSameLink(&up, &up) && GmacSameLink(&down, &down));
+    assert(!GmacSameLink(&up, &different) && !GmacSameLink(&up, &down));
+}
+
+int main(void)
+{
+    TestCandidate();
+    TestCsr();
+    TestRings();
+    TestNdisRundown();
+    TestPauseDuringResetFinalDecision();
+    TestMedia();
+    puts("A5E GMAC0 candidate, descriptor rings, Clause-22, IRQ and NDIS rundown: PASS");
+    return 0;
+}

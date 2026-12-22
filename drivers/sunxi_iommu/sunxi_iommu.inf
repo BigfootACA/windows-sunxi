@@ -1,0 +1,61 @@
+; SPDX-License-Identifier: GPL-2.0-or-later
+[Version]
+Signature="$WINDOWS NT$"
+Class=System
+ClassGuid={4d36e97d-e325-11ce-bfc1-08002be10318}
+Provider=%ProviderName%
+CatalogFile=sunxi_iommu.cat
+DriverVer=12/17/2026,1.0.0.7
+PnpLockdown=1
+
+[Manufacturer]
+%ProviderName%=IommuModels,NTarm64.10.0...26100
+
+[IommuModels.NTarm64.10.0...26100]
+%DeviceDescription%=IommuInstall,ACPI\RADXA030
+
+[DestinationDirs]
+IommuCopy=13
+
+[SourceDisksNames]
+1=%DiskName%
+
+[SourceDisksFiles]
+sunxi_iommu.sys=1
+
+[IommuInstall.NT]
+CopyFiles=IommuCopy
+
+[IommuCopy]
+sunxi_iommu.sys
+
+[IommuInstall.NT.HW]
+AddReg=IommuSecurity
+
+; Device object access: SYSTEM and Administrators only. Clients use the
+; kernel interface (GUID_SUNXI_IOMMU_INTERFACE); there are no IOCTLs.
+[IommuSecurity]
+HKR,,Security,,"D:P(A;;GA;;;SY)(A;;GA;;;BA)"
+
+[IommuInstall.NT.Services]
+AddService=sunxi_iommu,0x00000002,IommuService
+
+; Demand start (PnP): the video engine and G2D drivers look for the interface
+; only when they first need it, long after this device has started.
+[IommuService]
+DisplayName=%DeviceDescription%
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%13%\sunxi_iommu.sys
+
+[IommuInstall.NT.Wdf]
+KmdfService=sunxi_iommu,IommuWdf
+
+[IommuWdf]
+KmdfLibraryVersion=$KMDFVERSION$
+
+[Strings]
+ProviderName="ClassFun"
+DeviceDescription="Allwinner IOMMU"
+DiskName="Allwinner IOMMU Driver"

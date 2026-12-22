@@ -1,0 +1,51 @@
+; SPDX-License-Identifier: GPL-2.0-or-later
+[Version]
+Signature="$WINDOWS NT$"
+Class=System
+ClassGuid={4d36e97d-e325-11ce-bfc1-08002be10318}
+Provider=%ProviderName%
+CatalogFile=aic8800_usb_boot.cat
+DriverVer=04/01/2025,1.0.0.0
+PnpLockdown=1
+
+[Manufacturer]
+%ProviderName%=BootModels,NTarm64.10.0...26100
+
+[BootModels.NTarm64.10.0...26100]
+%DeviceDescription%=BootInstall,USB\VID_A69C&PID_8D80&MI_02
+
+[DestinationDirs]
+BootCopy=13
+
+[SourceDisksNames]
+1=%DiskName%
+
+[SourceDisksFiles]
+aic8800_usb_boot.sys=1
+
+[BootInstall.NT]
+CopyFiles=BootCopy
+
+[BootCopy]
+aic8800_usb_boot.sys
+
+[BootInstall.NT.Services]
+AddService=aic8800_usb_boot,0x00000002,BootService
+
+[BootService]
+DisplayName=%DeviceDescription%
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%13%\aic8800_usb_boot.sys
+
+[BootInstall.NT.Wdf]
+KmdfService=aic8800_usb_boot,BootWdf
+
+[BootWdf]
+KmdfLibraryVersion=$KMDFVERSION$
+
+[Strings]
+ProviderName="ClassFun"
+DeviceDescription="AIC8800D80 USB bootstrap probe"
+DiskName="AIC8800D80 USB bootstrap probe Driver"

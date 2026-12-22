@@ -1,0 +1,45 @@
+; SPDX-License-Identifier: GPL-2.0-or-later
+[Version]
+Signature="$WINDOWS NT$"
+Class=Camera
+ClassGuid={ca3e7ab9-b4c3-4ae6-8251-579ef933890f}
+Provider=%Provider%
+CatalogFile=sunxi_vin_camera.cat
+DriverVer=12/10/2026,1.0.0.1
+PnpLockdown=1
+
+[Manufacturer]
+%Provider%=Models,NTarm64.10.0...26100
+
+[Models.NTarm64.10.0...26100]
+%DeviceName%=SunxiCam,ACPI\RADXA930
+
+[DestinationDirs]
+DriverFiles=13
+
+[SourceDisksNames]
+1=%Media%
+
+[SourceDisksFiles]
+sunxi_vin_camera.sys=1
+
+[SunxiCam.NT]
+CopyFiles=DriverFiles
+
+[DriverFiles]
+sunxi_vin_camera.sys
+
+[SunxiCam.NT.Services]
+AddService=sunxi_vin_camera,0x00000002,SunxiCamService
+
+[SunxiCamService]
+DisplayName=%DeviceName%
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%13%\sunxi_vin_camera.sys
+
+[Strings]
+Provider="ClassFun"
+DeviceName="Allwinner MIPI-CSI Camera Capture Controller (VIN)"
+Media="Allwinner ARM64 Camera Driver Package"

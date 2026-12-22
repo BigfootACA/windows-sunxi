@@ -1,0 +1,74 @@
+<Project DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup Label="ProjectConfigurations">
+    <ProjectConfiguration Include="Debug|ARM64">
+      <Configuration>Debug</Configuration>
+      <Platform>ARM64</Platform>
+    </ProjectConfiguration>
+    <ProjectConfiguration Include="Release|ARM64">
+      <Configuration>Release</Configuration>
+      <Platform>ARM64</Platform>
+    </ProjectConfiguration>
+    <ProjectConfiguration Include="Debug|Win32">
+      <Configuration>Debug</Configuration>
+      <Platform>Win32</Platform>
+    </ProjectConfiguration>
+    <ProjectConfiguration Include="Release|Win32">
+      <Configuration>Release</Configuration>
+      <Platform>Win32</Platform>
+    </ProjectConfiguration>
+  </ItemGroup>
+  <PropertyGroup Label="Globals">
+    <ProjectGuid>{7A42D312-9015-4D12-8A12-554E5849D312}</ProjectGuid>
+    <RootNamespace>sunxi_gpu_d3d12</RootNamespace>
+    <Keyword>Win32Proj</Keyword>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props"/>
+  <PropertyGroup Label="Configuration">
+    <ConfigurationType>DynamicLibrary</ConfigurationType>
+    <PlatformToolset>WindowsApplicationForDrivers10.0</PlatformToolset>
+    <DriverTargetPlatform>Universal</DriverTargetPlatform>
+    <TargetVersion>Windows10</TargetVersion>
+    <CharacterSet>Unicode</CharacterSet>
+    <UseDebugLibraries Condition="'$(Configuration)'=='Debug'">true</UseDebugLibraries>
+    <UseDebugLibraries Condition="'$(Configuration)'=='Release'">false</UseDebugLibraries>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props"/>
+  <PropertyGroup>
+    <OutDir>$(ProjectDir)out\$(Platform)\$(Configuration)\</OutDir>
+    <IntDir>$(ProjectDir)obj\$(Platform)\$(Configuration)\</IntDir>
+    <TargetName Condition="'$(Platform)'=='ARM64'">sunxi_gpu_d3d12</TargetName>
+    <TargetName Condition="'$(Platform)'=='Win32'">sunxi_gpu_d3d12_x86</TargetName>
+  </PropertyGroup>
+  <ItemDefinitionGroup>
+    <ClCompile>
+      <WarningLevel>Level4</WarningLevel>
+      <TreatWarningAsError>true</TreatWarningAsError>
+      <PreprocessorDefinitions>UNICODE;_UNICODE;WIN32_LEAN_AND_MEAN;NOMINMAX;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <DisableSpecificWarnings>4201;4100;4324;%(DisableSpecificWarnings)</DisableSpecificWarnings>
+    </ClCompile>
+    <Link>
+      <ModuleDefinitionFile>sunxi_gpu_d3d12.def</ModuleDefinitionFile>
+      <SubSystem>Windows</SubSystem>
+      <AdditionalDependencies>kernel32.lib;advapi32.lib;gdi32.lib;%(AdditionalDependencies)</AdditionalDependencies>
+    </Link>
+  </ItemDefinitionGroup>
+  <ItemGroup>
+    <ClInclude Include="d3d12_internal.h"/>
+    <ClInclude Include="d3d12_ddi_decls.h"/>
+    <ClCompile Include="sunxi_gpu_d3d12.cpp"/>
+    <ClCompile Include="d3d12_adapter_caps.cpp"/>
+    <ClCompile Include="d3d12_vidmm.cpp"/>
+    <ClCompile Include="d3d12_device_pso.cpp"/>
+    <ClCompile Include="d3d12_descriptors.cpp"/>
+    <ClCompile Include="d3d12_device_res.cpp"/>
+    <ClCompile Include="d3d12_cmdlist.cpp"/>
+    <ClCompile Include="d3d12_cmdlist_copy.cpp"/>
+    <ClCompile Include="d3d12_queue_exec.cpp"/>
+    <ClCompile Include="d3d12_queue_ddi.cpp"/>
+    <ClCompile Include="d3d12_queue_tiles.cpp"/>
+    <ClCompile Include="d3d12_video_enc.cpp"/>
+    <ClCompile Include="d3d12_video_dec.cpp"/>
+    <None Include="sunxi_gpu_d3d12.def"/>
+  </ItemGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets"/>
+</Project>

@@ -1,0 +1,31 @@
+<Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <!-- dxgkrnl compares the fixed file version to the installed DriverVer.
+       Keep the source INF authoritative even across parallel project builds. -->
+  <PropertyGroup>
+    <NpuSourceInf>$(MSBuildThisFileDirectory)sunxi_vivante_npu.inf</NpuSourceInf>
+    <NpuDriverVer>$([System.Text.RegularExpressions.Regex]::Match($([System.IO.File]::ReadAllText('$(NpuSourceInf)')), '(?m)^DriverVer=\d\d/\d\d/\d{4},\d+\.\d+\.\d+\.\d+(?=\r?$)').Value)</NpuDriverVer>
+    <NpuFileVersion Condition="'$(NpuDriverVer)' != ''">$(NpuDriverVer.Substring(21))</NpuFileVersion>
+    <NpuVersionTuple>$(NpuFileVersion.Replace('.', ','))</NpuVersionTuple>
+  </PropertyGroup>
+  <ItemDefinitionGroup>
+    <Inf>
+      <DateStamp Condition="'$(NpuDriverVer)' != ''">$(NpuDriverVer.Substring(10,10))</DateStamp>
+      <TimeStamp>$(NpuFileVersion)</TimeStamp>
+    </Inf>
+  </ItemDefinitionGroup>
+  <ItemGroup>
+    <ResourceCompile Include="$(MSBuildThisFileDirectory)npu_version.rc">
+      <PreprocessorDefinitions>NPU_$(MSBuildProjectName);%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <AdditionalIncludeDirectories>$(IntDir);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+    </ResourceCompile>
+  </ItemGroup>
+  <Target Name="CheckNpuDriverVer" BeforeTargets="ResourceCompile">
+    <Error Condition="'$(NpuFileVersion)' == ''" Text="Expected DriverVer=MM/DD/YYYY,A.B.C.D in $(NpuSourceInf)" />
+    <ItemGroup>
+      <NpuVersionDefine Include="#define NPU_VERSION $(NpuVersionTuple)"/>
+      <NpuVersionDefine Include="#define NPU_VERSION_STR &quot;$(NpuFileVersion)&quot;"/>
+    </ItemGroup>
+    <WriteLinesToFile File="$(IntDir)npu_version_generated.h" Lines="@(NpuVersionDefine)"
+                      Encoding="ASCII" Overwrite="true" WriteOnlyWhenDifferent="true"/>
+  </Target>
+</Project>

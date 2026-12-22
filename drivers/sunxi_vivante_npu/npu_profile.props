@@ -1,0 +1,19 @@
+<Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <PropertyGroup>
+    <SunxiProfile Condition="'$(SunxiProfile)' == ''">A55</SunxiProfile>
+    <SunxiOutputRoot Condition="'$(SunxiOutputRoot)' == ''">$(MSBuildThisFileDirectory)..\..\out\$(SunxiProfile)\</SunxiOutputRoot>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(SunxiProfile)' == 'A53'">
+    <NpuTargetBuild>19041</NpuTargetBuild>
+    <NpuArch>/arch:armv8.0</NpuArch>
+    <_NT_TARGET_VERSION>0x0A000008</_NT_TARGET_VERSION>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(SunxiProfile)' == 'A55'">
+    <NpuTargetBuild>22631</NpuTargetBuild>
+    <NpuArch>/arch:armv8.2</NpuArch>
+    <_NT_TARGET_VERSION>0x0A00000C</_NT_TARGET_VERSION>
+  </PropertyGroup>
+  <Target Name="CheckNpuProfile" BeforeTargets="PrepareForBuild">
+    <Error Condition="'$(NpuTargetBuild)' == ''" Text="SunxiProfile must be A53 or A55." />
+  </Target>
+</Project>

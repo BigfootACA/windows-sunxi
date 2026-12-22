@@ -1,0 +1,54 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+#include <winver.h>
+#include "npu_version_generated.h"
+
+#if defined(NPU_sunxi_vivante_npu)
+#define NPU_FILENAME "sunxi_vivante_npu.sys"
+#define NPU_DESCRIPTION "Vivante VIP9000 NPU kernel driver"
+#define NPU_FILETYPE VFT_DRV
+#define NPU_SUBTYPE VFT2_DRV_DISPLAY
+#elif defined(NPU_sunxi_npu_umd12)
+#define NPU_FILENAME "sunxi_npu_umd12.dll"
+#define NPU_DESCRIPTION "Vivante VIP9000 NPU D3D12 user-mode driver"
+#define NPU_FILETYPE VFT_DLL
+#define NPU_SUBTYPE VFT2_UNKNOWN
+#elif defined(NPU_sunxi_npu_ep)
+#define NPU_FILENAME "sunxi_npu_ep.dll"
+#define NPU_DESCRIPTION "Vivante VIP9000 NPU execution provider"
+#define NPU_FILETYPE VFT_DLL
+#define NPU_SUBTYPE VFT2_UNKNOWN
+#else
+#error Unknown NPU driver binary
+#endif
+
+1 VERSIONINFO
+ FILEVERSION NPU_VERSION
+ PRODUCTVERSION NPU_VERSION
+ FILEFLAGSMASK VS_FFI_FILEFLAGSMASK
+#ifdef _DEBUG
+ FILEFLAGS VS_FF_DEBUG
+#else
+ FILEFLAGS 0
+#endif
+ FILEOS VOS_NT_WINDOWS32
+ FILETYPE NPU_FILETYPE
+ FILESUBTYPE NPU_SUBTYPE
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904b0"
+        BEGIN
+            VALUE "CompanyName", "ClassFun"
+            VALUE "FileDescription", NPU_DESCRIPTION
+            VALUE "FileVersion", NPU_VERSION_STR
+            VALUE "InternalName", NPU_FILENAME
+            VALUE "OriginalFilename", NPU_FILENAME
+            VALUE "ProductName", "Vivante VIP9000 NPU"
+            VALUE "ProductVersion", NPU_VERSION_STR
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END

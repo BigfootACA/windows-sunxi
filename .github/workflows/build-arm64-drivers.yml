@@ -1,0 +1,225 @@
+name: Build windows-sunxi ARM64 drivers
+
+on:
+  pull_request:
+  workflow_call:
+    inputs:
+      configuration:
+        type: string
+        default: Release
+      include_mesa_umd:
+        type: boolean
+        default: true
+  workflow_dispatch:
+    inputs:
+      configuration:
+        description: MSBuild configuration (Release or Debug)
+        type: choice
+        options: [ Release, Debug ]
+        default: Release
+      include_mesa_umd:
+        description: Cross-build Mesa ARM64 and x86 WOW64 graphics/video UMDs
+        type: boolean
+        default: true
+
+concurrency:
+  group: build-arm64-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CONFIGURATION: ${{ inputs.configuration || 'Release' }}
+  OSMASK: "10_GE_ARM64"
+  CERT_SUBJECT: "CN=windows-sunxi Test"
+  PFX_PW: "sunxi-test"
+  LLVM_MINGW_VER: "20261202"
+  LLVM_MINGW_NAME: "llvm-mingw-20261202-ucrt-ubuntu-22.04-x86_64"
+  LLVM_MINGW_SHA256: "a6e2251b0e80035795726afe6b8f5be7c095826ff28434188ce18c4b82f0802b"
+  POWERVR_FW_SHA256: "1DB1C399C17401D1F79D46C880DB81C724D748C784D4639433B076ABA2F9C0D2"
+
+jobs:
+  build-wdk:
+    name: Build WDK ARM64 drivers and WOW64 UMDs
+    runs-on: windows-2022
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Add MSBuild to PATH
+        uses: microsoft/setup-msbuild@v2
+        with:
+          msbuild-architecture: x64
+
+      - name: Cache PowerVR firmware
+        uses: actions/cache@v4
+        with:
+          path: drivers/sunxi_gpu/firmware/rogue_36.56.104.183_v1.fw
+          key: powervr-fw-${{ env.POWERVR_FW_SHA256 }}
+
+      - name: Fetch and verify PowerVR firmware
+        shell: pwsh
+        run: ./tools/fetch-powervr-fw.ps1 -OutDir 'drivers\sunxi_gpu\firmware'
+
+      - name: Build WDK targets and stage outputs
+        shell: pwsh
+        run: ./tools/ci/build-wdk.ps1 -Configuration $env:CONFIGURATION
+
+      - name: Upload WDK build outputs
+        uses: actions/upload-artifact@v4
+        with:
+          name: wdk-build-outputs
+          path: out/ci-wdk/**
+          retention-days: 1
+
+      - name: Upload WDK headers for Mesa cross-build
+        if: inputs.include_mesa_umd != false
+        uses: actions/upload-artifact@v4
+        with:
+          name: wdk-mesa-headers
+          path: out/ci-wdk-headers/**
+          retention-days: 1
+
+  build-mesa-umd:
+    name: Cross-build Mesa ${{ matrix.arch }} UMDs
+    needs: build-wdk
+    if: inputs.include_mesa_umd != false
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [ arm64, x86 ]
+    container:
+      image: archlinux:latest
+
+    steps:
+      - name: Install host Mesa build dependencies and ccache
+        run: |
+          pacman -Syu --noconfirm --needed \
+            base-devel git curl xz pkgconf meson ninja ccache \
+            clang llvm libclc spirv-llvm-translator spirv-tools \
+            python-mako python-yaml python-packaging \
+            libdrm expat zlib libxml2
+
+      - name: Checkout repository with submodules
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          token: ${{ secrets.SUBMODULE_TOKEN || github.token }}
+
+      - name: Download WDK headers from build-wdk
+        uses: actions/download-artifact@v4
+        with:
+          name: wdk-mesa-headers
+          path: out/wdk-include
+
+      - name: Resolve cache keys
+        id: meta
+        run: bash tools/ci/resolve-mesa-cache-keys.sh
+
+      - name: Cache final Mesa ${{ matrix.arch }} UMD outputs
+        id: cache-umd-out
+        uses: actions/cache@v4
+        with:
+          path: out/ci-mesa-${{ matrix.arch }}
+          key: mesa-umd-out-${{ matrix.arch }}-${{ steps.meta.outputs.umd_hash }}
+
+      - name: Cache llvm-mingw toolchain
+        if: steps.cache-umd-out.outputs.cache-hit != 'true'
+        id: cache-llvm-mingw
+        uses: actions/cache@v4
+        with:
+          path: /tmp/llvm-mingw
+          key: arch-llvm-mingw-${{ env.LLVM_MINGW_NAME }}-${{ env.LLVM_MINGW_SHA256 }}
+
+      - name: Download llvm-mingw toolchain
+        if: steps.cache-umd-out.outputs.cache-hit != 'true' && steps.cache-llvm-mingw.outputs.cache-hit != 'true'
+        run: bash tools/ci/fetch-llvm-mingw.sh /tmp/llvm-mingw
+
+      - name: Cache Mesa host precomp tools
+        if: steps.cache-umd-out.outputs.cache-hit != 'true'
+        id: cache-precomp
+        uses: actions/cache@v4
+        with:
+          path: out/mesa-precomp-cache/bin
+          key: mesa-precomp-arch-llvm-${{ steps.meta.outputs.llvm_ver }}-${{ steps.meta.outputs.mesa_sha }}
+
+      - name: Build Mesa host precomp tools
+        if: steps.cache-umd-out.outputs.cache-hit != 'true' && steps.cache-precomp.outputs.cache-hit != 'true'
+        run: bash tools/ci/build-mesa-precomp.sh
+
+      - name: Cache ccache (${{ matrix.arch }})
+        if: steps.cache-umd-out.outputs.cache-hit != 'true'
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/.ccache
+          key: mesa-ccache-${{ matrix.arch }}-${{ steps.meta.outputs.mesa_sha }}-${{ github.run_id }}
+          restore-keys: |
+            mesa-ccache-${{ matrix.arch }}-${{ steps.meta.outputs.mesa_sha }}-
+            mesa-ccache-${{ matrix.arch }}-
+
+      - name: Build ${{ matrix.arch }} graphics and video UMDs
+        if: steps.cache-umd-out.outputs.cache-hit != 'true'
+        env:
+          LLVM_MINGW_BIN: /tmp/llvm-mingw/bin
+          WDK_INCLUDE: ${{ github.workspace }}/out/wdk-include
+          MESA_PRECOMP_BIN: ${{ github.workspace }}/out/mesa-precomp-cache/bin
+          CCACHE_DIR: ${{ github.workspace }}/.ccache
+          CCACHE_BASEDIR: ${{ github.workspace }}
+          CCACHE_NOHASHDIR: "true"
+          CCACHE_COMPRESS: "true"
+          CCACHE_MAXSIZE: "1.5G"
+          CCACHE_SLOPPINESS: "time_macros,include_file_mtime,include_file_ctime"
+        run: bash tools/ci/build-mesa-umd.sh "${{ matrix.arch }}"
+
+      - name: Upload Mesa ${{ matrix.arch }} UMD outputs
+        uses: actions/upload-artifact@v4
+        with:
+          name: mesa-umd-${{ matrix.arch }}
+          path: out/ci-mesa-${{ matrix.arch }}/**
+          retention-days: 1
+
+  package-and-sign:
+    name: Package and test-sign all driver packages
+    needs: [ build-wdk, build-mesa-umd ]
+    if: >-
+      always() &&
+      needs.build-wdk.result == 'success' &&
+      (needs.build-mesa-umd.result == 'success' || needs.build-mesa-umd.result == 'skipped')
+    runs-on: windows-2022
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download WDK build outputs
+        uses: actions/download-artifact@v4
+        with:
+          name: wdk-build-outputs
+          path: staging/wdk
+
+      - name: Download Mesa UMD outputs
+        if: needs.build-mesa-umd.result == 'success'
+        uses: actions/download-artifact@v4
+        with:
+          pattern: mesa-umd-*
+          path: staging/mesa
+          merge-multiple: true
+
+      - name: Assemble, sign, Inf2Cat, and verify all driver packages
+        shell: pwsh
+        env:
+          PFX_B64: ${{ secrets.SUNXI_PFX_BASE64 }}
+          PFX_PW_SECRET: ${{ secrets.SUNXI_PFX_PW }}
+        run: >-
+          ./tools/ci/package-and-sign.ps1
+          -OsMask $env:OSMASK
+          -CertSubject $env:CERT_SUBJECT
+          -DefaultPfxPassword $env:PFX_PW
+          -MesaIncluded "${{ needs.build-mesa-umd.result == 'success' }}"
+
+      - name: Upload signed ARM64 driver package artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-sunxi-arm64-drivers
+          path: out/release/**
+          if-no-files-found: error

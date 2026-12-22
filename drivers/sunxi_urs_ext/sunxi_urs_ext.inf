@@ -1,0 +1,40 @@
+; SPDX-License-Identifier: GPL-2.0-or-later
+;
+; sunxi_urs_ext.inf - extension INF for the inbox URS dual-role controller
+; (urssynopsys.inf on ACPI\RADXA301, _CID PNP0CA1) behind the A7Z USB-C port.
+;
+; UrsCx picks its role-switch mode from, in order, RoleSwitchMode in the
+; device hardware key, RoleSwitchMode in HKLM\...\Control\USB (OEM default)
+; and OsDefaultRoleSwitchMode there (OS default; 6 on desktop SKUs). Mode 6 is
+; "Dynamic Host": a UFP report from UcmCx is treated as a detach, so the
+; function child (UFN0 -> ufxsynopsys) never appears. Mode 3 follows the
+; hardware events, i.e. the Type-C data role UcmCx forwards (DFP -> host,
+; UFP -> function). Modes 1, 2 and 4 pin a fixed role.
+;
+[Version]
+Signature="$WINDOWS NT$"
+Class=Extension
+ClassGuid={e2f84ce7-8efa-411c-aa69-97454ca4cb57}
+ExtensionId={9e14e8e3-2ee7-4c06-995a-4ba689513a21}
+Provider=%Provider%
+CatalogFile=sunxi_urs_ext.cat
+DriverVer=12/18/2026,1.0.0.1
+PnpLockdown=1
+
+[Manufacturer]
+%Provider%=Models,NTarm64.10.0...26100
+
+[Models.NTarm64.10.0...26100]
+%DeviceName%=UrsExt,ACPI\RADXA301
+
+[UrsExt.NT]
+
+[UrsExt.NT.HW]
+AddReg=UrsExt_HW_AddReg
+
+[UrsExt_HW_AddReg]
+HKR,,RoleSwitchMode,0x00010001,3
+
+[Strings]
+Provider="ClassFun"
+DeviceName="Allwinner USB-C dual-role controller (URS) settings"

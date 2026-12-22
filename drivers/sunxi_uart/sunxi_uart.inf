@@ -1,0 +1,60 @@
+; SPDX-License-Identifier: GPL-2.0-or-later
+[Version]
+Signature="$WINDOWS NT$"
+Class=Ports
+ClassGuid={4d36e978-e325-11ce-bfc1-08002be10318}
+Provider=%ProviderName%
+CatalogFile=sunxi_uart.cat
+DriverVer=12/15/2026,0.32.18.854
+PnpLockdown=1
+
+[Manufacturer]
+%ProviderName%=Models,NTarm64.10.0...26100
+
+[Models.NTarm64.10.0...26100]
+%DeviceDescription%=UartInstall,ACPI\RADXA120
+
+[DestinationDirs]
+UartCopy=13
+
+[SourceDisksNames]
+1=%DiskName%
+
+[SourceDisksFiles]
+sunxi_uart.sys=1
+
+[UartInstall.NT]
+CopyFiles=UartCopy
+
+; RADXA120 is a general-purpose port. SerCx2 uses the hardware key to
+; publish GUID_DEVINTERFACE_COMPORT. Preserve any existing per-port name.
+[UartInstall.NT.HW]
+AddReg=UartPort
+
+[UartPort]
+HKR,,SerCxFriendlyName,0x00000002,%DeviceDescription%
+
+[UartCopy]
+sunxi_uart.sys
+
+[UartInstall.NT.Services]
+AddService=sunxi_uart,0x00000002,UartService
+
+[UartService]
+DisplayName=%DeviceDescription%
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%13%\sunxi_uart.sys
+Dependencies=SerCx2
+
+[UartInstall.NT.Wdf]
+KmdfService=sunxi_uart,UartWdf
+
+[UartWdf]
+KmdfLibraryVersion=$KMDFVERSION$
+
+[Strings]
+ProviderName="ClassFun"
+DeviceDescription="Allwinner UART Controller"
+DiskName="Allwinner UART Controller Driver"

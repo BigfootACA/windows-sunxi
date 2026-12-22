@@ -1,0 +1,29 @@
+# Visual Studio / WDK build output
+/out/
+**/x64/
+**/ARM64/
+**/Debug/
+**/Release/
+*.user
+*.suo
+.vs/
+*.cer
+!tools/certs/ClassFunRootCA.cer
+*.pfx
+*.pdb
+*.sys
+*.cat
+drivers/sunxi_gpu/firmware/*.fw
+
+# Local bring-up notes, agent archives, editor state and generated files
+/agents/
+TODO.md
+/backup/
+/.claude/
+/.opencode/
+/.ccache/
+__pycache__/
+*.py[cod]
+.ruff_cache/
+*.orig
+*.rej

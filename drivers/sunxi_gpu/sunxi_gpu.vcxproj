@@ -1,0 +1,88 @@
+<Project DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+<ItemGroup Label="ProjectConfigurations">
+<ProjectConfiguration Include="Debug|ARM64"><Configuration>Debug</Configuration><Platform>ARM64</Platform></ProjectConfiguration>
+<ProjectConfiguration Include="Release|ARM64"><Configuration>Release</Configuration><Platform>ARM64</Platform></ProjectConfiguration>
+</ItemGroup>
+<PropertyGroup Label="Globals"><ProjectGuid>{9F748E1D-721F-4A19-A0CB-7F43FE07921A}</ProjectGuid></PropertyGroup>
+<Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props"/>
+<PropertyGroup Label="Configuration"><ConfigurationType>Driver</ConfigurationType><PlatformToolset>WindowsKernelModeDriver10.0</PlatformToolset><DriverType>WDM</DriverType><DriverTargetPlatform>Universal</DriverTargetPlatform><TargetVersion>Windows10</TargetVersion></PropertyGroup>
+<Import Project="$(VCTargetsPath)\Microsoft.Cpp.props"/>
+<Import Project="..\..\props\sunxi.props"/>
+<ItemDefinitionGroup><ClCompile><PreprocessorDefinitions>SUNXI_WDM;%(PreprocessorDefinitions)</PreprocessorDefinitions></ClCompile><Link><AdditionalDependencies>$(DDK_LIB_PATH)\displib.lib;%(AdditionalDependencies)</AdditionalDependencies></Link></ItemDefinitionGroup>
+<ItemGroup>
+<ClCompile Include="dod\edid.c"/>
+<ClCompile Include="dod\sun60i_hw_calc.c"/>
+<ClCompile Include="dod\dp_calc.c"/>
+<ClCompile Include="dod\dsi_calc.c"/>
+<ClCompile Include="dod\de352_planes.c"/>
+<ClCompile Include="dod\de352_hw_planes.cxx"/>
+<ClCompile Include="dod\de352_hw_gamma.cxx"/>
+<ClCompile Include="dod\de352_awonder.cxx"/>
+<ClCompile Include="dod\de352_wb.cxx"/>
+<ClCompile Include="dod\pipeline.cxx"/>
+<ClCompile Include="dod\pipeline_hdmi.cxx"/>
+<ClCompile Include="dod\dp_pipeline.cxx"/>
+<ClCompile Include="dod\dp_combo_phy.cxx"/>
+<ClCompile Include="dod\dsi_pipeline.cxx"/>
+<ClCompile Include="dod\dp_alt.cxx"/>
+<ClCompile Include="dod\stage_b_gate.c"/>
+<ClCompile Include="dod\stage_b.cxx"/>
+<ClCompile Include="dod\adapter.cxx"/>
+<ClCompile Include="dod\adapter_display.cxx"/>
+<ClCompile Include="dod\adapter_escape.cxx"/>
+<ClCompile Include="dod\vidpn.cxx"/>
+<ClCompile Include="dod\vidpn_commit.cxx"/>
+<ClCompile Include="dod\surface.c"/>
+<ClCompile Include="dod\handoff.c"/>
+<ClCompile Include="gpu\pvr_bvnc.c"/>
+<ClCompile Include="gpu\pvr_mmu.c"/>
+<ClCompile Include="gpu\pvr_fw.c"/>
+<ClCompile Include="gpu\pvr_fw_mips.c"/>
+<ClCompile Include="gpu\pvr_fwif_submit.c"/>
+<ClCompile Include="gpu\pvr_ccb.c"/>
+<ClCompile Include="gpu\gpu_bo.cxx"/>
+<ClCompile Include="gpu\gpu_bo_iommu.cxx"/>
+<ClCompile Include="gpu\gpu_bo_vm.cxx"/>
+<ClCompile Include="gpu\gpu_backend.cxx"/>
+<ClCompile Include="gpu\gpu_backend_pm.cxx"/>
+<ClCompile Include="gpu\gpu_backend_escape.cxx"/>
+<ClCompile Include="gpu\gpu_accel_clients.cxx"/>
+<ClCompile Include="gpu\gpu_accel_g2d.cxx"/>
+<ClCompile Include="gpu\gpu_accel_ve.cxx"/>
+<ClCompile Include="gpu\gpu_thermal.cxx"/>
+<ClCompile Include="gpu\gpu_power_client.cxx"/>
+<ClCompile Include="gpu\gpu_fw_boot.cxx"/>
+<ClCompile Include="gpu\gpu_fw_loader.cxx"/>
+<ClCompile Include="gpu\gpu_fw_kccb.cxx"/>
+<ClCompile Include="gpu\gpu_submit.cxx"/>
+<ClCompile Include="gpu\gpu_submit_objects.cxx"/>
+<ClCompile Include="gpu\gpu_submit_recovery.cxx"/>
+<ClCompile Include="gpu\wddm_render_ddi.cxx"/>
+<ClCompile Include="gpu\wddm_escape_api.cxx"/>
+<ClCompile Include="gpu\wddm_share_scanout.cxx"/>
+<ClCompile Include="gpu\wddm_scanout.cxx"/>
+<ClCompile Include="gpu\wddm_fence_vidsch.cxx"/>
+<ClCompile Include="gpu\wddm_query_caps.cxx"/>
+<ClCompile Include="gpu\wddm_vm_device.cxx"/>
+<ClCompile Include="gpu\wddm_alloc_paging.cxx"/>
+<ClCompile Include="gpu\wddm_zerocopy.cxx"/>
+<ClCompile Include="gpu\wddm_gpudst.cxx"/>
+<ClCompile Include="gpu\wddm_gdi.cxx"/>
+<ClCompile Include="gpu\wddm_gdi_submit.cxx"/>
+<ClCompile Include="gpu\wddm_mpo_display.cxx"/>
+<ClCompile Include="gpu\wddm_scanout_addr.cxx"/>
+<ClCompile Include="gpu\wddm_tdr_power.cxx"/>
+<ClCompile Include="gpu\wddm_hags_fence.cxx"/>
+<ResourceCompile Include="sunxi_gpu.rc"/>
+<Inf Include="sunxi_gpu.inf"/>
+<FilesToPackage Include="$(TargetPath)"/>
+<FilesToPackage Include="firmware\rogue_36.56.104.183_v1.fw"/>
+<ProjectReference Include="dod\hotplug\sunxi_hotplug.vcxproj"><Project>{77FFD780-B61E-4BAB-8E54-37621B256F5C}</Project></ProjectReference>
+<ProjectReference Include="dod\modeset\sunxi_display_modeset.vcxproj"><Project>{4E060F01-4FF4-4C49-BA55-75CB93DF711C}</Project></ProjectReference>
+<ProjectReference Include="..\..\lib\sunxi_common\sunxi_common_wdm.vcxproj"><Project>{9FE81D62-0962-4B80-A468-24FC8F237E51}</Project></ProjectReference>
+</ItemGroup>
+<Target Name="FetchPowerVrFirmware" BeforeTargets="BeforeBuild" Condition="'$(SkipPowerVrFwFetch)' != 'true' and !Exists('$(MSBuildProjectDirectory)\firmware\rogue_36.56.104.183_v1.fw')">
+  <Exec Command="powershell.exe -NoProfile -ExecutionPolicy Bypass -File &quot;$(MSBuildProjectDirectory)\..\..\tools\fetch-powervr-fw.ps1&quot; -OutDir &quot;$(MSBuildProjectDirectory)\firmware&quot;" />
+</Target>
+<Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets"/>
+</Project>

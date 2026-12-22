@@ -1,0 +1,47 @@
+; SPDX-License-Identifier: GPL-2.0-or-later
+[Version]
+Signature="$WINDOWS NT$"
+Class=System
+ClassGuid={4d36e97d-e325-11ce-bfc1-08002be10318}
+Provider=%Provider%
+CatalogFile=sunxi_dw_pcie.cat
+DriverVer=12/12/2026,1.0.0.2
+PnpLockdown=1
+
+[Manufacturer]
+%Provider%=Models,NTarm64.10.0...26100
+
+[Models.NTarm64.10.0...26100]
+%DeviceName%=SunxiPcie,ACPI\RADXA150
+
+[DestinationDirs]
+DriverFiles=13
+
+[SourceDisksNames]
+1=%Media%
+
+[SourceDisksFiles]
+sunxi_dw_pcie.sys=1
+
+[SunxiPcie.NT]
+CopyFiles=DriverFiles
+
+[DriverFiles]
+sunxi_dw_pcie.sys
+
+[SunxiPcie.NT.Services]
+AddService=sunxi_dw_pcie,0x00000002,SunxiPcieService
+
+[SunxiPcieService]
+DisplayName=%DeviceName%
+ServiceType=1
+; The integrated receiver must be running when the boot storage stack starts.
+StartType=0
+LoadOrderGroup=Boot Bus Extender
+ErrorControl=1
+ServiceBinary=%13%\sunxi_dw_pcie.sys
+
+[Strings]
+Provider="ClassFun"
+DeviceName="Allwinner PCIe Root Complex Controller"
+Media="Allwinner ARM64 System Driver Package"

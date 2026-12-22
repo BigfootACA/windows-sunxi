@@ -1,0 +1,60 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup Label="ProjectConfigurations">
+    <ProjectConfiguration Include="Debug|ARM64">
+      <Configuration>Debug</Configuration>
+      <Platform>ARM64</Platform>
+    </ProjectConfiguration>
+    <ProjectConfiguration Include="Release|ARM64">
+      <Configuration>Release</Configuration>
+      <Platform>ARM64</Platform>
+    </ProjectConfiguration>
+  </ItemGroup>
+  <PropertyGroup Label="Globals">
+    <ProjectGuid>{2977BD52-DF47-4F01-BDDC-47FA9B757639}</ProjectGuid>
+    <RootNamespace>sunxi_pep</RootNamespace>
+    <WindowsTargetPlatformVersion Condition="'$(WindowsTargetPlatformVersion)' == ''">10.0.28000.0</WindowsTargetPlatformVersion>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
+  <PropertyGroup Label="Configuration">
+    <ConfigurationType>Driver</ConfigurationType>
+    <PlatformToolset>WindowsKernelModeDriver10.0</PlatformToolset>
+    <DriverType>WDM</DriverType>
+    <DriverTargetPlatform>Universal</DriverTargetPlatform>
+    <TargetVersion>Windows10</TargetVersion>
+
+    <UseDebugLibraries Condition="'$(Configuration)' == 'Debug'">true</UseDebugLibraries>
+    <UseDebugLibraries Condition="'$(Configuration)' == 'Release'">false</UseDebugLibraries>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
+  <PropertyGroup>
+    <SunxiEnableWpp>false</SunxiEnableWpp>
+    <SignMode>Off</SignMode>
+    <EnableInf2cat>false</EnableInf2cat>
+  </PropertyGroup>
+  <Import Project="..\..\props\sunxi.props" />
+  <ImportGroup Label="ExtensionSettings"><Import Project="$(VCTargetsPath)\BuildCustomizations\marmasm.props" /></ImportGroup>
+  <ItemDefinitionGroup><ClCompile><PreprocessorDefinitions>SUNXI_WDM;%(PreprocessorDefinitions)</PreprocessorDefinitions></ClCompile><Link><AdditionalDependencies>%(AdditionalDependencies)</AdditionalDependencies></Link></ItemDefinitionGroup>
+  <ItemGroup>
+    <ClCompile Include="driver.c" />
+    <ClCompile Include="plugin.c" />
+    <ClCompile Include="plugin_lifecycle.c" />
+    <ClCompile Include="parser.c" />
+    <ClCompile Include="clock_gate.c" />
+    <ClCompile Include="feature_policy.c" />
+    <ClCompile Include="ppm.c" />
+    <ClCompile Include="ppm_notify.c" />
+    <ClCompile Include="dmc.c" />
+    <MARMASM Include="dmc_smc.asm" />
+    <ClCompile Include="gpu.c" />
+    <ClCompile Include="g2d_clock.c" />
+    <ClCompile Include="ve_clock.c" />
+    <ClCompile Include="npu_clock.c" />
+    <None Include="vreg.inc" />
+    <ProjectReference Include="..\..\lib\sunxi_common\sunxi_common_wdm.vcxproj"><Project>{9FE81D62-0962-4B80-A468-24FC8F237E51}</Project></ProjectReference>
+    <Inf Include="sunxi_pep.inf" />
+    <FilesToPackage Include="$(TargetPath)" />
+  </ItemGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+  <ImportGroup Label="ExtensionTargets"><Import Project="$(VCTargetsPath)\BuildCustomizations\marmasm.targets" /></ImportGroup>
+</Project>

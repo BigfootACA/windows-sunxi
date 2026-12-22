@@ -1,0 +1,45 @@
+; SPDX-License-Identifier: GPL-2.0-or-later
+[Version]
+Signature="$WINDOWS NT$"
+Class=USB
+ClassGuid={36fc9e60-c465-11cf-8056-444553540000}
+Provider=%Provider%
+CatalogFile=sunxi_usb_role_switch.cat
+DriverVer=12/10/2026,1.0.0.1
+PnpLockdown=1
+
+[Manufacturer]
+%Provider%=Models,NTarm64.10.0...26100
+
+[Models.NTarm64.10.0...26100]
+%DeviceName%=SunxiUrs,ACPI\RADXA330
+
+[DestinationDirs]
+DriverFiles=13
+
+[SourceDisksNames]
+1=%Media%
+
+[SourceDisksFiles]
+sunxi_usb_role_switch.sys=1
+
+[SunxiUrs.NT]
+CopyFiles=DriverFiles
+
+[DriverFiles]
+sunxi_usb_role_switch.sys
+
+[SunxiUrs.NT.Services]
+AddService=sunxi_usb_role_switch,0x00000002,SunxiUrsService
+
+[SunxiUrsService]
+DisplayName=%DeviceName%
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%13%\sunxi_usb_role_switch.sys
+
+[Strings]
+Provider="ClassFun"
+DeviceName="Allwinner USB Dual-Role Switch (URS)"
+Media="Allwinner ARM64 USB Driver Package"

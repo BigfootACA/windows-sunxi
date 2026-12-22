@@ -1,0 +1,54 @@
+; SPDX-License-Identifier: GPL-2.0-or-later
+[Version]
+Signature="$WINDOWS NT$"
+Class=HIDClass
+ClassGuid={745a17a0-74d3-11d0-b6fe-00a0c90f57da}
+Provider=%Provider%
+CatalogFile=sunxi_infrared_remote.cat
+DriverVer=12/14/2026,1.0.0.2
+PnpLockdown=1
+
+[Manufacturer]
+%Provider%=Models,NTarm64.10.0...26100
+
+[Models.NTarm64.10.0...26100]
+%DevRx%=SunxiIr,ACPI\RADXA610
+%DevTx%=SunxiIr,ACPI\RADXA611
+
+[DestinationDirs]
+DriverFiles=13
+
+[SourceDisksNames]
+1=%Media%
+
+[SourceDisksFiles]
+sunxi_infrared_remote.sys=1
+
+[SunxiIr.NT]
+CopyFiles=DriverFiles
+
+[DriverFiles]
+sunxi_infrared_remote.sys
+
+[SunxiIr.NT.Services]
+AddService=sunxi_infrared_remote,0x00000002,SunxiIrService
+
+[SunxiIrService]
+DisplayName=%ServiceDesc%
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%13%\sunxi_infrared_remote.sys
+
+[SunxiIr.NT.Wdf]
+KmdfService=sunxi_infrared_remote,SunxiIrWdf
+
+[SunxiIrWdf]
+KmdfLibraryVersion=1.33
+
+[Strings]
+Provider="ClassFun"
+ServiceDesc="Allwinner Infrared Remote Driver (CIR)"
+DevRx="Allwinner Consumer IR Receiver (CIR-RX)"
+DevTx="Allwinner Consumer IR Transmitter (CIR-TX)"
+Media="Allwinner ARM64 Input Driver Package"

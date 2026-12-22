@@ -1,0 +1,51 @@
+; SPDX-License-Identifier: GPL-2.0-or-later
+[Version]
+Signature="$WINDOWS NT$"
+Class=System
+ClassGuid={4d36e97d-e325-11ce-bfc1-08002be10318}
+Provider=%ProviderName%
+CatalogFile=sunxi_pwm.cat
+DriverVer=04/01/2025,1.0.0.0
+PnpLockdown=1
+
+[Manufacturer]
+%ProviderName%=PwmModels,NTarm64.10.0...26100
+
+[PwmModels.NTarm64.10.0...26100]
+%DeviceDescription%=PwmInstall,ACPI\RADXA130
+
+[DestinationDirs]
+PwmCopy=13
+
+[SourceDisksNames]
+1=%DiskName%
+
+[SourceDisksFiles]
+sunxi_pwm.sys=1
+
+[PwmInstall.NT]
+CopyFiles=PwmCopy
+
+[PwmCopy]
+sunxi_pwm.sys
+
+[PwmInstall.NT.Services]
+AddService=sunxi_pwm,0x00000002,PwmService
+
+[PwmService]
+DisplayName=%DeviceDescription%
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%13%\sunxi_pwm.sys
+
+[PwmInstall.NT.Wdf]
+KmdfService=sunxi_pwm,PwmWdf
+
+[PwmWdf]
+KmdfLibraryVersion=$KMDFVERSION$
+
+[Strings]
+ProviderName="ClassFun"
+DeviceDescription="Allwinner PWM Controller"
+DiskName="Allwinner PWM Controller Driver"

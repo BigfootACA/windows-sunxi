@@ -1,0 +1,45 @@
+; SPDX-License-Identifier: GPL-2.0-or-later
+[Version]
+Signature="$WINDOWS NT$"
+Class=System
+ClassGuid={4d36e97d-e325-11ce-bfc1-08002be10318}
+Provider=%ProviderName%
+CatalogFile=sunxi_pep.cat
+DriverVer=12/21/2026,21.9.5.736
+PnpLockdown=1
+
+[Manufacturer]
+%ProviderName%=PepModels,NTarm64.10.0...26100
+
+[PepModels.NTarm64.10.0...26100]
+%DeviceDescription%=PepInstall,ACPI\RADXA001
+
+[DestinationDirs]
+PepCopy=13
+
+[SourceDisksNames]
+1=%DiskName%
+
+[SourceDisksFiles]
+sunxi_pep.sys=1
+
+[PepInstall.NT]
+CopyFiles=PepCopy
+
+[PepCopy]
+sunxi_pep.sys
+
+[PepInstall.NT.Services]
+AddService=sunxi_pep,0x00000002,PepService
+
+[PepService]
+DisplayName=%DeviceDescription%
+ServiceType=1
+StartType=0
+ErrorControl=1
+ServiceBinary=%13%\sunxi_pep.sys
+
+[Strings]
+ProviderName="ClassFun"
+DeviceDescription="Allwinner Power Engine Plug-in"
+DiskName="Allwinner Power Engine Plug-in Driver"

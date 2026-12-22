@@ -1,0 +1,36 @@
+	:±
+
+x
+biaszz"Add
+
+zvv"Relu
+C
+vavgavg"AveragePool*
+kernel_shape @@*
+strides @@
+&
+avgmaximummaximum"GlobalMaxPool
+
+maximum
+shapeyy"ReshapeVIP9000DynamicZ
+bias
+
+
+
+
+Z
+shape
+
+
+Z
+x
+
+N
+
+H
+Wb
+y
+
+
+M
+KB

@@ -1,0 +1,64 @@
+; SPDX-License-Identifier: GPL-2.0-or-later
+[Version]
+Signature="$WINDOWS NT$"
+Class=SDHost
+ClassGuid={a0a588a4-c46f-4b37-b7ea-c82fe89870c6}
+Provider=%ProviderName%
+CatalogFile=sunxi_mmc.cat
+DriverVer=12/21/2026,24.1.0.16
+PnpLockdown=1
+
+[Manufacturer]
+%ProviderName%=Models,NTarm64.10.0...26100
+
+[Models.NTarm64.10.0...26100]
+%DeviceDescription%=MmcInstall,ACPI\RADXA210
+
+[DestinationDirs]
+MmcCopy=13
+
+[SourceDisksNames]
+1=%DiskName%
+
+[SourceDisksFiles]
+sunxi_mmc.sys=1
+
+[MmcInstall.NT]
+CopyFiles=MmcCopy
+
+[MmcCopy]
+sunxi_mmc.sys
+
+[MmcInstall.NT.Services]
+AddService=sunxi_mmc,0x00000002,MmcService
+
+[MmcService]
+DisplayName=%DeviceDescription%
+ServiceType=1
+StartType=0                     ; SERVICE_BOOT_START: the eMMC can be the boot volume (CM-A7)
+LoadOrderGroup=SCSI Miniport
+ErrorControl=1
+ServiceBinary=%13%\sunxi_mmc.sys
+Dependencies=sdport
+AddReg=MmcServiceReg
+
+; sdport rejects every command whose index is not listed in the miniport service
+; Parameters\SdCmdFlags / SdAppCmdFlags with STATUS_ACCESS_DENIED. Values are the
+; command flag tables of the inbox sdbus.inf.
+[MmcServiceReg]
+HKR,Parameters,SdCmdFlags,0x00000001,05,01, 06,01, 08,11, 09,19, 0A,19, 0D,11, \
+    10,01, 11,01, 12,01, 17,01, 18,05, 19,05, \
+    1A,01, 1B,01, 1C,01, \
+    20,05, 21,05, 26,05, \
+    2A,01, \
+    34,02, 35,02, \
+    37,01, 38,01, \
+    22,01, 23,05, 24,01, 25,01
+HKR,Parameters,SdAppCmdFlags,0x00000001,06,01, 0D,01, 16,01, 17,01, 33,01, \
+    12,01, 19,01, 1A,01, 26,01, 2B,01, \
+    2C,01, 2D,01, 2E,01, 2F,01, 30,01, 31,01
+
+[Strings]
+ProviderName="ClassFun"
+DeviceDescription="Allwinner SDMMC Host Controller"
+DiskName="Allwinner SDMMC Host Controller Driver"

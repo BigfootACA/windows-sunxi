@@ -1,0 +1,51 @@
+; SPDX-License-Identifier: GPL-2.0-or-later
+[Version]
+Signature="$WINDOWS NT$"
+Class=System
+ClassGuid={4d36e97d-e325-11ce-bfc1-08002be10318}
+Provider=%ProviderName%
+CatalogFile=sunxi_gpio.cat
+DriverVer=04/01/2025,1.0.0.0
+PnpLockdown=1
+
+[Manufacturer]
+%ProviderName%=GpioModels,NTarm64.10.0...26100
+
+[GpioModels.NTarm64.10.0...26100]
+%DeviceDescription%=GpioInstall,ACPI\RADXA100
+
+[DestinationDirs]
+GpioCopy=13
+
+[SourceDisksNames]
+1=%DiskName%
+
+[SourceDisksFiles]
+sunxi_gpio.sys=1
+
+[GpioInstall.NT]
+CopyFiles=GpioCopy
+
+[GpioCopy]
+sunxi_gpio.sys
+
+[GpioInstall.NT.Services]
+AddService=sunxi_gpio,0x00000002,GpioService
+
+[GpioService]
+DisplayName=%DeviceDescription%
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%13%\sunxi_gpio.sys
+
+[GpioInstall.NT.Wdf]
+KmdfService=sunxi_gpio,GpioWdf
+
+[GpioWdf]
+KmdfLibraryVersion=$KMDFVERSION$
+
+[Strings]
+ProviderName="ClassFun"
+DeviceDescription="Allwinner GPIO Controller"
+DiskName="Allwinner GPIO Controller Driver"

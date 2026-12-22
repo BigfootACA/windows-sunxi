@@ -1,0 +1,45 @@
+; SPDX-License-Identifier: GPL-2.0-or-later
+[Version]
+Signature="$WINDOWS NT$"
+Class=Battery
+ClassGuid={72631e54-78a4-11d0-bcf7-00aa00b7b32a}
+Provider=%Provider%
+CatalogFile=sunxi_axp_battery.cat
+DriverVer=12/10/2026,1.0.0.1
+PnpLockdown=1
+
+[Manufacturer]
+%Provider%=Models,NTarm64.10.0...26100
+
+[Models.NTarm64.10.0...26100]
+%DeviceName%=SunxiBattery,ACPI\RADXA502
+
+[DestinationDirs]
+DriverFiles=13
+
+[SourceDisksNames]
+1=%Media%
+
+[SourceDisksFiles]
+sunxi_axp_battery.sys=1
+
+[SunxiBattery.NT]
+CopyFiles=DriverFiles
+
+[DriverFiles]
+sunxi_axp_battery.sys
+
+[SunxiBattery.NT.Services]
+AddService=sunxi_axp_battery,0x00000002,SunxiBatteryService
+
+[SunxiBatteryService]
+DisplayName=%DeviceName%
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%13%\sunxi_axp_battery.sys
+
+[Strings]
+Provider="ClassFun"
+DeviceName="Allwinner AXP Battery Control Method"
+Media="Allwinner ARM64 Power Driver Package"

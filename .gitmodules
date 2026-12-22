@@ -1,0 +1,10 @@
+[submodule "external/mesa"]
+	path = external/mesa
+	url = https://github.com/BigfootACA/mesa-expej-windows.git
+	shallow = true
+[submodule "external/dxbc-spirv"]
+	path = external/dxbc-spirv
+	url = https://github.com/Droid-VM/dxbc-spirv.git
+[submodule "external/dxil-spirv"]
+	path = external/dxil-spirv
+	url = https://github.com/HansKristian-Work/dxil-spirv.git

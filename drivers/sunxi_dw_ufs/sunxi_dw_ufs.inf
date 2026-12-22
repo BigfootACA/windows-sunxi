@@ -1,0 +1,59 @@
+; SPDX-License-Identifier: GPL-2.0-or-later
+;
+; sunxi_dw_ufs.inf: DesignWare UFS host controller on Allwinner SoCs
+;
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = SCSIAdapter
+ClassGUID   = {4D36E97B-E325-11CE-BFC1-08002BE10318}
+Provider    = %Radxa%
+DriverVer   = 12/07/2026,0.1.0.0
+CatalogFile = sunxi_dw_ufs.cat
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%,,,
+
+[SourceDisksFiles]
+sunxi_dw_ufs.sys = 1
+
+[Manufacturer]
+%Radxa% = Radxa, NTarm64.10.0...16299
+
+[Radxa.NTarm64.10.0...16299]
+%RADXA200.DeviceDesc% = SunxiDwUfs_Install, ACPI\RADXA200
+
+[SunxiDwUfs_Install]
+CopyFiles = SunxiDwUfs_CopyFiles
+
+[SunxiDwUfs_CopyFiles]
+sunxi_dw_ufs.sys
+
+[SunxiDwUfs_Install.Services]
+AddService = sunxi_dw_ufs, 0x00000002, SunxiDwUfs_Service
+
+[SunxiDwUfs_Service]
+DisplayName    = %ServiceDesc%
+ServiceType    = 1                  ; SERVICE_KERNEL_DRIVER
+StartType      = 0                  ; SERVICE_BOOT_START
+ErrorControl   = 1                  ; SERVICE_ERROR_NORMAL
+ServiceBinary  = %13%\sunxi_dw_ufs.sys
+LoadOrderGroup = SCSI Miniport
+AddReg         = SunxiDwUfs_ServiceReg
+
+[SunxiDwUfs_ServiceReg]
+HKR, "Parameters", "BusType", 0x00010001, 0x00000013          ; BusTypeUfs
+HKR, "Parameters", "IoTimeoutValue", 0x00010001, 0x0000001E   ; 30 s
+HKR, "Parameters\PnpInterface", "0", 0x00010001, 0x00000001   ; Internal
+HKR, "Parameters\PnpInterface", "15", 0x00010001, 0x00000001  ; PNPBus
+HKR, "Parameters\PnpInterface", "17", 0x00010001, 0x00000001  ; ACPIBus
+
+[Strings]
+Radxa              = "ClassFun"
+DiskName           = "Allwinner DesignWare UFS installation disk"
+RADXA200.DeviceDesc = "Allwinner DesignWare UFS host controller"
+ServiceDesc        = "Allwinner DesignWare UFS host controller driver"

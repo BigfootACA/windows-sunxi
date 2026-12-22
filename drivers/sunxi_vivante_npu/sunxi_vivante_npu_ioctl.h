@@ -1,0 +1,79 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+#pragma once
+
+#ifdef _KERNEL_MODE
+#include <ntddk.h>
+#else
+#include <windows.h>
+#endif
+#include "npu_core.h"
+
+/* {D91F62B4-9000-4E31-8C11-77A42B000920} */
+DEFINE_GUID(GUID_DEVINTERFACE_SUNXI_NPU,
+    0xd91f62b4, 0x9000, 0x4e31, 0x8c, 0x11, 0x77, 0xa4, 0x2b, 0x00, 0x09, 0x20);
+
+#define FILE_DEVICE_SUNXI_NPU             0x8023u
+#define IOCTL_SUNXI_NPU_QUERY             CTL_CODE(FILE_DEVICE_SUNXI_NPU, 0x800, METHOD_BUFFERED, FILE_READ_ACCESS)
+#define IOCTL_SUNXI_NPU_PING_FE           CTL_CODE(FILE_DEVICE_SUNXI_NPU, 0x801, METHOD_BUFFERED, FILE_READ_ACCESS | FILE_WRITE_ACCESS)
+#define IOCTL_SUNXI_NPU_RESET             CTL_CODE(FILE_DEVICE_SUNXI_NPU, 0x802, METHOD_BUFFERED, FILE_WRITE_ACCESS)
+#define IOCTL_SUNXI_NPU_REGISTER_GRAPH    CTL_CODE(FILE_DEVICE_SUNXI_NPU, 0x803, METHOD_BUFFERED, FILE_WRITE_ACCESS)
+#define IOCTL_SUNXI_NPU_BIND_BUFFER       CTL_CODE(FILE_DEVICE_SUNXI_NPU, 0x804, METHOD_BUFFERED, FILE_READ_ACCESS | FILE_WRITE_ACCESS)
+#define IOCTL_SUNXI_NPU_UNBIND_BUFFER     CTL_CODE(FILE_DEVICE_SUNXI_NPU, 0x805, METHOD_BUFFERED, FILE_WRITE_ACCESS)
+#define IOCTL_SUNXI_NPU_SUBMIT_JOB        CTL_CODE(FILE_DEVICE_SUNXI_NPU, 0x806, METHOD_BUFFERED, FILE_READ_ACCESS | FILE_WRITE_ACCESS)
+#define IOCTL_SUNXI_NPU_CANCEL_JOB        CTL_CODE(FILE_DEVICE_SUNXI_NPU, 0x807, METHOD_BUFFERED, FILE_WRITE_ACCESS)
+#define IOCTL_SUNXI_NPU_FAULT_DIAG        CTL_CODE(FILE_DEVICE_SUNXI_NPU, 0x808, METHOD_BUFFERED, FILE_READ_ACCESS)
+
+typedef struct _SUNXI_NPU_QUERY_OUT {
+    ULONG ChipId;
+    ULONG ChipRev;
+    ULONG CustomerId;
+    ULONG ProductId;
+    ULONG EcoId;
+    ULONG ChipDate;
+    ULONG IsIdle;
+    ULONG JobsCompleted;
+    ULONG Faults;
+} SUNXI_NPU_QUERY_OUT;
+
+typedef struct _SUNXI_NPU_PING_OUT {
+    ULONG EventId;
+    ULONG IrqStatus;
+    ULONG FeDmaAddress;
+} SUNXI_NPU_PING_OUT;
+
+typedef struct _SUNXI_NPU_BIND_REQ {
+    ULONGLONG CapacityBytes;
+    ULONG     Access; /* NPU_ACCESS: 1=R, 2=W, 3=RW */
+    ULONG     Reserved;
+} SUNXI_NPU_BIND_REQ;
+
+typedef struct _SUNXI_NPU_BIND_OUT {
+    NPU_MAPPING Mapping;
+    ULONGLONG   DmaPhysAddr;
+} SUNXI_NPU_BIND_OUT;
+
+typedef struct _SUNXI_NPU_SUBMIT_REQ {
+    NPU_GRAPH Graph;
+    ULONG     ViewCount;
+    NPU_VIEW  Views[NPU_MAX_PORTS];
+    ULONG     CmdDwords; /* optional Vivante FE command words following this struct */
+    ULONG     Reserved;
+} SUNXI_NPU_SUBMIT_REQ;
+
+typedef struct _SUNXI_NPU_SUBMIT_OUT {
+    NPU_JOB   Job;
+    ULONG     Termination; /* NPU_TERMINATION */
+    ULONG     EventId;
+    ULONG     IrqStatus;
+    ULONG     AxiStatus;
+    ULONG     MmuStatus;
+    ULONG     MmuExcepAddr;
+} SUNXI_NPU_SUBMIT_OUT;
+
+typedef struct _SUNXI_NPU_FAULT_DIAG_OUT {
+    ULONG AxiStatus;
+    ULONG MmuStatus;
+    ULONG MmuExcepAddr;
+    ULONG FeDmaAddress;
+    ULONG FeStatus;
+} SUNXI_NPU_FAULT_DIAG_OUT;

@@ -1,0 +1,62 @@
+; SPDX-License-Identifier: GPL-2.0-or-later
+; Non-installable review candidate. Keep RADXA400 unpublished in firmware.
+[Version]
+Signature="$Windows NT$"
+Class=Net
+ClassGuid={4d36e972-e325-11ce-bfc1-08002be10318}
+Provider=%Provider%
+CatalogFile=sunxi_gmac.cat
+DriverVer=12/07/2026,0.1.0.0
+PnpLockdown=1
+
+[Manufacturer]
+%Provider%=Models,NTarm64.10.0...26100
+
+[Models.NTarm64.10.0...26100]
+%DeviceDescription%=Install,ACPI\RADXA400
+
+[ControlFlags]
+ExcludeFromSelect=*
+
+[DestinationDirs]
+DriverCopy=13
+
+[SourceDisksNames]
+1=%DiskName%
+
+[SourceDisksFiles]
+sunxi_gmac.sys=1
+
+[Install.NT]
+Characteristics=0x4
+BusType=15
+CopyFiles=DriverCopy
+AddReg=NetworkRegistration
+*IfType=6
+*MediaType=0
+*PhysicalMediaType=14
+
+[DriverCopy]
+sunxi_gmac.sys
+
+[NetworkRegistration]
+HKR,Ndi,Service,0,"sunxi_gmac"
+HKR,Ndi,CoServices,0x00010000,"sunxi_gmac"
+HKR,Ndi\Interfaces,UpperRange,0,"ndis5"
+HKR,Ndi\Interfaces,LowerRange,0,"ethernet"
+
+[Install.NT.Services]
+AddService=sunxi_gmac,0x00000002,Service
+
+[Service]
+DisplayName=%DeviceDescription%
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%13%\sunxi_gmac.sys
+LoadOrderGroup=NDIS
+
+[Strings]
+Provider="ClassFun"
+DeviceDescription="Allwinner GMAC0 Ethernet (candidate)"
+DiskName="Allwinner GMAC0 Ethernet Driver"

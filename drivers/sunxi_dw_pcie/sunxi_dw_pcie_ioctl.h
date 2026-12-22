@@ -1,0 +1,67 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+#pragma once
+
+#ifdef _KERNEL_MODE
+#include <ntddk.h>
+#else
+#include <windows.h>
+#endif
+
+/* {E1504A7B-1500-49E1-8A4C-557200000150} */
+DEFINE_GUID(GUID_DEVINTERFACE_SUNXI_PCIE,
+    0xe1504a7b, 0x1500, 0x49e1, 0x8a, 0x4c, 0x55, 0x72, 0x00, 0x00, 0x01, 0x50);
+
+#define FILE_DEVICE_SUNXI_PCIE           0x8024u
+#define IOCTL_SUNXI_PCIE_QUERY_LINK      CTL_CODE(FILE_DEVICE_SUNXI_PCIE, 0x800, METHOD_BUFFERED, FILE_READ_ACCESS)
+#define IOCTL_SUNXI_PCIE_CFG_READ32      CTL_CODE(FILE_DEVICE_SUNXI_PCIE, 0x801, METHOD_BUFFERED, FILE_READ_ACCESS)
+#define IOCTL_SUNXI_PCIE_CFG_WRITE32     CTL_CODE(FILE_DEVICE_SUNXI_PCIE, 0x802, METHOD_BUFFERED, FILE_WRITE_ACCESS)
+#define IOCTL_SUNXI_PCIE_START_LINK      CTL_CODE(FILE_DEVICE_SUNXI_PCIE, 0x803, METHOD_BUFFERED, FILE_WRITE_ACCESS)
+#define IOCTL_SUNXI_PCIE_PROGRAM_IATU    CTL_CODE(FILE_DEVICE_SUNXI_PCIE, 0x804, METHOD_BUFFERED, FILE_WRITE_ACCESS)
+#define IOCTL_SUNXI_PCIE_GET_MSI_STATUS  CTL_CODE(FILE_DEVICE_SUNXI_PCIE, 0x805, METHOD_BUFFERED, FILE_READ_ACCESS)
+
+typedef struct _SUNXI_PCIE_LINK_OUT {
+    ULONG VendorDeviceId;
+    ULONG ClassRevision;
+    ULONG LinkSpeed;
+    ULONG LinkWidth;
+    ULONG LinkUp;
+    ULONG MsiCount;
+    ULONG PcieCapOffset;
+    ULONG MsiCapOffset;
+} SUNXI_PCIE_LINK_OUT;
+
+typedef struct _SUNXI_PCIE_CFG_REQ {
+    UCHAR Bus;
+    UCHAR Device;
+    UCHAR Function;
+    UCHAR Reserved;
+    ULONG Offset;
+} SUNXI_PCIE_CFG_REQ;
+
+typedef struct _SUNXI_PCIE_CFG_WRITE_REQ {
+    UCHAR Bus;
+    UCHAR Device;
+    UCHAR Function;
+    UCHAR Reserved;
+    ULONG Offset;
+    ULONG Value;
+} SUNXI_PCIE_CFG_WRITE_REQ;
+
+typedef struct _SUNXI_PCIE_CFG_OUT {
+    ULONG Value;
+} SUNXI_PCIE_CFG_OUT;
+
+typedef struct _SUNXI_PCIE_IATU_REQ {
+    ULONG     Region;    /* 1..15 (region 0 reserved for CFG) */
+    ULONG     Type;      /* DWC_IATU_TYPE_MEM=0, DWC_IATU_TYPE_IO=2 */
+    ULONGLONG CpuBase;
+    ULONGLONG PciTarget;
+    ULONG     SizeBytes;
+    ULONG     Reserved;
+} SUNXI_PCIE_IATU_REQ;
+
+typedef struct _SUNXI_PCIE_MSI_STATUS_OUT {
+    ULONG TotalMsiCount;
+    ULONG PendingMask;
+    ULONG VectorCounts[32];
+} SUNXI_PCIE_MSI_STATUS_OUT;

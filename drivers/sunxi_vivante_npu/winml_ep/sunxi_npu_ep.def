@@ -1,0 +1,37 @@
+; SPDX-License-Identifier: GPL-2.0-or-later
+LIBRARY sunxi_npu_ep
+EXPORTS
+    CreateEpFactories
+    ReleaseEpFactory
+    SunxiNpuEpGetPluginInfo
+    SunxiNpuEpOpen
+    SunxiNpuEpOpenByLuid
+    SunxiNpuEpClose
+    SunxiNpuEpQueryDeviceInfo
+    SunxiNpuEpPingHardware
+    SunxiNpuEpQueryMemory
+    SunxiNpuEpQueryHealth
+    SunxiNpuEpQueryFault
+    SunxiNpuEpQueryClock
+    SunxiNpuEpQueryClockTrace
+    SunxiNpuEpRunQConv3V4
+    SunxiNpuEpRunWide
+    SunxiNpuRunDirectML
+    SunxiNpuRecordDirectML
+    SunxiNpuEpSubmitFeStream
+    SunxiNpuEpSubmitNbg
+    SunxiNpuEpRunNbg
+    SunxiNpuEpRunNbgTensors
+    SunxiNpuEpQueryGraphStats
+    SunxiEpGetNbgTensorInfo
+    SunxiNpuEpRunConv2dFp32
+    SunxiNpuEpRunConv2dFp16
+    SunxiNpuEpRunGemmFp32
+    SunxiEpClassifyNode
+    SunxiEpParseNbgHeader
+    SunxiEpExecConv2dFp32
+    SunxiEpExecGemmFp32
+    SunxiEpExecPool2dFp32
+    SunxiEpExecReluFp32
+    SunxiEpExecAddFp32
+    SunxiEpExecMulFp32

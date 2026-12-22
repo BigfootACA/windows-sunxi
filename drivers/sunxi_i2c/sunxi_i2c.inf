@@ -1,0 +1,52 @@
+; SPDX-License-Identifier: GPL-2.0-or-later
+[Version]
+Signature="$WINDOWS NT$"
+Class=System
+ClassGuid={4d36e97d-e325-11ce-bfc1-08002be10318}
+Provider=%ProviderName%
+CatalogFile=sunxi_i2c.cat
+DriverVer=04/01/2025,1.0.0.0
+PnpLockdown=1
+
+[Manufacturer]
+%ProviderName%=Models,NTarm64.10.0...26100
+
+[Models.NTarm64.10.0...26100]
+%DeviceDescription%=TwiInstall,ACPI\RADXA110
+
+[DestinationDirs]
+TwiCopy=13
+
+[SourceDisksNames]
+1=%DiskName%
+
+[SourceDisksFiles]
+sunxi_i2c.sys=1
+
+[TwiInstall.NT]
+CopyFiles=TwiCopy
+
+[TwiCopy]
+sunxi_i2c.sys
+
+[TwiInstall.NT.Services]
+AddService=sunxi_i2c,0x00000002,TwiService
+
+[TwiService]
+DisplayName=%DeviceDescription%
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%13%\sunxi_i2c.sys
+Dependencies=SpbCx
+
+[TwiInstall.NT.Wdf]
+KmdfService=sunxi_i2c,TwiWdf
+
+[TwiWdf]
+KmdfLibraryVersion=$KMDFVERSION$
+
+[Strings]
+ProviderName="ClassFun"
+DeviceDescription="Allwinner I2C Controller"
+DiskName="Allwinner I2C Controller Driver"

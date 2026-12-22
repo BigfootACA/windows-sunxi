@@ -1,0 +1,54 @@
+<Project DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+<ItemGroup Label="ProjectConfigurations">
+<ProjectConfiguration Include="Debug|ARM64"><Configuration>Debug</Configuration><Platform>ARM64</Platform></ProjectConfiguration>
+<ProjectConfiguration Include="Release|ARM64"><Configuration>Release</Configuration><Platform>ARM64</Platform></ProjectConfiguration>
+</ItemGroup>
+<PropertyGroup Label="Globals"><ProjectGuid>{D920F114-5B12-4A43-9021-4E5055000920}</ProjectGuid></PropertyGroup>
+<Import Project="npu_profile.props"/>
+<Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props"/>
+<PropertyGroup Label="Configuration"><ConfigurationType>Driver</ConfigurationType><PlatformToolset>WindowsKernelModeDriver10.0</PlatformToolset><DriverType>WDM</DriverType><DriverTargetPlatform>Universal</DriverTargetPlatform><TargetVersion>Windows10</TargetVersion></PropertyGroup>
+<Import Project="$(VCTargetsPath)\Microsoft.Cpp.props"/>
+<Import Project="npu_version.props"/>
+<Import Project="..\..\props\sunxi.props"/>
+<PropertyGroup>
+  <Inf2CatWindowsVersionList Condition="'$(SunxiProfile)' == 'A53'">10_VB_ARM64,10_CO_ARM64,10_NI_ARM64,10_GE_ARM64</Inf2CatWindowsVersionList>
+  <Inf2CatWindowsVersionList Condition="'$(SunxiProfile)' == 'A55'">10_NI_ARM64,10_GE_ARM64</Inf2CatWindowsVersionList>
+</PropertyGroup>
+<ItemDefinitionGroup>
+  <ClCompile>
+    <AdditionalOptions>$(NpuArch) %(AdditionalOptions)</AdditionalOptions>
+    <PreprocessorDefinitions Condition="'$(SunxiProfile)' == 'A53'">SUNXI_NPU_A53;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    <PreprocessorDefinitions>SUNXI_WDM;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    <PreprocessorDefinitions Condition="'$(SunxiNpuBoardVerify)' == 'true'">SUNXI_NPU_BOARD_VERIFY;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+  </ClCompile>
+  <Link>
+    <AdditionalDependencies>$(DDK_LIB_PATH)\displib.lib;$(DDK_LIB_PATH)\cng.lib;%(AdditionalDependencies)</AdditionalDependencies>
+  </Link>
+</ItemDefinitionGroup>
+<ItemGroup>
+<ClCompile Include="driver.c"/>
+<ClCompile Include="npu_mcdm.c"/>
+<ClCompile Include="npu_escape.c"/>
+<ClCompile Include="npu_hw.c"/>
+<ClCompile Include="vip_v83.c"/>
+<ClCompile Include="vip_nbg.c"/>
+<Inf Include="$(IntDir)profile\sunxi_vivante_npu.inf"/>
+<FilesToPackage Include="$(TargetPath)"/>
+<FilesToPackage Include="$(SunxiOutputRoot)bin\$(Platform)\$(Configuration)\sunxi_npu_umd12\sunxi_npu_umd12.dll"/>
+<FilesToPackage Include="$(SunxiOutputRoot)bin\$(Platform)\$(Configuration)\sunxi_npu_ep\sunxi_npu_ep.dll"/>
+<ProjectReference Include="umd12\sunxi_npu_umd12.vcxproj"><Project>{D920F114-5B12-4A43-9021-4E5055120920}</Project><SetPlatform>Platform=$(Platform)</SetPlatform><ReferenceOutputAssembly>false</ReferenceOutputAssembly><LinkLibraryDependencies>false</LinkLibraryDependencies></ProjectReference>
+<!-- The probe project builds the matching EP once and stages a runnable pair. -->
+<ProjectReference Include="winml_ep\sunxi_npu_probe.vcxproj"><Project>{D920F114-5B12-4A43-9021-4E5055AA0920}</Project><SetPlatform>Platform=$(Platform)</SetPlatform><ReferenceOutputAssembly>false</ReferenceOutputAssembly><LinkLibraryDependencies>false</LinkLibraryDependencies></ProjectReference>
+<ProjectReference Include="..\..\lib\sunxi_common\sunxi_common_wdm.vcxproj"><Project>{9FE81D62-0962-4B80-A468-24FC8F237E51}</Project>
+  <AdditionalProperties>SunxiOutputRoot=$(SunxiOutputRoot);_NT_TARGET_VERSION=$(_NT_TARGET_VERSION)</AdditionalProperties></ProjectReference>
+</ItemGroup>
+<Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets"/>
+<Target Name="GenerateNpuInf" BeforeTargets="StampInf">
+  <MakeDir Directories="$(IntDir)profile"/>
+  <PropertyGroup>
+    <NpuInf>$([System.IO.File]::ReadAllText('$(ProjectDir)sunxi_vivante_npu.inf').Replace('NTarm64.10.0...19041', 'NTarm64.10.0...$(NpuTargetBuild)'))</NpuInf>
+  </PropertyGroup>
+  <WriteLinesToFile File="$(IntDir)profile\sunxi_vivante_npu.inf" Lines="$([MSBuild]::Escape('$(NpuInf)'))"
+                    Overwrite="true" WriteOnlyWhenDifferent="true"/>
+</Target>
+</Project>

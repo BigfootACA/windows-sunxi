@@ -1,0 +1,58 @@
+; SPDX-License-Identifier: GPL-2.0-or-later
+[Version]
+Signature="$WINDOWS NT$"
+Class=System
+ClassGuid={4d36e97d-e325-11ce-bfc1-08002be10318}
+Provider=%ProviderName%
+CatalogFile=sunxi_wireless_power.cat
+DriverVer=12/20/2026,1.2.1.0
+PnpLockdown=1
+
+[Manufacturer]
+%ProviderName%=WlanModels,NTarm64.10.0...26100
+
+[WlanModels.NTarm64.10.0...26100]
+%DeviceDescription%=WlanInstall,ACPI\RADXA410
+
+[DestinationDirs]
+WlanCopy=13
+
+[SourceDisksNames]
+1=%DiskName%
+
+[SourceDisksFiles]
+sunxi_wireless_power.sys=1
+
+[WlanInstall.NT]
+CopyFiles=WlanCopy
+
+[WlanCopy]
+sunxi_wireless_power.sys
+
+[WlanInstall.NT.HW]
+AddReg=WlanHwReg
+
+[WlanHwReg]
+; IOCTL_SUNXI_WLAN_POWER_CYCLE (sunxi_wlan_ioctl.h): SYSTEM and Administrators only.
+HKR,,Security,,"D:P(A;;GA;;;SY)(A;;GA;;;BA)"
+
+[WlanInstall.NT.Services]
+AddService=sunxi_wireless_power,0x00000002,WlanService
+
+[WlanService]
+DisplayName=%DeviceDescription%
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%13%\sunxi_wireless_power.sys
+
+[WlanInstall.NT.Wdf]
+KmdfService=sunxi_wireless_power,WlanWdf
+
+[WlanWdf]
+KmdfLibraryVersion=$KMDFVERSION$
+
+[Strings]
+ProviderName="ClassFun"
+DeviceDescription="Allwinner Wireless Module Power Sequencer"
+DiskName="Allwinner USB WLAN Power Sequencer Driver"

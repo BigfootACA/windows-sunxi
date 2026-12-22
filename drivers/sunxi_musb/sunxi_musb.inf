@@ -1,0 +1,64 @@
+; SPDX-License-Identifier: GPL-2.0-or-later
+[Version]
+Signature="$WINDOWS NT$"
+Class=USB
+ClassGuid={36fc9e60-c465-11cf-8056-444553540000}
+Provider=%Provider%
+CatalogFile=sunxi_musb.cat
+DriverVer=12/13/2026,1.0.0.2
+PnpLockdown=1
+
+[Manufacturer]
+%Provider%=Models,NTarm64.10.0...26100
+
+[Models.NTarm64.10.0...26100]
+%DeviceDualRole%=SunxiMusbDualRole,ACPI\RADXA340
+%DeviceFunction%=SunxiMusbFunction,ACPI\RADXA341
+%DeviceFunction%=SunxiMusbFunction,URS\SUNXI_MUSB_FUNCTION
+%DeviceHost%=SunxiMusbHost,ACPI\RADXA342
+%DeviceHost%=SunxiMusbHost,URS\SUNXI_MUSB_HOST
+
+[DestinationDirs]
+DriverFiles=13
+
+[SourceDisksNames]
+1=%Media%
+
+[SourceDisksFiles]
+sunxi_musb.sys=1
+
+[SunxiMusbDualRole.NT]
+CopyFiles=DriverFiles
+
+[SunxiMusbDualRole.NT.Services]
+AddService=sunxi_musb,0x00000002,SunxiMusbService
+
+[SunxiMusbFunction.NT]
+CopyFiles=DriverFiles
+
+[SunxiMusbFunction.NT.Services]
+AddService=sunxi_musb,0x00000002,SunxiMusbService
+
+[SunxiMusbHost.NT]
+CopyFiles=DriverFiles
+
+[SunxiMusbHost.NT.Services]
+AddService=sunxi_musb,0x00000002,SunxiMusbService
+
+[DriverFiles]
+sunxi_musb.sys
+
+[SunxiMusbService]
+DisplayName=%ServiceDesc%
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%13%\sunxi_musb.sys
+
+[Strings]
+Provider="ClassFun"
+DeviceDualRole="Allwinner MUSB Dual-Role USB 2.0 OTG Controller"
+DeviceFunction="Allwinner MUSB USB 2.0 Function Controller"
+DeviceHost="Allwinner MUSB USB 2.0 Host Controller"
+ServiceDesc="Allwinner MUSB Dual-Role USB Driver"
+Media="Allwinner ARM64 USB Driver Package"

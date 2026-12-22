@@ -1,0 +1,52 @@
+; SPDX-License-Identifier: GPL-2.0-or-later
+[Version]
+Signature="$WINDOWS NT$"
+Class=System
+ClassGuid={4d36e97d-e325-11ce-bfc1-08002be10318}
+Provider=%ProviderName%
+CatalogFile=sunxi_spi.cat
+DriverVer=04/01/2025,1.0.0.0
+PnpLockdown=1
+
+[Manufacturer]
+%ProviderName%=Models,NTarm64.10.0...26100
+
+[Models.NTarm64.10.0...26100]
+%DeviceDescription%=SpiInstall,ACPI\RADXA160
+
+[DestinationDirs]
+SpiCopy=13
+
+[SourceDisksNames]
+1=%DiskName%
+
+[SourceDisksFiles]
+sunxi_spi.sys=1
+
+[SpiInstall.NT]
+CopyFiles=SpiCopy
+
+[SpiCopy]
+sunxi_spi.sys
+
+[SpiInstall.NT.Services]
+AddService=sunxi_spi,0x00000002,SpiService
+
+[SpiService]
+DisplayName=%DeviceDescription%
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%13%\sunxi_spi.sys
+Dependencies=SpbCx
+
+[SpiInstall.NT.Wdf]
+KmdfService=sunxi_spi,SpiWdf
+
+[SpiWdf]
+KmdfLibraryVersion=$KMDFVERSION$
+
+[Strings]
+ProviderName="ClassFun"
+DeviceDescription="Allwinner SPI Controller"
+DiskName="Allwinner SPI Controller Driver"

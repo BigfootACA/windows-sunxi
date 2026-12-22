@@ -1,0 +1,57 @@
+; SPDX-License-Identifier: GPL-2.0-or-later
+[Version]
+Signature="$WINDOWS NT$"
+Class=ComputeAccelerator
+ClassGuid={f01a9d53-3ff6-48d2-9f97-c8a7004be10c}
+Provider=%Provider%
+CatalogFile=sunxi_vivante_npu.cat
+DriverVer=12/17/2026,32.0.34.16
+PnpLockdown=1
+
+[Manufacturer]
+%Provider%=Models,NTarm64.10.0...19041
+
+[Models.NTarm64.10.0...19041]
+%DeviceName%=SunxiNpu,ACPI\RADXA920
+
+[DestinationDirs]
+DriverFiles=13
+
+[SourceDisksNames]
+1=%Media%
+
+[SourceDisksFiles]
+sunxi_vivante_npu.sys=1
+sunxi_npu_umd12.dll=1
+sunxi_npu_ep.dll=1
+
+[SunxiNpu.NT]
+FeatureScore=F9
+CopyFiles=DriverFiles
+AddReg=SunxiNpu.UMD
+
+[SunxiNpu.UMD]
+HKR,,DXCoreAttributes,0x00010000,"{D46140C4-ADD7-451B-9E56-06FE8C3B58ED}"
+; DXGK indexes this REG_MULTI_SZ by D3D version. D3D12 uses slot four.
+; This compute-only DLL exports OpenAdapter12 only.
+HKR,,UserModeDriverName,0x00010000,"%13%\sunxi_npu_umd12.dll","%13%\sunxi_npu_umd12.dll","%13%\sunxi_npu_umd12.dll","%13%\sunxi_npu_umd12.dll"
+
+[DriverFiles]
+sunxi_vivante_npu.sys
+sunxi_npu_umd12.dll
+sunxi_npu_ep.dll
+
+[SunxiNpu.NT.Services]
+AddService=sunxi_vivante_npu,0x00000002,SunxiNpuService
+
+[SunxiNpuService]
+DisplayName=%DeviceName%
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%13%\sunxi_vivante_npu.sys
+
+[Strings]
+Provider="ClassFun"
+DeviceName="Vivante VIP9000 NPU"
+Media="Allwinner ARM64 AI Accelerator Driver Package"

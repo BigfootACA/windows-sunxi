@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Package xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
+         xmlns:uap17="http://schemas.microsoft.com/appx/manifest/uap/windows10/17"
+         IgnorableNamespaces="uap17">
+  <Identity Name="ClassFun.VivanteVIP9000.WinML"
+            Publisher="CN=ClassFun Windows Driver Sign Certificate, OU=ClassFun Certificate Service, O=ClassFun, S=Fujian, C=CN"
+            ProcessorArchitecture="arm64" Version="32.0.31.3"/>
+  <Properties>
+    <Framework>true</Framework>
+    <DisplayName>Vivante VIP9000 Windows ML provider</DisplayName>
+    <PublisherDisplayName>ClassFun</PublisherDisplayName>
+    <Logo>Logo.png</Logo>
+  </Properties>
+  <Resources><Resource Language="en-US"/></Resources>
+  <Dependencies>
+    <TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.26100.0" MaxVersionTested="10.0.26300.0"/>
+  </Dependencies>
+  <Extensions>
+    <uap17:Extension Category="windows.packageExtension">
+      <uap17:PackageExtension Name="com.microsoft.windowsmlruntime.executionprovider.3"
+          Id="SunxiVivanteNpuExecutionProvider" DisplayName="Vivante VIP9000 NPU">
+        <uap17:Properties>
+          <ProviderName>SunxiVivanteNpuExecutionProvider</ProviderName>
+          <ProviderPath>sunxi_npu_ep.dll</ProviderPath>
+        </uap17:Properties>
+      </uap17:PackageExtension>
+    </uap17:Extension>
+  </Extensions>
+</Package>
+

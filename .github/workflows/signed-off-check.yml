@@ -1,0 +1,21 @@
+name: Signed-off-by and commit format check
+
+on:
+  pull_request:
+
+jobs:
+  check-commits:
+    name: DCO Signed-off-by and 80-char line wrap
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Validate Signed-off-by and commit message formatting
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: python3 tools/ci/check-commits.py

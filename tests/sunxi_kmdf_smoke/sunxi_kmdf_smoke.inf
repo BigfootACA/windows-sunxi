@@ -1,0 +1,51 @@
+; SPDX-License-Identifier: GPL-2.0-or-later
+[Version]
+Signature="$WINDOWS NT$"
+Class=System
+ClassGuid={4d36e97d-e325-11ce-bfc1-08002be10318}
+Provider=%ProviderName%
+CatalogFile=sunxi_kmdf_smoke.cat
+DriverVer=04/01/2025,1.0.0.0
+PnpLockdown=1
+
+[Manufacturer]
+%ProviderName%=SmokeModels,NTarm64.10.0...26100
+
+[SmokeModels.NTarm64.10.0...26100]
+%DeviceDescription%=SmokeInstall,Root\SunxiKmdfSmoke
+
+[DestinationDirs]
+SmokeCopy=13
+
+[SourceDisksNames]
+1=%DiskName%
+
+[SourceDisksFiles]
+sunxi_kmdf_smoke.sys=1
+
+[SmokeInstall.NT]
+CopyFiles=SmokeCopy
+
+[SmokeCopy]
+sunxi_kmdf_smoke.sys
+
+[SmokeInstall.NT.Services]
+AddService=sunxi_kmdf_smoke,0x00000002,SmokeService
+
+[SmokeService]
+DisplayName=%DeviceDescription%
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%13%\sunxi_kmdf_smoke.sys
+
+[SmokeInstall.NT.Wdf]
+KmdfService=sunxi_kmdf_smoke,SmokeWdf
+
+[SmokeWdf]
+KmdfLibraryVersion=$KMDFVERSION$
+
+[Strings]
+ProviderName="ClassFun"
+DeviceDescription="Allwinner KMDF Smoke Test"
+DiskName="Allwinner KMDF Smoke Test Driver"

@@ -1,0 +1,39 @@
+name: Dev release
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: dev-release
+  cancel-in-progress: false
+
+jobs:
+  build:
+    uses: ./.github/workflows/build-arm64-drivers.yml
+    secrets: inherit
+
+  release:
+    needs: build
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Download built driver package
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-sunxi-arm64-drivers
+          path: staging
+
+      - name: Archive 7z bundle and publish rolling dev prerelease
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: bash tools/ci/publish-dev-release.sh staging

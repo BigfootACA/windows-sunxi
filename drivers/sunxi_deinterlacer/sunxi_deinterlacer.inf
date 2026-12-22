@@ -1,0 +1,45 @@
+; SPDX-License-Identifier: GPL-2.0-or-later
+[Version]
+Signature="$WINDOWS NT$"
+Class=MEDIA
+ClassGuid={4d36e96c-e325-11ce-bfc1-08002be10318}
+Provider=%Provider%
+CatalogFile=sunxi_deinterlacer.cat
+DriverVer=12/16/2026,1.0.0.5
+PnpLockdown=1
+
+[Manufacturer]
+%Provider%=Models,NTarm64.10.0...26100
+
+[Models.NTarm64.10.0...26100]
+%DeviceName%=SunxiDeinterlacer,ACPI\RADXA940
+
+[DestinationDirs]
+DriverFiles=13
+
+[SourceDisksNames]
+1=%Media%
+
+[SourceDisksFiles]
+sunxi_deinterlacer.sys=1
+
+[SunxiDeinterlacer.NT]
+CopyFiles=DriverFiles
+
+[DriverFiles]
+sunxi_deinterlacer.sys
+
+[SunxiDeinterlacer.NT.Services]
+AddService=sunxi_deinterlacer,0x00000002,SunxiDeinterlacerService
+
+[SunxiDeinterlacerService]
+DisplayName=%DeviceName%
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%13%\sunxi_deinterlacer.sys
+
+[Strings]
+Provider="ClassFun"
+DeviceName="Allwinner Video De-interlacer (DI)"
+Media="Allwinner ARM64 Multimedia Driver Package"
