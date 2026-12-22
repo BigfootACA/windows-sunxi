@@ -17,6 +17,7 @@ extern "C" {
 #include "dp_alt.hxx"
 #include "de352_hw_planes.hxx"
 #include "de352_awonder.hxx"
+#include "hdmi_audio_provider.hxx"
 
 #define DOD_MAX_OUTPUTS 3u
 #define DOD_MAX_SOURCES 2u
@@ -148,6 +149,7 @@ struct Adapter {
     SUNXI_GPU_ACCEL_CLIENTS Accel;  /* G2D and video engine, bound when their drivers are present */
     SUNXI_HOTPLUG *Hotplug;
     SUNXI_DP_ALT_CLIENT DpAlt;
+    SUNXI_HDMI_AUDIO_PROVIDER HdmiAudio;
 
     WCHAR AdapterName[128];
     WCHAR ChipType[128];

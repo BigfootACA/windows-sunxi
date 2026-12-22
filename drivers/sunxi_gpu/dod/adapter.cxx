@@ -336,6 +336,7 @@ static NTSTATUS Add(PDEVICE_OBJECT pdo, PVOID *context)
     }
     KeInitializeMutex(&a->Lifecycle, 0);
     ExInitializeRundownProtection(&a->Access);
+    SunxiHdmiAudioProviderInit(&a->HdmiAudio, a);
     *context = a;
     return STATUS_SUCCESS;
 }
@@ -343,6 +344,8 @@ static NTSTATUS Add(PDEVICE_OBJECT pdo, PVOID *context)
 static NTSTATUS Start(PVOID context, DXGK_START_INFO *, DXGKRNL_INTERFACE *dxg, ULONG *views, ULONG *children)
 {
     auto a = static_cast<Adapter *>(context);
+    bool publishHdmiAudio = false;
+    {
     LifecycleGuard guard(a);
     *views = *children = 0;
     if (a->Started) return STATUS_INVALID_DEVICE_STATE;
@@ -469,6 +472,9 @@ static NTSTATUS Start(PVOID context, DXGK_START_INFO *, DXGKRNL_INTERFACE *dxg, 
 
     ProbeStageB(a);
     UpdateAdapterIdentity(a);
+    SunxiHdmiAudioProviderInit(&a->HdmiAudio, a);
+    SunxiHdmiAudioProviderSyncFromAdapter(&a->HdmiAudio);
+    publishHdmiAudio = (a->Pipe.MappedHdmi && a->HdmiTargetId < a->OutputCount);
     a->HpdActive = SunxiGpuHasFeature(a->FeatureMask, SUNXI_GPU_FEAT_HDMI_DDC_HPD) && (a->Hotplug != nullptr);
     a->HpdResumePending = false;
 
@@ -524,12 +530,19 @@ static NTSTATUS Start(PVOID context, DXGK_START_INFO *, DXGKRNL_INTERFACE *dxg, 
         TraceLoggingUInt32(a->OutputCount, "OutputCount"),
         TraceLoggingUInt32(a->SourceCount, "SourceCount"),
         TraceLoggingUInt32(a->Outputs[0].ModeCount, "ModeCount"));
+    }
+    if (publishHdmiAudio) {
+        SunxiHdmiAudioProviderPublish(&a->HdmiAudio, a->Pdo);
+    }
     return STATUS_SUCCESS;
 }
 
 static NTSTATUS Finish(PVOID context, bool release, DXGK_DISPLAY_INFORMATION *info)
 {
     auto a = static_cast<Adapter *>(context);
+    bool unpublishHdmiAudio = false;
+    NTSTATUS result = release ? STATUS_DEVICE_NOT_READY : STATUS_SUCCESS;
+    {
     LifecycleGuard guard(a);
     if (InterlockedExchange(&a->Started, 0)) {
         const SourceSlot &src0 = a->Sources[0];
@@ -590,6 +603,7 @@ static NTSTATUS Finish(PVOID context, bool release, DXGK_DISPLAY_INFORMATION *in
             SunxiGpuWddmStopAdapter(a);
         }
 
+        SunxiHdmiAudioProviderDetach(&a->HdmiAudio);
         StopStageB(a);
         for (ULONG s = 0; s < DOD_MAX_SOURCES; ++s) {
             De352CursorDestroy(&a->Sources[s].Cursor);
@@ -618,9 +632,14 @@ static NTSTATUS Finish(PVOID context, bool release, DXGK_DISPLAY_INFORMATION *in
             TraceLoggingBoolean(release, "ReleasePost"),
             TraceLoggingBoolean(visibleMapping, "VisibleMapping"),
             TraceLoggingNTStatus(s, "Status"));
-        return s;
+        unpublishHdmiAudio = true;
+        result = s;
     }
-    return release ? STATUS_DEVICE_NOT_READY : STATUS_SUCCESS;
+    }
+    if (unpublishHdmiAudio) {
+        SunxiHdmiAudioProviderUnpublish(&a->HdmiAudio);
+    }
+    return result;
 }
 
 static NTSTATUS Stop(PVOID context) { return Finish(context, false, nullptr); }
@@ -635,7 +654,9 @@ static NTSTATUS ReleasePost(PVOID context, D3DDDI_VIDEO_PRESENT_TARGET_ID target
 
 static NTSTATUS Remove(PVOID context)
 {
+    auto a = static_cast<Adapter *>(context);
     Stop(context);
+    SunxiHdmiAudioProviderDestroy(&a->HdmiAudio);
     ExFreePool(context);
     return STATUS_SUCCESS;
 }
@@ -643,6 +664,9 @@ static NTSTATUS Remove(PVOID context)
 static NTSTATUS Power(PVOID context, ULONG uid, DEVICE_POWER_STATE state, POWER_ACTION)
 {
     auto a = static_cast<Adapter *>(context);
+    bool publishHdmiAudio = false;
+    bool notifyHdmiAudio = false;
+    {
     LifecycleGuard guard(a);
     if ((uid >= a->OutputCount && uid != DISPLAY_ADAPTER_HW_ID) ||
         state < PowerDeviceD0 || state > PowerDeviceD3) {
@@ -691,7 +715,13 @@ static NTSTATUS Power(PVOID context, ULONG uid, DEVICE_POWER_STATE state, POWER_
                 }
             }
         }
-        return STATUS_SUCCESS;
+        if (a->Pipe.MappedHdmi && a->HdmiTargetId < a->OutputCount) {
+            SunxiHdmiAudioProviderInit(&a->HdmiAudio, a);
+            SunxiHdmiAudioProviderSyncFromAdapter(&a->HdmiAudio);
+            publishHdmiAudio = true;
+            notifyHdmiAudio = true;
+        }
+        goto power_done;
     }
 
     if (InterlockedExchange(&a->AdapterD0, 0) && !a->RundownComplete) {
@@ -717,8 +747,36 @@ static NTSTATUS Power(PVOID context, ULONG uid, DEVICE_POWER_STATE state, POWER_
                                              SUNXI_GPU_FEAT_DP |
                                              SUNXI_GPU_FEAT_DSI |
                                              SUNXI_GPU_FEAT_GPU_CORE)) != 0u;
+    SunxiHdmiAudioProviderDetach(&a->HdmiAudio);
     StopStageB(a);
+power_done:
+    ;
+    }
+    if (publishHdmiAudio) {
+        SunxiHdmiAudioProviderPublish(&a->HdmiAudio, a->Pdo);
+    }
+    if (notifyHdmiAudio) {
+        SunxiHdmiAudioProviderNotifySinkChange(&a->HdmiAudio);
+    }
     return STATUS_SUCCESS;
+}
+
+static const GUID kGuidSunxiHdmiAudio = {
+    0x7b82c3e1, 0x9f42, 0x4d5a, { 0xa6, 0xb8, 0x1c, 0x3e, 0x9f, 0x40, 0x71, 0x10 }
+};
+
+static NTSTATUS APIENTRY DodQueryInterface(IN_CONST_PVOID context, IN_PQUERY_INTERFACE qi)
+{
+    if (!qi || !qi->InterfaceType || !qi->Interface) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (RtlEqualMemory(qi->InterfaceType, &kGuidSunxiHdmiAudio, sizeof(GUID))) {
+        auto *a = static_cast<Adapter *>(const_cast<PVOID>(context));
+        if (!a || !a->Started) return STATUS_DEVICE_NOT_READY;
+        return SunxiHdmiAudioProviderQueryInterface(
+            &a->HdmiAudio, qi->InterfaceType, qi->Size, qi->Version, qi->Interface);
+    }
+    return STATUS_NOT_SUPPORTED;
 }
 
 static NTSTATUS Io(PVOID, ULONG, VIDEO_REQUEST_PACKET *) { return STATUS_NOT_SUPPORTED; }
@@ -872,6 +930,7 @@ extern "C" NTSTATUS DriverEntry(PDRIVER_OBJECT object, PUNICODE_STRING path)
     dd.DxgkDdiQueryChildStatus = sunxi_dod_adapter::StatusChild;
     dd.DxgkDdiQueryDeviceDescriptor = sunxi_dod_adapter::Descriptor;
     dd.DxgkDdiQueryAdapterInfo = sunxi_dod_adapter::Caps;
+    dd.DxgkDdiQueryInterface = DodQueryInterface;
     dd.DxgkDdiDispatchIoRequest = Io;
     dd.DxgkDdiInterruptRoutine = Interrupt;
     dd.DxgkDdiDpcRoutine = Dpc;

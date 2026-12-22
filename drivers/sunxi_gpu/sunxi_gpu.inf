@@ -5,7 +5,7 @@ Class=Display
 ClassGuid={4d36e968-e325-11ce-bfc1-08002be10318}
 Provider=%Provider%
 CatalogFile=sunxi_gpu.cat
-DriverVer=12/22/2026,1.0.0.668
+DriverVer=12/22/2026,1.0.0.687
 PnpLockdown=1
 
 [Manufacturer]

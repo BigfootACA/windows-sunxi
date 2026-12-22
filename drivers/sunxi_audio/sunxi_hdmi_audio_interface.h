@@ -22,6 +22,7 @@ DEFINE_GUID(GUID_SUNXI_HDMI_AUDIO_INTERFACE,
 #endif
 
 #define SUNXI_HDMI_AUDIO_INTERFACE_VERSION 1u
+#define SUNXI_HDMI_AUDIO_VERSION_DETACHED  0u
 #define SUNXI_HDMI_AUDIO_MAX_ELD_BYTES     128u
 
 typedef struct _SUNXI_HDMI_AUDIO_SINK_INFO {
@@ -86,4 +87,21 @@ typedef struct _SUNXI_HDMI_AUDIO_INTERFACE {
     PFN_SUNXI_HDMI_AUDIO_REGISTER_NOTIFY RegisterNotify;
     PFN_SUNXI_HDMI_AUDIO_UNREGISTER_NOTIFY UnregisterNotify;
 } SUNXI_HDMI_AUDIO_INTERFACE;
+
+/*
+ * Kernel callback object name used as a fallback interface query path when
+ * dxgkrnl does not forward custom IRP_MN_QUERY_INTERFACE GUIDs on the display
+ * adapter FDO to DxgkDdiQueryInterface.
+ */
+#define SUNXI_HDMI_AUDIO_CALLBACK_NAME L"\\Callback\\SunxiHdmiAudio"
+#define SUNXI_HDMI_AUDIO_QUERY_MAGIC   0x41485853u /* 'SXHA' */
+
+typedef struct _SUNXI_HDMI_AUDIO_QUERY_REQ {
+    UINT32 Magic;
+    USHORT Size;
+    USHORT Version;
+    const GUID *InterfaceType;
+    SUNXI_HDMI_AUDIO_INTERFACE *OutInterface;
+    NTSTATUS Status;
+} SUNXI_HDMI_AUDIO_QUERY_REQ;
 #endif

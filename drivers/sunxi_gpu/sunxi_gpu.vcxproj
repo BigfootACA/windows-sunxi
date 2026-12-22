@@ -25,6 +25,8 @@
 <ClCompile Include="dod\dp_combo_phy.cxx"/>
 <ClCompile Include="dod\dsi_pipeline.cxx"/>
 <ClCompile Include="dod\dp_alt.cxx"/>
+<ClCompile Include="dod\hdmi_audio_provider.cxx"/>
+<ClCompile Include="..\sunxi_audio\dw_hdmi_audio.c"/>
 <ClCompile Include="dod\stage_b_gate.c"/>
 <ClCompile Include="dod\stage_b.cxx"/>
 <ClCompile Include="dod\adapter.cxx"/>

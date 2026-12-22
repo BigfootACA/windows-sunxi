@@ -18,6 +18,23 @@ void OnHotplugChanged(void *ctx, unsigned long long generation, bool connected)
 
     a->Outputs[uid].Connected = connected;
 
+    SUNXI_HOTPLUG_SNAPSHOT snap = {};
+    bool isHdmi = a->Outputs[uid].IsHdmi;
+    const UINT32 pclk = a->Outputs[uid].CurrentTiming.hz;
+    if (connected && a->Hotplug && NT_SUCCESS(SunxiHotplugSnapshot(a->Hotplug, &snap)) &&
+        snap.connected && snap.length >= 128u) {
+        DOD_EDID_INFO parsed = {};
+        if (DodEdidParse(snap.edid, snap.length, &parsed) && parsed.valid) {
+            isHdmi = parsed.is_hdmi;
+        }
+        SunxiHdmiAudioProviderUpdateFromHotplug(
+            &a->HdmiAudio, generation, TRUE, isHdmi ? TRUE : FALSE, pclk, snap.edid, snap.length);
+    } else {
+        SunxiHdmiAudioProviderUpdateFromHotplug(
+            &a->HdmiAudio, generation, connected ? TRUE : FALSE, isHdmi ? TRUE : FALSE, pclk, nullptr, 0u);
+    }
+    SunxiHdmiAudioProviderNotifySinkChange(&a->HdmiAudio);
+
     DXGK_CHILD_STATUS cs = {};
     cs.Type = StatusConnection;
     cs.ChildUid = uid;
@@ -230,31 +247,39 @@ void RefreshOutputModes(Adapter *a, ULONG targetId)
         if (!NT_SUCCESS(SunxiHotplugSnapshot(a->Hotplug, &snap))) return;
 
         if (!snap.connected || snap.length < 128u) {
+            out->Connected = snap.connected;
             if (out->EdidGeneration != snap.generation || out->EdidLength != 0u) {
                 out->EdidGeneration = snap.generation;
                 out->EdidLength = 0u;
                 ResetOutputModesToBaseline(a, out);
             }
+            SunxiHdmiAudioProviderSyncFromAdapter(&a->HdmiAudio);
             return;
         }
 
-        if (out->EdidGeneration == snap.generation && out->EdidLength == snap.length && out->ModeCount > 0u) {
+        out->Connected = true;
+        const SIZE_T copyLen = (snap.length <= sizeof(out->Edid)) ? snap.length : sizeof(out->Edid);
+        if (out->EdidGeneration == snap.generation && out->EdidLength == copyLen && out->ModeCount > 0u) {
+            SunxiHdmiAudioProviderSyncFromAdapter(&a->HdmiAudio);
             return;
         }
 
+        RtlCopyMemory(out->Edid, snap.edid, copyLen);
         out->EdidGeneration = snap.generation;
-        out->EdidLength = snap.length;
+        out->EdidLength = copyLen;
 
         DOD_EDID_INFO parsed = {};
         if (!DodEdidParse(snap.edid, snap.length, &parsed) || !parsed.valid) {
             ResetOutputModesToBaseline(a, out);
+            SunxiHdmiAudioProviderSyncFromAdapter(&a->HdmiAudio);
             return;
         }
 
         out->IsHdmi = parsed.is_hdmi;
         out->ColorCaps = parsed.color;
-    out->VrrCaps = parsed.vrr;
+        out->VrrCaps = parsed.vrr;
         out->ModeCount = 0u;
+        SunxiHdmiAudioProviderSyncFromAdapter(&a->HdmiAudio);
 
         if (out->CurrentTiming.width != 0u) {
             out->Modes[out->ModeCount++] = out->CurrentTiming;

@@ -699,6 +699,19 @@ NTSTATUS APIENTRY WddmQueryInterface(
         }
         return STATUS_BUFFER_TOO_SMALL;
     }
+    static const GUID kGuidSunxiHdmiAudioInterface = {
+        0x7b82c3e1, 0x9f42, 0x4d5a, { 0xa6, 0xb8, 0x1c, 0x3e, 0x9f, 0x40, 0x71, 0x10 }
+    };
+    if (RtlEqualMemory(QueryInterface->InterfaceType, &kGuidSunxiHdmiAudioInterface, sizeof(GUID))) {
+        auto *a = static_cast<Adapter *>(const_cast<PVOID>(MiniportDeviceContext));
+        if (!a || !a->Started) return STATUS_DEVICE_NOT_READY;
+        return SunxiHdmiAudioProviderQueryInterface(
+            &a->HdmiAudio,
+            QueryInterface->InterfaceType,
+            QueryInterface->Size,
+            QueryInterface->Version,
+            QueryInterface->Interface);
+    }
     return STATUS_NOT_SUPPORTED;
 }
 #endif

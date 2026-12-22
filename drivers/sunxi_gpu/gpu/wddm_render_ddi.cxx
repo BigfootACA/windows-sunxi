@@ -468,6 +468,9 @@ NTSTATUS SunxiGpuInitializeWddmRenderDriver(
         outInit->DxgkDdiSetPowerComponentFState = WddmSetPowerComponentFState;
         outInit->DxgkDdiPowerRuntimeControlRequest = WddmPowerRuntimeControlRequest;
         outInit->DxgkDdiQueryChildRelations = dodBase->DxgkDdiQueryChildRelations;
+        if (!outInit->DxgkDdiQueryInterface) {
+            outInit->DxgkDdiQueryInterface = dodBase->DxgkDdiQueryInterface;
+        }
         outInit->DxgkDdiQueryChildStatus = dodBase->DxgkDdiQueryChildStatus;
         outInit->DxgkDdiQueryDeviceDescriptor = dodBase->DxgkDdiQueryDeviceDescriptor;
         outInit->DxgkDdiDispatchIoRequest = dodBase->DxgkDdiDispatchIoRequest;

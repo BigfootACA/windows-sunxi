@@ -233,6 +233,8 @@ NTSTATUS APIENTRY Commit(HANDLE ctx, const DXGKARG_COMMITVIDPN *q)
     using namespace sunxi_vidpn;
 
     auto *a = static_cast<Adapter *>(ctx);
+    bool notifyHdmiAudio = false;
+    {
     LifecycleGuard guard(a);
     if (!a->Started || !a->AdapterD0 || a->RundownComplete) return STATUS_DEVICE_NOT_READY;
     if (q->Flags.PathPoweredOff) return STATUS_SUCCESS;
@@ -415,6 +417,14 @@ NTSTATUS APIENTRY Commit(HANDLE ctx, const DXGKARG_COMMITVIDPN *q)
         De352GammaApply(a->Pipe.De, srcId, gw, gh, &a->Sources[srcId].Gamma);
     }
 
+    for (ULONG i = 0; i < targetCount; ++i) {
+        if (targetIds[i] == a->HdmiTargetId) {
+            SunxiHdmiAudioProviderSyncFromAdapter(&a->HdmiAudio);
+            notifyHdmiAudio = true;
+            break;
+        }
+    }
+
     InterlockedExchange(&a->Sources[srcId].Committed, 1);
     TraceLoggingWrite(SunxiTrace, "DodVidPnCommit",
         TraceLoggingUInt32(srcId, "SourceId"),
@@ -428,6 +438,10 @@ NTSTATUS APIENTRY Commit(HANDLE ctx, const DXGKARG_COMMITVIDPN *q)
         TraceLoggingBoolean(sourceRotated ? TRUE : FALSE, "SourceRotated"),
         TraceLoggingBoolean(TRUE, "Committed"),
         TraceLoggingNTStatus(STATUS_SUCCESS, "Status"));
+    }
+    if (notifyHdmiAudio) {
+        SunxiHdmiAudioProviderNotifySinkChange(&a->HdmiAudio);
+    }
     return STATUS_SUCCESS;
 }
 
