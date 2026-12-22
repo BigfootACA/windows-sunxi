@@ -18,7 +18,7 @@ Legend: ✅ Board-verified · 🟡 Build-only / Partial · 🚧 In progress · �
 
 | Feature | Status | Notes |
 |---|---|---|
-| SD / eMMC Basic I/O & Boot | ✅ | Verified on both A7Z & CM-A7; sync 4K write improved `21.8×` (`24.6 → 535.4 IOPS`) |
+| SD / eMMC Basic I/O & Boot | ✅ | Verified on both A7Z & CM-A7; sync 4K write improved `21.8×` (`24.6 → 535.4 IOPS`); `24.1.0.17` fixes non-UHS timing/IDMA reset with 160 MB 4-worker mixed-block stress passing SHA256 and zero storage warnings on CM-A7 |
 | SD Card Runtime Hotplug | ✅ | Verified drive recovery after hot-unplug/replug with 4 MiB readback verification |
 | 1.8 V Signaling (UHS-I SDR50/SDR104/DDR50 & eMMC HS200) | 🚧 | CMD11 & 400 MHz handoff tested; second-pass 1.8 V retention and `SDC2` `tm4` delay calibration in progress |
 

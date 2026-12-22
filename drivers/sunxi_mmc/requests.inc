@@ -4,7 +4,7 @@
 #define IDMA_NO_INTERRUPT BIT32(1)
 #define IDMA_OWN BIT32(31)
 #define MMC_COMMAND_DEADLINE (1LL * 1000 * 1000 * 10)
-#define MMC_TRANSFER_DEADLINE (5LL * MMC_COMMAND_DEADLINE)
+#define MMC_TRANSFER_DEADLINE (10LL * MMC_COMMAND_DEADLINE)
 // R1b/R5b and write-program busy (DAT0 low): spin briefly inline in RequestDpc
 // to cover typical flash page-program latency without timer overhead, then poll
 // via a high-resolution EX_TIMER (250 us) instead of a tick-quantized 15.6 ms
@@ -118,7 +118,11 @@ static VOID QuiesceTransfer(MMC_SLOT *slot)
     MmcApplyInterrupts(slot);
     MmcWrite(slot, SmIdie, 0);
     if (slot->Dma) {
-        MmcWrite(slot, SmDmac, 0);
+        MmcWrite(slot, SmIdst, 0x337);
+        MmcWrite(slot, SmDmac, DmacReset);
+        (void)SunxiPoll32(&slot->Mmio, SmDmac, DmacReset, 0, 10000);
+        MmcWrite(slot, SmGctrl, MmcRead(slot, SmGctrl) | GctrlDmaReset | GctrlFifoReset);
+        (void)SunxiPoll32(&slot->Mmio, SmGctrl, GctrlDmaReset | GctrlFifoReset, 0, 10000);
         MmcWrite(slot, SmGctrl, (MmcRead(slot, SmGctrl) & ~GctrlDma) | GctrlAhb);
     }
 }
@@ -214,13 +218,20 @@ static NTSTATUS StartCommand(MMC_SLOT *slot, PSDPORT_REQUEST Request)
         }
         if (slot->Dma) {
             MmcWrite(slot, SmFifoTrigger, slot->Variant->FifoTrigger);
-            MmcWrite(slot, SmGctrl, (MmcRead(slot, SmGctrl) & ~GctrlAhb) | GctrlDma);
-            MmcWrite(slot, SmDmac, DmacReset);
-            status = SunxiPoll32(&slot->Mmio, SmDmac, DmacReset, 0, 100);
+            MmcWrite(slot, SmGctrl, MmcRead(slot, SmGctrl) | GctrlDmaReset | GctrlFifoReset);
+            status = SunxiPoll32(&slot->Mmio, SmGctrl, GctrlDmaReset | GctrlFifoReset, 0, 10000);
             if (!NT_SUCCESS(status)) {
                 QuiesceTransfer(slot);
                 return status;
             }
+            MmcWrite(slot, SmDmac, DmacReset);
+            status = SunxiPoll32(&slot->Mmio, SmDmac, DmacReset, 0, 10000);
+            if (!NT_SUCCESS(status)) {
+                QuiesceTransfer(slot);
+                return status;
+            }
+            MmcWrite(slot, SmIdst, 0x337);
+            MmcWrite(slot, SmGctrl, (MmcRead(slot, SmGctrl) & ~GctrlAhb) | GctrlDma);
             MmcWrite(slot, SmDlba, dmaBase);
             MmcWrite(slot, SmDmac, DmacBurst | DmacOn);
             MmcWrite(slot, SmIdie, MMC_ID_ERROR |

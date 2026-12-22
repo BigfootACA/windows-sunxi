@@ -143,7 +143,7 @@ static NTSTATUS ResetController(MMC_SLOT *slot, ULONG bits)
     MmcApplyInterrupts(slot);
     InvalidateInterruptResult(slot);
     MmcWrite(slot, SmGctrl, (MmcRead(slot, SmGctrl) & ~GctrlDma) | bits);
-    NTSTATUS status = SunxiPoll32(&slot->Mmio, SmGctrl, bits, 0, 1000);
+    NTSTATUS status = SunxiPoll32(&slot->Mmio, SmGctrl, bits, 0, 10000);
     if (!NT_SUCCESS(status)) return status;
     MmcWrite(slot, SmRint, MAXULONG & ~(ULONG)(IntSdio | MMC_INT_CARD));
     MmcWrite(slot, SmIdst, 0x337);
@@ -404,7 +404,7 @@ NTSTATUS MmcUpdateClock(MMC_SLOT *slot, BOOLEAN VoltageSwitch)
     ULONG control = MmcRead(slot, SmClock);
     if (slot->Variant->MaskData0) MmcWrite(slot, SmClock, control | ClockMaskData0);
     MmcWrite(slot, SmCommand, CmdStart | CmdUpdateClock | CmdWaitData | (VoltageSwitch ? CmdVoltage : 0));
-    NTSTATUS status = SunxiPoll32(&slot->Mmio, SmCommand, CmdStart, 0, 1000);
+    NTSTATUS status = SunxiPoll32(&slot->Mmio, SmCommand, CmdStart, 0, 50000);
     ULONG errors = MmcRead(slot, SmRint) & (ULONG)IntHardwareLock;
     if (errors) MmcWrite(slot, SmRint, errors);
     if (slot->Variant->MaskData0) MmcWrite(slot, SmClock, control);
@@ -437,7 +437,7 @@ NTSTATUS MmcClock(MMC_SLOT *slot, ULONG hertz)
     MmcWrite(slot, SmClock, control);
     NTSTATUS status = MmcUpdateClock(slot, FALSE);
     if (!NT_SUCCESS(status) || hertz == 0) return status;
-    if (MmcUhsCapable(slot)) {
+    if (slot->Variant->HasCalibration && slot->Variant->NewTiming) {
         ULONG actual = divisor ? base / (2 * divisor) : base;
         if (slot->ActualHz != actual) slot->Tuned = FALSE;
         slot->ActualHz = actual;
@@ -456,7 +456,7 @@ static NTSTATUS RecoverController(MMC_SLOT *slot)
     NTSTATUS status = ResetController(slot, GctrlSoftReset | GctrlFifoReset | GctrlDmaReset);
     if (NT_SUCCESS(status)) {
         MmcWrite(slot, SmWidth, width);
-        if (MmcUhsCapable(slot)) {
+        if (slot->Variant->HasCalibration && slot->Variant->NewTiming) {
             slot->Speed = speed;
             slot->Tuned = tuned;
             ApplyTiming(slot, slot->ActualHz);
