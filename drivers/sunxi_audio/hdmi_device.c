@@ -12,6 +12,7 @@
 #include <ntstrsafe.h>
 #include "../../lib/sunxi_common/sunxi_common.h"
 #include "sunxi_hdmi_audio_interface.h"
+#include "hdmi_bridge.h"
 #include "readiness.h"
 
 #define HDMI_PIN_BRIDGE_SINK   0u
@@ -41,6 +42,122 @@ typedef struct _HDMI_CODEC {
     BOOLEAN CircuitPublished;
 } HDMI_CODEC;
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(HDMI_CODEC, Codec)
+
+static KSPIN_LOCK g_HdmiBridgeSpin;
+static volatile LONG g_HdmiBridgeLockInit = 0;
+static HDMI_CODEC *g_ActiveHdmiCodec = NULL;
+static ACXJACK g_I2sHdmiJack = NULL;
+
+static VOID EnsureBridgeLock(VOID)
+{
+    if (InterlockedCompareExchange(&g_HdmiBridgeLockInit, 1, 0) == 0) {
+        KeInitializeSpinLock(&g_HdmiBridgeSpin);
+        InterlockedExchange(&g_HdmiBridgeLockInit, 2);
+    } else {
+        while (InterlockedCompareExchange(&g_HdmiBridgeLockInit, 2, 2) != 2) {
+            KeStallExecutionProcessor(1);
+        }
+    }
+}
+
+static VOID NotifyI2sJack(VOID)
+{
+    EnsureBridgeLock();
+    KIRQL irql;
+    KeAcquireSpinLock(&g_HdmiBridgeSpin, &irql);
+    ACXJACK jack = g_I2sHdmiJack;
+    if (jack) WdfObjectReference(jack);
+    KeReleaseSpinLock(&g_HdmiBridgeSpin, irql);
+    if (jack) {
+        AcxJackChangeStateNotification(jack);
+        WdfObjectDereference(jack);
+    }
+}
+
+VOID SunxiHdmiBridgeRegisterJack(_In_ ACXJACK Jack)
+{
+    if (!Jack) return;
+    EnsureBridgeLock();
+    KIRQL irql;
+    KeAcquireSpinLock(&g_HdmiBridgeSpin, &irql);
+    g_I2sHdmiJack = Jack;
+    KeReleaseSpinLock(&g_HdmiBridgeSpin, irql);
+    AcxJackChangeStateNotification(Jack);
+}
+
+VOID SunxiHdmiBridgeUnregisterJack(_In_ ACXJACK Jack)
+{
+    EnsureBridgeLock();
+    KIRQL irql;
+    KeAcquireSpinLock(&g_HdmiBridgeSpin, &irql);
+    if (g_I2sHdmiJack == Jack) {
+        g_I2sHdmiJack = NULL;
+    }
+    KeReleaseSpinLock(&g_HdmiBridgeSpin, irql);
+}
+
+static HDMI_CODEC *AcquireActiveCodec(VOID)
+{
+    EnsureBridgeLock();
+    KIRQL irql;
+    KeAcquireSpinLock(&g_HdmiBridgeSpin, &irql);
+    HDMI_CODEC *c = g_ActiveHdmiCodec;
+    if (c && c->Device) {
+        WdfObjectReference(c->Device);
+    } else {
+        c = NULL;
+    }
+    KeReleaseSpinLock(&g_HdmiBridgeSpin, irql);
+    return c;
+}
+
+BOOLEAN SunxiHdmiBridgeIsConnected(VOID)
+{
+    HDMI_CODEC *c = AcquireActiveCodec();
+    if (!c) return FALSE;
+    WdfWaitLockAcquire(c->Lock, NULL);
+    BOOLEAN connected = c->Snapshot.connected ? TRUE : FALSE;
+    WdfWaitLockRelease(c->Lock);
+    WdfObjectDereference(c->Device);
+    return connected;
+}
+
+NTSTATUS SunxiHdmiBridgeConfigure(_In_ const SUNXI_HDMI_AUDIO_CONFIG *Config)
+{
+    if (!Config) return STATUS_INVALID_PARAMETER;
+    HDMI_CODEC *c = AcquireActiveCodec();
+    if (!c) return STATUS_DEVICE_NOT_READY;
+    WdfWaitLockAcquire(c->Lock, NULL);
+    NTSTATUS st = STATUS_DEVICE_NOT_READY;
+    if (c->DisplayBound && c->DisplayIface.ConfigureAudio) {
+        st = c->DisplayIface.ConfigureAudio(c->DisplayIface.Header.Context, Config);
+    }
+    WdfWaitLockRelease(c->Lock);
+    WdfObjectDereference(c->Device);
+    TraceLoggingWrite(SunxiTrace, "HdmiAudioConfigure",
+        TraceLoggingNTStatus(st, "Status"),
+        TraceLoggingUInt32(Config->SampleRateHz, "SampleRateHz"),
+        TraceLoggingUInt32(Config->Channels, "Channels"),
+        TraceLoggingUInt32(Config->SampleBits, "SampleBits"));
+    return st;
+}
+
+NTSTATUS SunxiHdmiBridgeSetMute(_In_ BOOLEAN Mute)
+{
+    HDMI_CODEC *c = AcquireActiveCodec();
+    if (!c) return STATUS_DEVICE_NOT_READY;
+    WdfWaitLockAcquire(c->Lock, NULL);
+    NTSTATUS st = STATUS_DEVICE_NOT_READY;
+    if (c->DisplayBound && c->DisplayIface.SetAudioMute) {
+        st = c->DisplayIface.SetAudioMute(c->DisplayIface.Header.Context, Mute);
+    }
+    WdfWaitLockRelease(c->Lock);
+    WdfObjectDereference(c->Device);
+    TraceLoggingWrite(SunxiTrace, "HdmiAudioSetMute",
+        TraceLoggingNTStatus(st, "Status"),
+        TraceLoggingBoolean(Mute, "Mute"));
+    return st;
+}
 
 typedef struct _HDMI_MUTE_CTX {
     HDMI_CODEC *Codec;
@@ -143,12 +260,30 @@ static NTSTATUS HdmiMuteRetrieveState(ACXMUTE mute, ULONG channel, ULONG *state)
     return STATUS_SUCCESS;
 }
 
+static VOID DetachDisplayProviderLocked(HDMI_CODEC *c);
+
 static VOID HdmiDisplaySinkNotify(
     _In_ PVOID Context,
     _In_ const SUNXI_HDMI_AUDIO_SINK_INFO *SinkInfo)
 {
     HDMI_CODEC *c = (HDMI_CODEC *)Context;
     if (!c || !SinkInfo) return;
+
+    if (SinkInfo->Version == SUNXI_HDMI_AUDIO_VERSION_DETACHED) {
+        WdfWaitLockAcquire(c->Lock, NULL);
+        c->DisplayNotifyCookie = NULL;
+        DetachDisplayProviderLocked(c);
+        ACXJACK jack = c->Jack;
+        WdfWaitLockRelease(c->Lock);
+        if (jack) {
+            AcxJackChangeStateNotification(jack);
+        }
+        NotifyI2sJack();
+        TraceLoggingWrite(SunxiTrace, "HdmiAudioBind",
+            TraceLoggingString("SyncDetach", "Step"),
+            TraceLoggingNTStatus(STATUS_SUCCESS, "Status"));
+        return;
+    }
 
     WdfWaitLockAcquire(c->Lock, NULL);
     c->SinkInfo = *SinkInfo;
@@ -159,6 +294,13 @@ static VOID HdmiDisplaySinkNotify(
     if (jack) {
         AcxJackChangeStateNotification(jack);
     }
+    NotifyI2sJack();
+    TraceLoggingWrite(SunxiTrace, "HdmiAudioSinkNotify",
+        TraceLoggingBoolean(SinkInfo->Connected, "Connected"),
+        TraceLoggingBoolean(SinkInfo->IsHdmi, "IsHdmi"),
+        TraceLoggingBoolean(SinkInfo->AudioSupported, "AudioSupported"),
+        TraceLoggingUInt32(SinkInfo->PixelClockHz, "PixelClockHz"),
+        TraceLoggingUInt32(SinkInfo->EldLength, "EldLength"));
 }
 
 static VOID DetachDisplayProviderLocked(HDMI_CODEC *c)
@@ -183,6 +325,44 @@ static VOID DetachDisplayProviderLocked(HDMI_CODEC *c)
     HdmiInvalidate(&c->Snapshot);
 }
 
+typedef struct _HDMI_TARGET_CTX {
+    HDMI_CODEC *Codec;
+} HDMI_TARGET_CTX;
+WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(HDMI_TARGET_CTX, HdmiTargetCtx)
+
+static NTSTATUS HdmiDisplayTargetQueryRemove(_In_ WDFIOTARGET IoTarget)
+{
+    HDMI_TARGET_CTX *tctx = HdmiTargetCtx(IoTarget);
+    HDMI_CODEC *c = tctx ? tctx->Codec : NULL;
+    if (c) {
+        WdfWaitLockAcquire(c->Lock, NULL);
+        if (c->DisplayBound) {
+            if (c->DisplayNotifyCookie && c->DisplayIface.UnregisterNotify) {
+                c->DisplayIface.UnregisterNotify(c->DisplayIface.Header.Context, c->DisplayNotifyCookie);
+                c->DisplayNotifyCookie = NULL;
+            }
+            if (c->DisplayIface.Header.InterfaceDereference) {
+                c->DisplayIface.Header.InterfaceDereference(c->DisplayIface.Header.Context);
+            }
+            RtlZeroMemory(&c->DisplayIface, sizeof(c->DisplayIface));
+            c->DisplayBound = FALSE;
+        }
+        RtlZeroMemory(&c->SinkInfo, sizeof(c->SinkInfo));
+        HdmiInvalidate(&c->Snapshot);
+        ACXJACK jack = c->Jack;
+        WdfWaitLockRelease(c->Lock);
+        if (jack) AcxJackChangeStateNotification(jack);
+        NotifyI2sJack();
+    }
+    WdfIoTargetCloseForQueryRemove(IoTarget);
+    return STATUS_SUCCESS;
+}
+
+static VOID HdmiDisplayTargetRemoveComplete(_In_ WDFIOTARGET IoTarget)
+{
+    WdfIoTargetClose(IoTarget);
+}
+
 static NTSTATUS AttachDisplayProviderBySymLink(HDMI_CODEC *c, PUNICODE_STRING symLink)
 {
     if (!c || !symLink || !symLink->Buffer) return STATUS_INVALID_PARAMETER;
@@ -194,7 +374,7 @@ static NTSTATUS AttachDisplayProviderBySymLink(HDMI_CODEC *c, PUNICODE_STRING sy
     }
 
     WDF_OBJECT_ATTRIBUTES attr;
-    WDF_OBJECT_ATTRIBUTES_INIT(&attr);
+    WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attr, HDMI_TARGET_CTX);
     attr.ParentObject = c->Device;
     WDFIOTARGET target = NULL;
     NTSTATUS status = WdfIoTargetCreate(c->Device, &attr, &target);
@@ -202,11 +382,23 @@ static NTSTATUS AttachDisplayProviderBySymLink(HDMI_CODEC *c, PUNICODE_STRING sy
         WdfWaitLockRelease(c->Lock);
         return status;
     }
+    HdmiTargetCtx(target)->Codec = c;
 
     WDF_IO_TARGET_OPEN_PARAMS openParams;
-    WDF_IO_TARGET_OPEN_PARAMS_INIT_OPEN_BY_NAME(&openParams, symLink, FILE_READ_ACCESS | FILE_WRITE_ACCESS);
+    WDF_IO_TARGET_OPEN_PARAMS_INIT_OPEN_BY_NAME(&openParams, symLink, FILE_READ_ATTRIBUTES);
+    openParams.EvtIoTargetQueryRemove = HdmiDisplayTargetQueryRemove;
+    openParams.EvtIoTargetRemoveComplete = HdmiDisplayTargetRemoveComplete;
     status = WdfIoTargetOpen(target, &openParams);
     if (!NT_SUCCESS(status)) {
+        WDF_IO_TARGET_OPEN_PARAMS_INIT_OPEN_BY_NAME(&openParams, symLink, FILE_READ_DATA);
+        openParams.EvtIoTargetQueryRemove = HdmiDisplayTargetQueryRemove;
+        openParams.EvtIoTargetRemoveComplete = HdmiDisplayTargetRemoveComplete;
+        status = WdfIoTargetOpen(target, &openParams);
+    }
+    if (!NT_SUCCESS(status)) {
+        TraceLoggingWrite(SunxiTrace, "HdmiAudioBind",
+            TraceLoggingString("OpenTarget", "Step"),
+            TraceLoggingNTStatus(status, "Status"));
         WdfObjectDelete(target);
         WdfWaitLockRelease(c->Lock);
         return status;
@@ -214,6 +406,7 @@ static NTSTATUS AttachDisplayProviderBySymLink(HDMI_CODEC *c, PUNICODE_STRING sy
 
     SUNXI_HDMI_AUDIO_INTERFACE iface;
     RtlZeroMemory(&iface, sizeof(iface));
+    BOOLEAN usedCallback = FALSE;
     status = WdfIoTargetQueryForInterface(
         target,
         &GUID_SUNXI_HDMI_AUDIO_INTERFACE,
@@ -221,7 +414,37 @@ static NTSTATUS AttachDisplayProviderBySymLink(HDMI_CODEC *c, PUNICODE_STRING sy
         sizeof(iface),
         SUNXI_HDMI_AUDIO_INTERFACE_VERSION,
         NULL);
+    if (!NT_SUCCESS(status)) {
+        /* Fallback via kernel callback object when dxgkrnl does not forward custom FDO GUIDs. */
+        UNICODE_STRING cbName;
+        RtlInitUnicodeString(&cbName, SUNXI_HDMI_AUDIO_CALLBACK_NAME);
+        OBJECT_ATTRIBUTES oa;
+        InitializeObjectAttributes(&oa, &cbName, OBJ_CASE_INSENSITIVE | OBJ_PERMANENT, NULL, NULL);
+        PCALLBACK_OBJECT cbObj = NULL;
+        NTSTATUS cst = ExCreateCallback(&cbObj, &oa, TRUE, TRUE);
+        if (NT_SUCCESS(cst) && cbObj) {
+            SUNXI_HDMI_AUDIO_QUERY_REQ req;
+            RtlZeroMemory(&req, sizeof(req));
+            req.Magic = SUNXI_HDMI_AUDIO_QUERY_MAGIC;
+            req.Size = sizeof(iface);
+            req.Version = SUNXI_HDMI_AUDIO_INTERFACE_VERSION;
+            req.InterfaceType = &GUID_SUNXI_HDMI_AUDIO_INTERFACE;
+            req.OutInterface = &iface;
+            req.Status = STATUS_NOT_FOUND;
+            ExNotifyCallback(cbObj, &req, NULL);
+            ObDereferenceObject(cbObj);
+            status = req.Status;
+            usedCallback = NT_SUCCESS(status);
+        } else {
+            TraceLoggingWrite(SunxiTrace, "HdmiAudioBind",
+                TraceLoggingString("ExCreateCallback", "Step"),
+                TraceLoggingNTStatus(cst, "Status"));
+        }
+    }
     if (!NT_SUCCESS(status) || !iface.QuerySink || !iface.ConfigureAudio || !iface.SetAudioMute) {
+        TraceLoggingWrite(SunxiTrace, "HdmiAudioBind",
+            TraceLoggingString("QueryInterface", "Step"),
+            TraceLoggingNTStatus(status, "Status"));
         if (NT_SUCCESS(status) && iface.Header.InterfaceDereference) {
             iface.Header.InterfaceDereference(iface.Header.Context);
         }
@@ -231,6 +454,13 @@ static NTSTATUS AttachDisplayProviderBySymLink(HDMI_CODEC *c, PUNICODE_STRING sy
         return NT_SUCCESS(status) ? STATUS_INVALID_PARAMETER : status;
     }
 
+    if (usedCallback) {
+        /* Do not hold an open FILE_OBJECT on dxgkrnl FDO across StopDevice/restart. */
+        WdfIoTargetClose(target);
+        WdfObjectDelete(target);
+        target = NULL;
+    }
+
     c->DisplayTarget = target;
     c->DisplayIface = iface;
     c->DisplayBound = TRUE;
@@ -238,8 +468,17 @@ static NTSTATUS AttachDisplayProviderBySymLink(HDMI_CODEC *c, PUNICODE_STRING sy
     RtlZeroMemory(&c->SinkInfo, sizeof(c->SinkInfo));
     c->SinkInfo.Size = sizeof(c->SinkInfo);
     c->SinkInfo.Version = SUNXI_HDMI_AUDIO_INTERFACE_VERSION;
-    (void)c->DisplayIface.QuerySink(c->DisplayIface.Header.Context, &c->SinkInfo);
+    NTSTATUS qst = c->DisplayIface.QuerySink(c->DisplayIface.Header.Context, &c->SinkInfo);
     UpdateSnapshotLocked(c);
+    TraceLoggingWrite(SunxiTrace, "HdmiAudioBind",
+        TraceLoggingString("Bound", "Step"),
+        TraceLoggingNTStatus(qst, "Status"),
+        TraceLoggingBoolean(c->SinkInfo.Connected, "Connected"),
+        TraceLoggingBoolean(c->SinkInfo.IsHdmi, "IsHdmi"),
+        TraceLoggingBoolean(c->SinkInfo.AudioSupported, "AudioSupported"),
+        TraceLoggingUInt32(c->SinkInfo.PixelClockHz, "PixelClockHz"),
+        TraceLoggingUInt32(c->SinkInfo.EldLength, "EldLength"),
+        TraceLoggingBoolean(c->Snapshot.connected ? TRUE : FALSE, "SnapConnected"));
 
     if (c->DisplayIface.RegisterNotify) {
         (void)c->DisplayIface.RegisterNotify(
@@ -254,6 +493,7 @@ static NTSTATUS AttachDisplayProviderBySymLink(HDMI_CODEC *c, PUNICODE_STRING sy
     if (jack) {
         AcxJackChangeStateNotification(jack);
     }
+    NotifyI2sJack();
     return STATUS_SUCCESS;
 }
 
@@ -276,6 +516,7 @@ static NTSTATUS HdmiDisplayInterfaceCallback(
         if (jack) {
             AcxJackChangeStateNotification(jack);
         }
+        NotifyI2sJack();
     }
     return STATUS_SUCCESS;
 }
@@ -571,6 +812,12 @@ static NTSTATUS Prepare(_In_ WDFDEVICE dev, _In_ WDFCMRESLIST raw, _In_ WDFCMRES
     }
 
     if (NT_SUCCESS(status)) {
+        EnsureBridgeLock();
+        KIRQL irql;
+        KeAcquireSpinLock(&g_HdmiBridgeSpin, &irql);
+        g_ActiveHdmiCodec = c;
+        KeReleaseSpinLock(&g_HdmiBridgeSpin, irql);
+
         (void)IoRegisterPlugPlayNotification(
             EventCategoryDeviceInterfaceChange,
             PNPNOTIFY_DEVICE_INTERFACE_INCLUDE_EXISTING_INTERFACES,
@@ -605,6 +852,15 @@ static NTSTATUS Release(_In_ WDFDEVICE dev, _In_ WDFCMRESLIST translated)
 {
     UNREFERENCED_PARAMETER(translated);
     HDMI_CODEC *c = Codec(dev);
+    EnsureBridgeLock();
+    {
+        KIRQL irql;
+        KeAcquireSpinLock(&g_HdmiBridgeSpin, &irql);
+        if (g_ActiveHdmiCodec == c) {
+            g_ActiveHdmiCodec = NULL;
+        }
+        KeReleaseSpinLock(&g_HdmiBridgeSpin, irql);
+    }
     if (c->PnpNotifyEntry) {
         IoUnregisterPlugPlayNotificationEx(c->PnpNotifyEntry);
         c->PnpNotifyEntry = NULL;
@@ -612,6 +868,7 @@ static NTSTATUS Release(_In_ WDFDEVICE dev, _In_ WDFCMRESLIST translated)
     WdfWaitLockAcquire(c->Lock, NULL);
     DetachDisplayProviderLocked(c);
     WdfWaitLockRelease(c->Lock);
+    NotifyI2sJack();
 
     if (c->Circuit) {
         if (c->CircuitPublished) {

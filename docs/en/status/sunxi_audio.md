@@ -9,8 +9,8 @@
 | **Source Path** | [`drivers/sunxi_audio/`](../../../drivers/sunxi_audio/) |
 | **Hardware ID / Binding** | `ACPI\RADXA700`, `ACPI\RADXA710`, `ACPI\RADXA720`, `ACPI\RADXA730` |
 | **Windows Setup Class** | MEDIA (`{4d36e96c-e325-11ce-bfc1-08002be10318}`) |
-| **Driver Model** | PortCls / WaveRT audio miniport (DW HDMI Audio, I2S, DMIC & SPDIF) |
-| **Verification** | Radxa Cubie A7Z (2 instances enumerated with `Status=OK`) |
+| **Driver Model** | ACX 1.1 / WaveRT audio driver (DW HDMI Audio, I2S, DMIC & SPDIF) |
+| **Verification** | Radxa CM-A7 (`24.1.0.7`: `sunxi_gpu` HDMI audio binding, hotplug/ELD, live GPU restart sync-detach, WASAPI shared/exclusive & WinMM 48 kHz playback & mute verified); Radxa Cubie A7Z (PnP enumeration `Status=OK`) |
 
 Legend: ✅ Board-verified · 🟡 Build-only / Partial · 🚧 In progress · ⏳ Planned · ⏸️ Paused
 
@@ -18,10 +18,10 @@ Legend: ✅ Board-verified · 🟡 Build-only / Partial · 🚧 In progress · �
 
 | Feature | Status | Notes |
 |---|---|---|
-| DW HDMI Audio Output (`RADXA710`) | 🟡 | Hardware programming & PnP enumeration verified on A7Z; systematic end-to-end audio capture validation pending |
-| I2S Audio Interface (`RADXA700`) | 🟡 | I2S hardware & DMA implemented and enumerated; analog/I2S codec playback/capture pending |
+| DW HDMI Audio Output (`RADXA710` + `RADXA700\3`) | ✅ | Wired to `sunxi_gpu` (`1.0.0.687`) HDMI audio provider (PnP interface + `\Callback\SunxiHdmiAudio` + EDID/ELD sync + `ACXJACK`/`ACXMUTE`); verified on CM-A7 with WASAPI shared/exclusive 48 kHz playback, `ConfigureAudio`, and `SetAudioMute` |
+| I2S Audio Interface (`RADXA700`) | 🟡 | I2S WaveRT render path (`SunxiI2sRender`) verified on CM-A7 via HDMI Hub; external analog/I2S codec playback/capture pending hardware |
 | DMIC & SPDIF (`RADXA720` / `RADXA730`) | 🟡 | Implemented in unified package; awaiting matching hardware interfaces |
 
 ## Known Limitations & Notes
 
-- Device enumeration complete; long-duration A/V sync and multi-rate capture QA pending.
+- HDMI audio endpoint verified on CM-A7 for WASAPI shared/exclusive 48 kHz playback and DW-HDMI audio register configuration; higher sample rates (96 / 192 kHz) and long-duration A/V sync capture QA remain pending.

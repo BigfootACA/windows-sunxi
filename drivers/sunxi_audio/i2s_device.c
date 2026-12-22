@@ -11,6 +11,7 @@
 #include "i2s_render.h"
 #include "i2s_hw.h"
 #include "i2s_dma.h"
+#include "hdmi_bridge.h"
 
 #define I2S_TARGET_SAMPLE_HZ   48000u
 #define I2S_DEFAULT_INPUT_HZ   24576000u
@@ -39,6 +40,9 @@ typedef struct {
 typedef struct {
     ACXCIRCUIT Circuit;
     BOOLEAN CircuitPublished;
+    ACXJACK HdmiJack;
+    ACXMUTE HdmiMute;
+    BOOLEAN UserMuted;
     ACXCIRCUIT CaptureCircuit;
     BOOLEAN CaptureCircuitPublished;
     PUCHAR Regs;
@@ -50,6 +54,11 @@ typedef struct {
     I2S_LINK Link;
 } I2S_DEVICE;
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(I2S_DEVICE, I2sDevice);
+
+typedef struct {
+    I2S_DEVICE *Dev;
+} I2S_HDMI_ELEM_CTX;
+WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(I2S_HDMI_ELEM_CTX, I2sHdmiElemCtx);
 
 typedef struct {
     I2S_DEVICE *Dev;
@@ -97,8 +106,44 @@ static EVT_ACX_STREAM_PAUSE I2sStreamPause;
 static EVT_ACX_STREAM_ALLOCATE_RTPACKETS I2sStreamAllocateRtPackets;
 static EVT_ACX_STREAM_FREE_RTPACKETS I2sStreamFreeRtPackets;
 static EVT_ACX_STREAM_GET_HW_LATENCY I2sStreamGetHwLatency;
+static EVT_ACX_STREAM_SET_RENDER_PACKET I2sStreamSetRenderPacket;
 static EVT_ACX_STREAM_GET_CURRENT_PACKET I2sStreamGetCurrentPacket;
+static EVT_ACX_STREAM_GET_CAPTURE_PACKET I2sStreamGetCapturePacket;
 static EVT_ACX_STREAM_GET_PRESENTATION_POSITION I2sStreamGetPresentationPosition;
+static EVT_ACX_JACK_RETRIEVE_PRESENCE_STATE I2sHdmiJackRetrievePresence;
+static EVT_ACX_MUTE_ASSIGN_STATE I2sHdmiMuteAssign;
+static EVT_ACX_MUTE_RETRIEVE_STATE I2sHdmiMuteRetrieve;
+
+_Use_decl_annotations_
+static NTSTATUS I2sHdmiJackRetrievePresence(ACXJACK jack, PBOOLEAN isConnected)
+{
+    UNREFERENCED_PARAMETER(jack);
+    if (!isConnected) return STATUS_INVALID_PARAMETER;
+    *isConnected = SunxiHdmiBridgeIsConnected();
+    return STATUS_SUCCESS;
+}
+
+_Use_decl_annotations_
+static NTSTATUS I2sHdmiMuteAssign(ACXMUTE mute, ULONG channel, ULONG state)
+{
+    UNREFERENCED_PARAMETER(channel);
+    I2S_HDMI_ELEM_CTX *ctx = I2sHdmiElemCtx(mute);
+    if (ctx && ctx->Dev) {
+        ctx->Dev->UserMuted = (state != 0u) ? TRUE : FALSE;
+        (void)SunxiHdmiBridgeSetMute(ctx->Dev->UserMuted);
+    }
+    return STATUS_SUCCESS;
+}
+
+_Use_decl_annotations_
+static NTSTATUS I2sHdmiMuteRetrieve(ACXMUTE mute, ULONG channel, ULONG *state)
+{
+    UNREFERENCED_PARAMETER(channel);
+    if (!state) return STATUS_INVALID_PARAMETER;
+    I2S_HDMI_ELEM_CTX *ctx = I2sHdmiElemCtx(mute);
+    *state = (ctx && ctx->Dev && ctx->Dev->UserMuted) ? 1u : 0u;
+    return STATUS_SUCCESS;
+}
 
 static uint32_t I2sMmioRead32(void *ctx, uint32_t offset)
 {
@@ -299,7 +344,8 @@ static NTSTATUS AddPcmFormat(
     ULONG sampleRateHz,
     USHORT channels,
     USHORT containerBits,
-    USHORT validBits)
+    USHORT validBits,
+    BOOLEAN assignDefault)
 {
     static const GUID pcmSubFormat = { STATIC_KSDATAFORMAT_SUBTYPE_PCM };
     KSDATAFORMAT_WAVEFORMATEXTENSIBLE fmt;
@@ -330,10 +376,60 @@ static NTSTATUS AddPcmFormat(
     ACXDATAFORMAT df = NULL;
     NTSTATUS status = AcxDataFormatCreate(device, &attr, &cfg, &df);
     if (!NT_SUCCESS(status)) return status;
-    return AcxDataFormatListAddDataFormat(list, df);
+    status = AcxDataFormatListAddDataFormat(list, df);
+    if (NT_SUCCESS(status) && assignDefault) {
+        status = AcxDataFormatListAssignDefaultDataFormat(list, df);
+    }
+    return status;
 }
 
-static NTSTATUS CreateRenderCircuit(WDFDEVICE device, ACXCIRCUIT *circuitOut)
+static NTSTATUS PopulateI2sPcmFormats(
+    WDFDEVICE device,
+    ACXCIRCUIT circuit,
+    ACXDATAFORMATLIST list,
+    BOOLEAN multiRate)
+{
+    static const ULONG kRenderRates[] = { 48000u, 96000u, 192000u };
+    const ULONG count = multiRate ? RTL_NUMBER_OF(kRenderRates) : 1u;
+    NTSTATUS status = STATUS_SUCCESS;
+    for (ULONG r = 0; r < count && NT_SUCCESS(status); ++r) {
+        BOOLEAN isDefault = (kRenderRates[r] == 48000u);
+        status = AddPcmFormat(device, circuit, list, kRenderRates[r], 2u, 16u, 16u, isDefault);
+        if (NT_SUCCESS(status)) {
+            status = AddPcmFormat(device, circuit, list, kRenderRates[r], 2u, 32u, 24u, FALSE);
+        }
+    }
+    return status;
+}
+
+static NTSTATUS AssignI2sPinFormats(
+    WDFDEVICE device,
+    ACXCIRCUIT circuit,
+    ACXPIN pin,
+    BOOLEAN multiRate)
+{
+    ACXDATAFORMATLIST rawList = AcxPinGetRawDataFormatList(pin);
+    if (!rawList) return STATUS_INSUFFICIENT_RESOURCES;
+    NTSTATUS status = PopulateI2sPcmFormats(device, circuit, rawList, multiRate);
+    if (!NT_SUCCESS(status)) return status;
+
+    ACX_DATAFORMAT_LIST_CONFIG listCfg;
+    ACX_DATAFORMAT_LIST_CONFIG_INIT(&listCfg);
+    WDF_OBJECT_ATTRIBUTES listAttr;
+    WDF_OBJECT_ATTRIBUTES_INIT(&listAttr);
+    listAttr.ParentObject = pin;
+
+    ACXDATAFORMATLIST defaultList = NULL;
+    status = AcxDataFormatListCreate(device, &listAttr, &listCfg, &defaultList);
+    if (!NT_SUCCESS(status)) return status;
+
+    status = PopulateI2sPcmFormats(device, circuit, defaultList, multiRate);
+    if (!NT_SUCCESS(status)) return status;
+
+    return AcxPinAssignModeDataFormatList(pin, &AUDIO_SIGNALPROCESSINGMODE_DEFAULT, defaultList);
+}
+
+static NTSTATUS CreateRenderCircuit(WDFDEVICE device, I2S_DEVICE *dev, ACXCIRCUIT *circuitOut)
 {
     PACXCIRCUIT_INIT init = AcxCircuitInitAllocate(device);
     if (!init) return STATUS_INSUFFICIENT_RESOURCES;
@@ -373,19 +469,7 @@ static NTSTATUS CreateRenderCircuit(WDFDEVICE device, ACXCIRCUIT *circuitOut)
     status = AcxPinCreate(circuit, &pinAttr, &pinCfg, &pins[0]);
 
     if (NT_SUCCESS(status)) {
-        ACXDATAFORMATLIST dfl = AcxPinGetRawDataFormatList(pins[0]);
-        if (!dfl) {
-            status = STATUS_INSUFFICIENT_RESOURCES;
-        }
-        if (NT_SUCCESS(status)) {
-            static const ULONG kRates[] = { 48000u, 44100u, 96000u, 192000u };
-            for (ULONG r = 0; r < RTL_NUMBER_OF(kRates) && NT_SUCCESS(status); ++r) {
-                status = AddPcmFormat(device, circuit, dfl, kRates[r], 2u, 32u, 24u);
-                if (NT_SUCCESS(status)) {
-                    status = AddPcmFormat(device, circuit, dfl, kRates[r], 2u, 16u, 16u);
-                }
-            }
-        }
+        status = AssignI2sPinFormats(device, circuit, pins[0], TRUE);
     }
 
     if (NT_SUCCESS(status)) {
@@ -399,6 +483,56 @@ static NTSTATUS CreateRenderCircuit(WDFDEVICE device, ACXCIRCUIT *circuitOut)
         status = AcxPinCreate(circuit, &pinAttr, &pinCfg, &pins[1]);
     }
 
+    ACXJACK jack = NULL;
+    if (NT_SUCCESS(status) && dev->Link.HdmiHub) {
+        ACX_JACK_CALLBACKS jcb;
+        ACX_JACK_CALLBACKS_INIT(&jcb);
+        jcb.EvtAcxJackRetrievePresenceState = I2sHdmiJackRetrievePresence;
+
+        ACX_JACK_CONFIG jcfg;
+        ACX_JACK_CONFIG_INIT(&jcfg);
+        jcfg.Description.ChannelMapping = KSAUDIO_SPEAKER_STEREO;
+        jcfg.Description.Color = 0u;
+        jcfg.Description.ConnectionType = AcxConnTypeAtapiInternal;
+        jcfg.Description.GeoLocation = AcxGeoLocHDMI;
+        jcfg.Description.GenLocation = AcxGenLocPrimaryBox;
+        jcfg.Description.PortConnection = AcxPortConnIntegratedDevice;
+        jcfg.Flags = AcxJackConfigJackDetection;
+        jcfg.Callbacks = &jcb;
+
+        WDF_OBJECT_ATTRIBUTES jattr;
+        WDF_OBJECT_ATTRIBUTES_INIT(&jattr);
+        jattr.ParentObject = pins[1];
+        status = AcxJackCreate(pins[1], &jattr, &jcfg, &jack);
+        if (NT_SUCCESS(status)) {
+            status = AcxPinAddJacks(pins[1], &jack, 1);
+        }
+    }
+
+    ACXMUTE muteElem = NULL;
+    if (NT_SUCCESS(status) && dev->Link.HdmiHub) {
+        ACX_MUTE_CALLBACKS mcb;
+        ACX_MUTE_CALLBACKS_INIT(&mcb);
+        mcb.EvtAcxMuteAssignState = I2sHdmiMuteAssign;
+        mcb.EvtAcxMuteRetrieveState = I2sHdmiMuteRetrieve;
+
+        ACX_MUTE_CONFIG mcfg;
+        ACX_MUTE_CONFIG_INIT(&mcfg);
+        mcfg.ChannelsCount = 2;
+        mcfg.Callbacks = &mcb;
+        mcfg.Name = &KSAUDFNAME_WAVE_MUTE;
+
+        WDF_OBJECT_ATTRIBUTES mattr;
+        WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&mattr, I2S_HDMI_ELEM_CTX);
+        mattr.ParentObject = circuit;
+        status = AcxMuteCreate(circuit, &mattr, &mcfg, &muteElem);
+        if (NT_SUCCESS(status)) {
+            I2sHdmiElemCtx(muteElem)->Dev = dev;
+            ACXELEMENT elem = (ACXELEMENT)muteElem;
+            status = AcxCircuitAddElements(circuit, &elem, 1);
+        }
+    }
+
     if (NT_SUCCESS(status)) {
         status = AcxCircuitAddPins(circuit, pins, RTL_NUMBER_OF(pins));
     }
@@ -407,6 +541,8 @@ static NTSTATUS CreateRenderCircuit(WDFDEVICE device, ACXCIRCUIT *circuitOut)
         return status;
     }
 
+    dev->HdmiJack = jack;
+    dev->HdmiMute = muteElem;
     *circuitOut = circuit;
     return STATUS_SUCCESS;
 }
@@ -486,15 +622,7 @@ static NTSTATUS CreateCaptureCircuit(WDFDEVICE device, ACXCIRCUIT *circuitOut)
     }
 
     if (NT_SUCCESS(status)) {
-        ACXDATAFORMATLIST dfl = AcxPinGetRawDataFormatList(pins[1]);
-        if (!dfl) {
-            status = STATUS_INSUFFICIENT_RESOURCES;
-        } else {
-            status = AddPcmFormat(device, circuit, dfl, 48000u, 2u, 32u, 24u);
-            if (NT_SUCCESS(status)) {
-                status = AddPcmFormat(device, circuit, dfl, 48000u, 2u, 16u, 16u);
-            }
-        }
+        status = AssignI2sPinFormats(device, circuit, pins[1], FALSE);
     }
 
     if (NT_SUCCESS(status)) {
@@ -572,6 +700,11 @@ static NTSTATUS I2sStreamAllocateRtPackets(
         device, &io, fifoPhys,
         sctx->Dev->HasFixedDma, sctx->Dev->DmaChannel, sctx->Dev->DmaRequestLine,
         packetCount, packetSize, &sctx->Dma);
+    TraceLoggingWrite(SunxiTrace, "I2sStreamAllocRt",
+        TraceLoggingNTStatus(status, "Status"),
+        TraceLoggingUInt32(packetCount, "PacketCount"),
+        TraceLoggingUInt32(packetSize, "PacketSize"),
+        TraceLoggingBoolean(sctx->Dma.UsingSystemDma, "UsingSystemDma"));
     if (!NT_SUCCESS(status)) {
         return status;
     }
@@ -629,7 +762,22 @@ static NTSTATUS I2sStreamPrepareHardware(ACXSTREAM stream)
     if (!SunxiI2sHwConfigure(&io, &sctx->RegPlan)) {
         return STATUS_IO_DEVICE_ERROR;
     }
+    if (sctx->Dev->Link.HdmiHub && !sctx->IsCapture) {
+        SUNXI_HDMI_AUDIO_CONFIG hcfg;
+        RtlZeroMemory(&hcfg, sizeof(hcfg));
+        hcfg.SampleRateHz = sctx->SampleRateHz;
+        hcfg.Channels = sctx->Channels;
+        hcfg.SampleBits = sctx->HwParams.SampleBits;
+        hcfg.SlotBits = sctx->HwParams.SlotBits;
+        hcfg.NonPcm = FALSE;
+        (void)SunxiHdmiBridgeConfigure(&hcfg);
+    }
     sctx->HardwarePrepared = TRUE;
+    TraceLoggingWrite(SunxiTrace, "I2sStreamState",
+        TraceLoggingString("PrepareHardware", "State"),
+        TraceLoggingUInt32(sctx->SampleRateHz, "SampleRateHz"),
+        TraceLoggingUInt32(sctx->Channels, "Channels"),
+        TraceLoggingUInt32(sctx->HwParams.SampleBits, "SampleBits"));
     return STATUS_SUCCESS;
 }
 
@@ -638,6 +786,9 @@ static NTSTATUS I2sStreamReleaseHardware(ACXSTREAM stream)
 {
     I2S_STREAM_CTX *sctx = I2sStreamCtx(stream);
     if (sctx) {
+        if (sctx->Dev && sctx->Dev->Link.HdmiHub && !sctx->IsCapture) {
+            (void)SunxiHdmiBridgeSetMute(TRUE);
+        }
         if (sctx->IsCapture) {
             KeCancelTimer(&sctx->RxTimer);
             if (sctx->Dev && sctx->Dev->Regs) {
@@ -672,7 +823,14 @@ static NTSTATUS I2sStreamRun(ACXSTREAM stream)
     NTSTATUS status = SunxiI2sDmaStart(&sctx->Dma);
     if (NT_SUCCESS(status)) {
         sctx->Running = TRUE;
+        if (sctx->Dev->Link.HdmiHub) {
+            (void)SunxiHdmiBridgeSetMute(sctx->Dev->UserMuted);
+        }
     }
+    TraceLoggingWrite(SunxiTrace, "I2sStreamState",
+        TraceLoggingString("Run", "State"),
+        TraceLoggingNTStatus(status, "Status"),
+        TraceLoggingBoolean(sctx->Dma.UsingSystemDma, "UsingSystemDma"));
     return status;
 }
 
@@ -689,6 +847,9 @@ static NTSTATUS I2sStreamPause(ACXSTREAM stream)
                 SunxiI2sHwStopRx(&io);
             }
         } else {
+            if (sctx->Dev && sctx->Dev->Link.HdmiHub) {
+                (void)SunxiHdmiBridgeSetMute(TRUE);
+            }
             SunxiI2sDmaStop(&sctx->Dma);
             sctx->Running = FALSE;
         }
@@ -702,6 +863,41 @@ static NTSTATUS I2sStreamGetHwLatency(ACXSTREAM stream, PULONG fifoSize, PULONG 
     I2S_STREAM_CTX *sctx = I2sStreamCtx(stream);
     if (fifoSize) *fifoSize = I2S_FIFO_LATENCY_FRAMES * (sctx ? sctx->FrameBytes : 8u);
     if (delay) *delay = 0u;
+    return STATUS_SUCCESS;
+}
+
+_Use_decl_annotations_
+static NTSTATUS I2sStreamSetRenderPacket(
+    ACXSTREAM stream,
+    ULONG packet,
+    ULONG flags,
+    ULONG eosPacketLength)
+{
+    UNREFERENCED_PARAMETER(stream);
+    UNREFERENCED_PARAMETER(packet);
+    UNREFERENCED_PARAMETER(flags);
+    UNREFERENCED_PARAMETER(eosPacketLength);
+    return STATUS_SUCCESS;
+}
+
+_Use_decl_annotations_
+static NTSTATUS I2sStreamGetCapturePacket(
+    ACXSTREAM stream,
+    PULONG lastCapturePacket,
+    PULONGLONG qpcPacketStart,
+    PBOOLEAN moreData)
+{
+    I2S_STREAM_CTX *sctx = I2sStreamCtx(stream);
+    if (!sctx || !lastCapturePacket || !qpcPacketStart || !moreData) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    KIRQL oldIrql;
+    KeAcquireSpinLock(&sctx->RxLock, &oldIrql);
+    *lastCapturePacket = (sctx->RxPacketSize > 0u) ? (sctx->RxWritePos / sctx->RxPacketSize) : 0u;
+    KeReleaseSpinLock(&sctx->RxLock, oldIrql);
+    LARGE_INTEGER qpc = KeQueryPerformanceCounter(NULL);
+    *qpcPacketStart = (ULONGLONG)qpc.QuadPart;
+    *moreData = FALSE;
     return STATUS_SUCCESS;
 }
 
@@ -772,9 +968,17 @@ static NTSTATUS I2sCreateStream(WDFDEVICE device, ACXCIRCUIT circuit, ACXPIN pin
     const ULONG frameBytes = AcxDataFormatGetBlockAlign(format);
     const ULONGLONG channelMask = AcxDataFormatGetChannelMask(format);
 
-    if (!isPcm || channels != 2u || channelMask != SUNXI_I2S_PCM_STEREO_MASK ||
+    if (!isPcm || channels != 2u ||
+        (channelMask != 0ULL && channelMask != SUNXI_I2S_PCM_STEREO_MASK) ||
         (rate != 48000u && rate != 44100u && rate != 96000u && rate != 192000u) ||
         !((containerBits == 32u && validBits == 24u) || (containerBits == 16u && validBits == 16u))) {
+        TraceLoggingWrite(SunxiTrace, "I2sStreamCreateReject",
+            TraceLoggingBoolean(isPcm, "IsPcm"),
+            TraceLoggingUInt32(rate, "Rate"),
+            TraceLoggingUInt32(channels, "Channels"),
+            TraceLoggingUInt32(containerBits, "ContainerBits"),
+            TraceLoggingUInt32(validBits, "ValidBits"),
+            TraceLoggingHexUInt64(channelMask, "ChannelMask"));
         return STATUS_NOT_SUPPORTED;
     }
 
@@ -787,6 +991,8 @@ static NTSTATUS I2sCreateStream(WDFDEVICE device, ACXCIRCUIT circuit, ACXPIN pin
     NTSTATUS status = AcxStreamInitAssignAcxStreamCallbacks(streamInit, &cb);
     if (!NT_SUCCESS(status)) return status;
 
+    BOOLEAN isCapture = (circuit == dev->CaptureCircuit) ? TRUE : FALSE;
+
     ACX_RT_STREAM_CALLBACKS rtCb;
     ACX_RT_STREAM_CALLBACKS_INIT(&rtCb);
     rtCb.EvtAcxStreamAllocateRtPackets = I2sStreamAllocateRtPackets;
@@ -794,8 +1000,18 @@ static NTSTATUS I2sCreateStream(WDFDEVICE device, ACXCIRCUIT circuit, ACXPIN pin
     rtCb.EvtAcxStreamGetHwLatency = I2sStreamGetHwLatency;
     rtCb.EvtAcxStreamGetCurrentPacket = I2sStreamGetCurrentPacket;
     rtCb.EvtAcxStreamGetPresentationPosition = I2sStreamGetPresentationPosition;
+    if (isCapture) {
+        rtCb.EvtAcxStreamGetCapturePacket = I2sStreamGetCapturePacket;
+    } else {
+        rtCb.EvtAcxStreamSetRenderPacket = I2sStreamSetRenderPacket;
+    }
     status = AcxStreamInitAssignAcxRtStreamCallbacks(streamInit, &rtCb);
-    if (!NT_SUCCESS(status)) return status;
+    if (!NT_SUCCESS(status)) {
+        TraceLoggingWrite(SunxiTrace, "I2sCreateStreamResult",
+            TraceLoggingString("AssignRtCallbacks", "Step"),
+            TraceLoggingNTStatus(status, "Status"));
+        return status;
+    }
 
     WDF_OBJECT_ATTRIBUTES attr;
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attr, I2S_STREAM_CTX);
@@ -803,12 +1019,19 @@ static NTSTATUS I2sCreateStream(WDFDEVICE device, ACXCIRCUIT circuit, ACXPIN pin
 
     ACXSTREAM stream = NULL;
     status = AcxRtStreamCreate(device, circuit, &attr, &streamInit, &stream);
+    TraceLoggingWrite(SunxiTrace, "I2sCreateStreamResult",
+        TraceLoggingString("CreateRtStream", "Step"),
+        TraceLoggingNTStatus(status, "Status"),
+        TraceLoggingUInt32(rate, "Rate"),
+        TraceLoggingUInt32(channels, "Channels"),
+        TraceLoggingUInt32(containerBits, "ContainerBits"),
+        TraceLoggingUInt32(validBits, "ValidBits"));
     if (!NT_SUCCESS(status)) return status;
 
     I2S_STREAM_CTX *sctx = I2sStreamCtx(stream);
     RtlZeroMemory(sctx, sizeof(*sctx));
     sctx->Dev = dev;
-    sctx->IsCapture = (circuit == dev->CaptureCircuit) ? TRUE : FALSE;
+    sctx->IsCapture = isCapture;
     sctx->SampleRateHz = rate;
     sctx->Channels = channels;
     sctx->FrameBytes = frameBytes;
@@ -849,10 +1072,15 @@ static NTSTATUS I2sPrepare(_In_ WDFDEVICE device, _In_ WDFCMRESLIST raw, _In_ WD
 
     status = STATUS_SUCCESS;
     if (dev->Link.SupportsRender) {
-        status = CreateRenderCircuit(device, &dev->Circuit);
+        status = CreateRenderCircuit(device, dev, &dev->Circuit);
         if (NT_SUCCESS(status)) {
             status = AcxDeviceAddCircuit(device, dev->Circuit);
-            if (NT_SUCCESS(status)) dev->CircuitPublished = TRUE;
+            if (NT_SUCCESS(status)) {
+                dev->CircuitPublished = TRUE;
+                if (dev->HdmiJack) {
+                    SunxiHdmiBridgeRegisterJack(dev->HdmiJack);
+                }
+            }
         }
     }
     if (NT_SUCCESS(status) && dev->Link.SupportsCapture) {
@@ -872,7 +1100,11 @@ static NTSTATUS I2sPrepare(_In_ WDFDEVICE device, _In_ WDFCMRESLIST raw, _In_ WD
         TraceLoggingString(dev->Link.CodecPath, "CodecPath"));
 
     if (!NT_SUCCESS(status)) {
-        if (dev->Circuit) {
+        if (dev->HdmiJack) {
+        SunxiHdmiBridgeUnregisterJack(dev->HdmiJack);
+        dev->HdmiJack = NULL;
+    }
+    if (dev->Circuit) {
             WdfObjectDelete(dev->Circuit);
             dev->Circuit = NULL;
         }
@@ -898,6 +1130,10 @@ static NTSTATUS I2sRelease(_In_ WDFDEVICE device, _In_ WDFCMRESLIST resources)
         }
         WdfObjectDelete(dev->CaptureCircuit);
         dev->CaptureCircuit = NULL;
+    }
+    if (dev->HdmiJack) {
+        SunxiHdmiBridgeUnregisterJack(dev->HdmiJack);
+        dev->HdmiJack = NULL;
     }
     if (dev->Circuit) {
         if (dev->CircuitPublished) {
