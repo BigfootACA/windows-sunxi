@@ -97,7 +97,7 @@ bool SunxiVinHwConfigure(const SUNXI_VIN_HW_IO *io, const SUNXI_VIN_CFG *cfg)
     SUNXI_VIN_FORMAT_INFO info;
     bool ok = false;
     if (!io || !io->Write32 || !cfg || !SunxiVinFormatInfo(cfg->Format, &info)) return false;
-    if (cfg->Width == 0u || cfg->Height == 0u || cfg->Width > 4096u || cfg->Height > 4096u) return false;
+    if (cfg->Width == 0u || cfg->Height == 0u || cfg->Width > 8191u || cfg->Height > 8191u) return false;
 
     const uint64_t horLen = (uint64_t)cfg->Width * info.UnitsPerPixel;
     const uint64_t horStart = (uint64_t)cfg->RoiX * info.UnitsPerPixel;

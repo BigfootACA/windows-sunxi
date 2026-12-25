@@ -139,7 +139,7 @@ static void TestFormats(void)
     CHECK(!ok);                                                 /* CbCr line short */
     (void)CfgOf(SunxiVinFmtNv12, 640u, 0x10000u, 640u, &m, &ok);
     CHECK(!ok);                                                 /* BUF_LEN is 16 bits */
-    (void)CfgOf(SunxiVinFmtNv12, 4097u, 4097u, 4097u, &m, &ok);
+    (void)CfgOf(SunxiVinFmtNv12, 8192u, 8192u, 8192u, &m, &ok);
     CHECK(!ok);
     (void)CfgOf((SUNXI_VIN_FORMAT)5, 640u, 1280u, 0u, &m, &ok);
     CHECK(!ok && m.writes == 0u);                               /* unknown format: nothing written */

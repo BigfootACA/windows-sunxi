@@ -66,7 +66,14 @@ bool CamRingTake(CAM_RING *r, uint32_t *slot, uint32_t *sequence)
     return true;
 }
 
+bool CamRingReleaseCpu(CAM_RING *r, uint32_t slot)
+{
+    if (!r || slot == CAM_RING_NONE || slot >= r->Slots || slot != r->Cpu) return false;
+    r->Cpu = CAM_RING_NONE;
+    return true;
+}
+
 void CamRingRelease(CAM_RING *r, uint32_t slot)
 {
-    if (r && slot == r->Cpu) r->Cpu = CAM_RING_NONE;
+    (void)CamRingReleaseCpu(r, slot);
 }

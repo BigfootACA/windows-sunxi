@@ -6,58 +6,17 @@
 #include "capture_bounds.h"
 #include "vin_hw.h"
 #include "cam_ring.h"
-#include "../sunxi_iommu/sunxi_iommu_interface.h"
+#include "cam_frames.h"
+#include "cam_pipeline.h"
+#include "cam_kernel_interface.h"
 
-/*
- * Frame buffers (PLAN.md, "IOMMU"). They exist only while the VIN DMA has a
- * job: allocated at START_STREAM / CAPTURE for that stream's size, freed at
- * STOP_STREAM, after a CAPTURE, at D0Exit and at release.
- *
- *  - IOMMU path (sunxi_iommu present, Parameters\UseIommu != 0, default 1):
- *    scattered cached pages below 2^34 (what a page table entry can name),
- *    mapped at one IOVA range of the shared window; the VIN writer (IOMMU
- *    master CSI) is switched to translation for the life of the buffers.
- *    The CPU only reads the frames: they are cleaned + invalidated once
- *    after zeroing and invalidated (DC CIVAC on clean lines) before every
- *    copy out.
- *  - Contiguous path (no interface, UseIommu = 0, or any IOMMU step failed):
- *    one WDF common buffer (uncached, physical = logical addresses), the
- *    master left bypassed.
- *
- * Translation is switched only with the DMA stopped and while the device is
- * in D0 (VIN powered and clocked): on before the first SunxiVinHwStart of
- * the buffers, off after SunxiVinHwStop and the IOVA unmap, never later than
- * D0Exit. A micro TLB register access with PCK_VI off hangs the SoC.
- */
+NTSTATUS CamCreateAvstreamChild(_In_ WDFDEVICE Parent, _In_ PVOID CamContext);
 
 /* {C930F101-9300-4E12-8B93-557200000930} */
 DEFINE_GUID(GUID_DEVINTERFACE_SUNXI_CAMERA,
     0xc930f101, 0x9300, 0x4e12, 0x8b, 0x93, 0x55, 0x72, 0x00, 0x00, 0x09, 0x30);
 
-#define FILE_DEVICE_SUNXI_CAM           0x802Bu
-#define IOCTL_SUNXI_CAM_CAPTURE         CTL_CODE(FILE_DEVICE_SUNXI_CAM, 0x800, METHOD_BUFFERED, FILE_READ_ACCESS | FILE_WRITE_ACCESS)
-#define IOCTL_SUNXI_CAM_START_STREAM    CTL_CODE(FILE_DEVICE_SUNXI_CAM, 0x801, METHOD_BUFFERED, FILE_WRITE_ACCESS)
-#define IOCTL_SUNXI_CAM_DEQUEUE_FRAME   CTL_CODE(FILE_DEVICE_SUNXI_CAM, 0x802, METHOD_BUFFERED, FILE_READ_ACCESS)
-#define IOCTL_SUNXI_CAM_STOP_STREAM     CTL_CODE(FILE_DEVICE_SUNXI_CAM, 0x803, METHOD_BUFFERED, FILE_WRITE_ACCESS)
-#define IOCTL_SUNXI_CAM_QUERY_STATS     CTL_CODE(FILE_DEVICE_SUNXI_CAM, 0x804, METHOD_BUFFERED, FILE_READ_ACCESS)
-
-#define CAM_MAX_FRAME_BYTES             (4u * 1024u * 1024u)
-#define CAM_RING_BUFFERS                3u              /* cam_ring.h: the writer never gets the slot being copied */
-#define CAM_DMA_TOTAL_BYTES             (CAM_RING_BUFFERS * CAM_MAX_FRAME_BYTES)
-#define CAM_IOMMU_PHYS_LIMIT            (1ull << 34)    /* page table entries hold 34-bit page addresses */
-#define CAM_DMA_DRAIN_US                100u            /* after SunxiVinHwStop, before buffers go away */
 #define CAM_STOP_DRAIN_MS               250u            /* CAP_EN = 0 lets the writer finish its frame */
-
-/*
- * Input route (docs/acpi-interface.md, A7Z Camera VIN): CAM1 = MIPI1 -> CSI1 = parser 1
- * channel 0 -> pass-through ISP1 channel 0 (CSIC_TOP p.900) -> this driver's DMA (p.915).
- */
-#define CAM_ROUTE_PARSER                1u
-#define CAM_ROUTE_PARSER_CH             0u
-#define CAM_ROUTE_ISP                   1u
-#define CAM_ROUTE_ISP_CH                0u
-
-C_ASSERT(CAM_RING_BUFFERS <= CAM_RING_MAX_SLOTS);
 
 typedef struct _SUNXI_CAM_STREAM_REQ {
     ULONG Width;
@@ -85,48 +44,25 @@ typedef struct _SUNXI_CAM_STATS_OUT {
     ULONG FrameBytes;
 } SUNXI_CAM_STATS_OUT;
 
-typedef enum _CAM_FRAMES_KIND {
-    CamFramesNone = 0,
-    CamFramesIommu,             /* scattered cached pages at an IOVA */
-    CamFramesContiguous         /* WDF common buffer, physical address */
-} CAM_FRAMES_KIND;
-
-/* The frame ring of the current DMA job. Changed only under Lock with the DMA stopped. */
-typedef struct _CAM_FRAMES {
-    CAM_FRAMES_KIND Kind;
-    ULONG Slots;
-    ULONG SlotBytes;            /* page multiple; slot i at Va / Dma + i * SlotBytes */
-    PUCHAR Va;
-    ULONGLONG Dma;              /* what the VIN DMA is given: IOVA or physical */
-    PMDL Mdl;                   /* IOMMU path */
-    ULONG IovaPages;
-    BOOLEAN Translating;        /* master CSI switched to translation for these pages */
-    WDFCOMMONBUFFER Common;     /* contiguous path */
-} CAM_FRAMES;
-
-typedef struct _CAM_MMIO {
-    PUCHAR Va;
-    SIZE_T Bytes;
-} CAM_MMIO;
-
 typedef struct _CAM_DEVICE {
     WDFDEVICE Device;
     WDFINTERRUPT Interrupt;
-    WDFDMAENABLER DmaEnabler;
-    CAM_MMIO Dma;                   /* CSIC_DMAn window (the writer), last memory resource */
-    CAM_MMIO Top;                   /* CSIC_TOP window, first memory resource (input routing); may be absent */
+    CAM_MMIO Dma;                   /* CSIC_DMAn window (the writer) */
+    CAM_PIPELINE Pipe;              /* CSIC_CCU/TOP, MIPI Combo PHY/Port, CSI Parser, IMX214 sensor */
     ULONG DmaIndex;                 /* n of CSIC_DMAn, from the window's physical base */
-    CAM_FRAMES Frames;
-    SUNXI_IOMMU_INTERFACE Iommu;    /* valid while IommuFile is held */
-    PFILE_OBJECT IommuFile;
+    CAM_FRAME_MGR FrameMgr;         /* 4-slot IOMMU / contiguous DMA ring */
     KMUTEX Lock;
     KEVENT DoneEvent;
+    EX_RUNDOWN_REF FrameRundown;    /* guards borrowed zero-copy frame VA against StopStream/Free */
+    BOOLEAN FrameRundownArmed;      /* Lock */
+    volatile LONG BorrowedSlotMask; /* bitmask of slots currently borrowed via AcquireFrame */
     BOOLEAN DmaRunning;             /* SunxiVinHwStart since the last full stop (Lock) */
     /* Under the interrupt lock (WdfInterruptAcquireLock; the ISR holds it): */
     BOOLEAN Streaming;
     CAM_RING Ring;
     ULONGLONG SlotTimestampQpc[CAM_RING_MAX_SLOTS];
     ULONG StreamFrameBytes;
+    ULONG StreamStrideY;
     ULONG StreamLumaBytes;
     BOOLEAN StreamTwoPlanes;
     /* ISR -> DPC */
@@ -138,297 +74,9 @@ typedef struct _CAM_DEVICE {
 } CAM_DEVICE;
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(CAM_DEVICE, CamDev)
 
-static uint32_t CamRead32(void *ctx, uint32_t off)
+static SUNXI_VIN_HW_IO MakeVinIo(_In_ CAM_DEVICE *d)
 {
-    CAM_MMIO *m = (CAM_MMIO *)ctx;
-    if (!m || !m->Va || off + 4u > m->Bytes) return 0u;
-    return READ_REGISTER_ULONG((volatile ULONG *)(m->Va + off));
-}
-
-static void CamWrite32(void *ctx, uint32_t off, uint32_t val)
-{
-    CAM_MMIO *m = (CAM_MMIO *)ctx;
-    if (!m || !m->Va || off + 4u > m->Bytes) return;
-    WRITE_REGISTER_ULONG((volatile ULONG *)(m->Va + off), val);
-}
-
-static SUNXI_VIN_HW_IO MakeVinIo(CAM_DEVICE *d)
-{
-    SUNXI_VIN_HW_IO io = { &d->Dma, CamRead32, CamWrite32 };
-    return io;
-}
-
-static SUNXI_VIN_HW_IO MakeTopIo(CAM_DEVICE *d)
-{
-    SUNXI_VIN_HW_IO io = { &d->Top, CamRead32, CamWrite32 };
-    return io;
-}
-
-/* ---- frame buffers --------------------------------------------------------------------- */
-
-static ULONG CamReadParameter(PCWSTR valueName, ULONG fallback)
-{
-    ULONG result = fallback;
-    WDFKEY key = NULL;
-    if (NT_SUCCESS(WdfDriverOpenParametersRegistryKey(WdfGetDriver(), KEY_READ, WDF_NO_OBJECT_ATTRIBUTES, &key))) {
-        UNICODE_STRING name;
-        RtlInitUnicodeString(&name, valueName);
-        ULONG value = 0u;
-        if (NT_SUCCESS(WdfRegistryQueryULong(key, &name, &value))) result = value;
-        WdfRegistryClose(key);
-    }
-    return result;
-}
-
-/*
- * Clean + invalidate [va, va + bytes) to the point of coherency (the VIN DMA
- * does not snoop). After the CPU zeroed a buffer, and before it reads what
- * the DMA wrote: the CPU never writes a frame afterwards, so the lines are
- * clean and nothing is written back over the DMA's data.
- */
-static VOID CamCacheCleanInvalidate(const VOID *va, SIZE_T bytes)
-{
-#if defined(_ARM64_)
-    /* CTR_EL0.DminLine: log2 of the smallest data cache line, in words. */
-    const ULONG64 ctr = (ULONG64)_ReadStatusReg(ARM64_SYSREG(3, 3, 0, 0, 1));
-    const SIZE_T line = (SIZE_T)4u << ((ctr >> 16) & 0xFu);
-    ULONG_PTR p = (ULONG_PTR)va & ~(ULONG_PTR)(line - 1u);
-    const ULONG_PTR end = (ULONG_PTR)va + bytes;
-    __dsb(_ARM64_BARRIER_SY);
-    for (; p < end; p += line) __sys(ARM64_SYSINSTR(1, 3, 7, 14, 1), (__int64)p);    /* DC CIVAC */
-    __dsb(_ARM64_BARRIER_SY);
-#else
-    UNREFERENCED_PARAMETER(va);
-    UNREFERENCED_PARAMETER(bytes);
-#endif
-}
-
-/*
- * Passive. Finds sunxi_iommu's interface (until found: at every DMA job, so
- * an IOMMU that starts after the camera is still picked up). Its device
- * object stays referenced through IommuFile until release. Touches no IOMMU
- * register: whether master CSI can be translated is learnt from
- * SetTranslation when a job starts, with the VIN powered.
- */
-static VOID CamFindIommu(CAM_DEVICE *d)
-{
-    if (d->IommuFile) return;
-    if (CamReadParameter(L"UseIommu", 1u) == 0u) return;
-
-    PWSTR list = NULL;
-    NTSTATUS status = IoGetDeviceInterfaces(&GUID_SUNXI_IOMMU_INTERFACE, NULL, 0, &list);
-    if (!NT_SUCCESS(status) || !list || !list[0]) {
-        if (list) ExFreePool(list);
-        return;
-    }
-    UNICODE_STRING name;
-    RtlInitUnicodeString(&name, list);
-    PFILE_OBJECT file = NULL;
-    PDEVICE_OBJECT dev = NULL;
-    status = IoGetDeviceObjectPointer(&name, FILE_READ_DATA, &file, &dev);
-    ExFreePool(list);
-    if (!NT_SUCCESS(status)) return;
-
-    PDEVICE_OBJECT top = IoGetAttachedDeviceReference(dev);
-    KEVENT done;
-    IO_STATUS_BLOCK iosb;
-    KeInitializeEvent(&done, NotificationEvent, FALSE);
-    SUNXI_IOMMU_INTERFACE iface;
-    RtlZeroMemory(&iface, sizeof(iface));
-    PIRP irp = IoBuildSynchronousFsdRequest(IRP_MJ_PNP, top, NULL, 0, NULL, &done, &iosb);
-    if (irp) {
-        irp->IoStatus.Status = STATUS_NOT_SUPPORTED;
-        PIO_STACK_LOCATION sl = IoGetNextIrpStackLocation(irp);
-        sl->MinorFunction = IRP_MN_QUERY_INTERFACE;
-        sl->Parameters.QueryInterface.InterfaceType = &GUID_SUNXI_IOMMU_INTERFACE;
-        sl->Parameters.QueryInterface.Size = sizeof(iface);
-        sl->Parameters.QueryInterface.Version = SUNXI_IOMMU_INTERFACE_VERSION;
-        sl->Parameters.QueryInterface.Interface = (PINTERFACE)&iface;
-        sl->Parameters.QueryInterface.InterfaceSpecificData = NULL;
-        status = IoCallDriver(top, irp);
-        if (status == STATUS_PENDING) {
-            KeWaitForSingleObject(&done, Executive, KernelMode, FALSE, NULL);
-            status = iosb.Status;
-        }
-    } else {
-        status = STATUS_INSUFFICIENT_RESOURCES;
-    }
-    ObDereferenceObject(top);
-    if (NT_SUCCESS(status) && (!iface.MapPages || !iface.Unmap || !iface.SetTranslation)) {
-        status = STATUS_NOT_SUPPORTED;
-    }
-    if (!NT_SUCCESS(status)) {
-        ObDereferenceObject(file);
-        TraceLoggingWrite(SunxiTrace, "SunxiCamIommu", TraceLoggingString("not found", "State"),
-            TraceLoggingNTStatus(status, "Status"));
-        return;
-    }
-    d->Iommu = iface;
-    d->IommuFile = file;
-    TraceLoggingWrite(SunxiTrace, "SunxiCamIommu", TraceLoggingString("found", "State"));
-}
-
-static VOID CamDropIommu(CAM_DEVICE *d)
-{
-    if (d->IommuFile) ObDereferenceObject(d->IommuFile);
-    d->IommuFile = NULL;
-    RtlZeroMemory(&d->Iommu, sizeof(d->Iommu));
-}
-
-/*
- * Lock held, VIN DMA stopped (SunxiVinHwStop) and not streaming. Frees the
- * frame ring. powered: the device is still in D0, so master CSI's micro TLB
- * may be written; without power translation is not switched back (the
- * micro TLB register would hang the bus) and the mapping is only taken down.
- */
-static VOID CamFramesFree(CAM_DEVICE *d, BOOLEAN powered)
-{
-    CAM_FRAMES *f = &d->Frames;
-    if (f->Kind == CamFramesNone) return;
-    /* Writes still in flight when the DMA was disabled land before the pages go. */
-    KeStallExecutionProcessor(CAM_DMA_DRAIN_US);
-    if (f->Kind == CamFramesIommu) {
-        /* Unmap first: a late write then faults in the IOMMU instead of hitting the low physical space. */
-        if (f->IovaPages && d->Iommu.Unmap) d->Iommu.Unmap(d->Iommu.Header.Context, (ULONG)f->Dma, f->IovaPages);
-        if (f->Translating) {
-            if (powered && d->Iommu.SetTranslation) {
-                (void)d->Iommu.SetTranslation(d->Iommu.Header.Context, SUNXI_IOMMU_MASTER_CSI, FALSE);
-            } else {
-                TraceLoggingWrite(SunxiTrace, "SunxiCamIommuLeftTranslating",
-                    TraceLoggingUInt32(SUNXI_IOMMU_MASTER_CSI, "Master"));
-            }
-        }
-        if (f->Va) MmUnmapLockedPages(f->Va, f->Mdl);
-        if (f->Mdl) {
-            MmFreePagesFromMdl(f->Mdl);
-            ExFreePool(f->Mdl);
-        }
-    } else if (f->Common) {
-        WdfObjectDelete(f->Common);
-    }
-    RtlZeroMemory(f, sizeof(*f));
-}
-
-/* Lock held, DMA stopped, D0. Scattered pages at an IOVA, master CSI translating. */
-static NTSTATUS CamFramesAllocIommu(CAM_DEVICE *d, ULONG slotBytes, ULONG slots)
-{
-    CAM_FRAMES *f = &d->Frames;
-    if (!d->IommuFile) return STATUS_NOT_SUPPORTED;
-    const SIZE_T bytes = (SIZE_T)slotBytes * slots;
-
-    /*
-     * Translation first: the DMA is idle, and a refusal (sunxi_iommu without
-     * its Instance0 opt-in, STATUS_NOT_SUPPORTED, or older than it,
-     * STATUS_INVALID_PARAMETER, refuses master CSI before touching anything;
-     * an IOMMU left off answers STATUS_DEVICE_NOT_READY) costs no allocation.
-     */
-    f->Kind = CamFramesIommu;
-    NTSTATUS status = d->Iommu.SetTranslation(d->Iommu.Header.Context, SUNXI_IOMMU_MASTER_CSI, TRUE);
-    if (!NT_SUCCESS(status)) {
-        RtlZeroMemory(f, sizeof(*f));
-        return status;
-    }
-    f->Translating = TRUE;
-
-    PHYSICAL_ADDRESS low, high, skip;
-    low.QuadPart = 0;
-    high.QuadPart = (LONGLONG)(CAM_IOMMU_PHYS_LIMIT - 1u);
-    skip.QuadPart = 0;
-    f->Mdl = MmAllocatePagesForMdlEx(low, high, skip, bytes, MmCached, MM_ALLOCATE_FULLY_REQUIRED);
-    if (!f->Mdl || MmGetMdlByteCount(f->Mdl) < bytes) {
-        CamFramesFree(d, TRUE);
-        return STATUS_INSUFFICIENT_RESOURCES;
-    }
-    const ULONG pages = (ULONG)(bytes >> PAGE_SHIFT);
-    const PFN_NUMBER *pfn = MmGetMdlPfnArray(f->Mdl);
-    for (ULONG i = 0u; i < pages; ++i) {
-        if (((ULONGLONG)pfn[i] << PAGE_SHIFT) >= CAM_IOMMU_PHYS_LIMIT) {    /* the bound above, checked */
-            CamFramesFree(d, TRUE);
-            return STATUS_INSUFFICIENT_RESOURCES;
-        }
-    }
-    f->Va = (PUCHAR)MmMapLockedPagesSpecifyCache(f->Mdl, KernelMode, MmCached, NULL, FALSE,
-                                                 NormalPagePriority | MdlMappingNoExecute);
-    if (!f->Va) {
-        CamFramesFree(d, TRUE);
-        return STATUS_INSUFFICIENT_RESOURCES;
-    }
-    RtlZeroMemory(f->Va, bytes);
-    CamCacheCleanInvalidate(f->Va, bytes);
-
-    ULONG iova = 0u;
-    status = d->Iommu.MapPages(d->Iommu.Header.Context, pfn, pages, SUNXI_IOMMU_READ | SUNXI_IOMMU_WRITE, &iova);
-    if (!NT_SUCCESS(status)) {
-        CamFramesFree(d, TRUE);
-        return status;
-    }
-    f->IovaPages = pages;
-    f->Dma = iova;
-    f->Slots = slots;
-    f->SlotBytes = slotBytes;
-    return STATUS_SUCCESS;
-}
-
-/* Lock held, DMA stopped. One common buffer, master bypassed (physical addresses). */
-static NTSTATUS CamFramesAllocContiguous(CAM_DEVICE *d, ULONG slotBytes, ULONG slots)
-{
-    CAM_FRAMES *f = &d->Frames;
-    WDFCOMMONBUFFER buf = NULL;
-    const NTSTATUS status = WdfCommonBufferCreate(d->DmaEnabler, (size_t)slotBytes * slots, WDF_NO_OBJECT_ATTRIBUTES,
-                                                  &buf);
-    if (!NT_SUCCESS(status)) return status;
-    f->Kind = CamFramesContiguous;
-    f->Common = buf;
-    f->Va = (PUCHAR)WdfCommonBufferGetAlignedVirtualAddress(buf);
-    f->Dma = (ULONGLONG)WdfCommonBufferGetAlignedLogicalAddress(buf).QuadPart;
-    f->Slots = slots;
-    f->SlotBytes = slotBytes;
-    RtlZeroMemory(f->Va, (SIZE_T)slotBytes * slots);
-    return STATUS_SUCCESS;
-}
-
-/*
- * Lock held, DMA stopped, not streaming, D0. A fresh ring of slots buffers of
- * at least frameBytes each: through the IOMMU when it can, else contiguous.
- */
-static NTSTATUS CamFramesAlloc(CAM_DEVICE *d, ULONG frameBytes, ULONG slots)
-{
-    CamFramesFree(d, TRUE);
-    if (frameBytes == 0u || frameBytes > CAM_MAX_FRAME_BYTES || slots == 0u || slots > CAM_RING_BUFFERS) {
-        return STATUS_INVALID_PARAMETER;
-    }
-    const ULONG slotBytes = (ULONG)ROUND_TO_PAGES(frameBytes);
-    CamFindIommu(d);
-    NTSTATUS iommuStatus = STATUS_NOT_SUPPORTED;
-    if (d->IommuFile) iommuStatus = CamFramesAllocIommu(d, slotBytes, slots);
-    NTSTATUS status = iommuStatus;
-    if (!NT_SUCCESS(iommuStatus)) status = CamFramesAllocContiguous(d, slotBytes, slots);
-    TraceLoggingWrite(SunxiTrace, "SunxiCamFrames",
-        TraceLoggingString(NT_SUCCESS(status) ? (d->Frames.Kind == CamFramesIommu ? "iommu" : "contiguous") : "none",
-                           "Path"),
-        TraceLoggingNTStatus(iommuStatus, "IommuStatus"),
-        TraceLoggingNTStatus(status, "Status"),
-        TraceLoggingHexUInt64(d->Frames.Dma, "DmaAddress"),
-        TraceLoggingUInt32(slotBytes, "SlotBytes"),
-        TraceLoggingUInt32(slots, "Slots"));
-    return status;
-}
-
-static ULONGLONG CamSlotDma(const CAM_DEVICE *d, ULONG slot)
-{
-    return d->Frames.Dma + (ULONGLONG)slot * d->Frames.SlotBytes;
-}
-
-static PUCHAR CamSlotVa(const CAM_DEVICE *d, ULONG slot)
-{
-    return d->Frames.Va + (SIZE_T)slot * d->Frames.SlotBytes;
-}
-
-/* Before the CPU reads what the DMA wrote into a slot. */
-static VOID CamSlotForCpu(const CAM_DEVICE *d, ULONG slot, SIZE_T bytes)
-{
-    if (d->Frames.Kind == CamFramesIommu) CamCacheCleanInvalidate(CamSlotVa(d, slot), bytes);
-    KeMemoryBarrier();
+    return CamMakeIo(&d->Dma);
 }
 
 /*
@@ -436,7 +84,7 @@ static VOID CamSlotForCpu(const CAM_DEVICE *d, ULONG slot, SIZE_T bytes)
  * first only loses CAP_EN, which lets it finish the frame it is in (TRM p.1052, CD); the
  * frame memory stays in use until CAP_STA drops (or CAM_STOP_DRAIN_MS passes).
  */
-static VOID CamHwHalt(CAM_DEVICE *d)
+static VOID CamHwHalt(_Inout_ CAM_DEVICE *d)
 {
     if (!d->Dma.Va) return;
     SUNXI_VIN_HW_IO io = MakeVinIo(d);
@@ -458,32 +106,29 @@ static VOID CamHwHalt(CAM_DEVICE *d)
 }
 
 /*
- * Lock held, PASSIVE_LEVEL. Ends the stream and, when powered (device in D0), stops the
- * writer; unpowered (release hardware, after D0Exit already halted it) no register is
- * touched. The frame ring stays until CamFramesFree.
+ * Lock held, PASSIVE_LEVEL. Ends the stream, drains any in-flight zero-copy
+ * AcquireFrame/ReleaseFrame holders via FrameRundown, and when powered stops
+ * the writer. The frame ring stays mapped until CamFrameMgrFree.
  */
-static VOID CamStopLocked(CAM_DEVICE *d, BOOLEAN powered)
+static VOID CamStopLocked(_Inout_ CAM_DEVICE *d, _In_ BOOLEAN Powered)
 {
     WdfInterruptAcquireLock(d->Interrupt);
     d->Streaming = FALSE;
-    (void)CamRingInit(&d->Ring, 1u);    /* nothing Ready: DEQUEUE takes no slot */
     WdfInterruptReleaseLock(d->Interrupt);
-    if (powered) CamHwHalt(d);
-}
 
-/* Lock held, D0. CSIC_TOP: our DMA takes parser 1 channel 0 through pass-through ISP1 channel 0. */
-static VOID CamRouteInput(CAM_DEVICE *d)
-{
-    BOOLEAN routed = FALSE;
-    if (d->Top.Va) {
-        SUNXI_VIN_HW_IO top = MakeTopIo(d);
-        routed = SunxiVinTopRoute(&top, d->DmaIndex, CAM_ROUTE_ISP, CAM_ROUTE_ISP_CH,
-                                  CAM_ROUTE_PARSER, CAM_ROUTE_PARSER_CH) ? TRUE : FALSE;
+    /* Wake any waiter blocked in AcquireFrame / DequeueFrame, then drain borrowed VA holders. */
+    KeSetEvent(&d->DoneEvent, IO_NO_INCREMENT, FALSE);
+    if (d->FrameRundownArmed) {
+        ExWaitForRundownProtectionRelease(&d->FrameRundown);
+        d->FrameRundownArmed = FALSE;
     }
-    TraceLoggingWrite(SunxiTrace, "SunxiCamRoute",
-        TraceLoggingBoolean(routed, "Routed"),
-        TraceLoggingUInt32(d->DmaIndex, "Dma"),
-        TraceLoggingUInt32(CAM_ROUTE_PARSER, "Parser"));
+
+    WdfInterruptAcquireLock(d->Interrupt);
+    (void)CamRingInit(&d->Ring, 1u);
+    WdfInterruptReleaseLock(d->Interrupt);
+
+    if (Powered) CamHwHalt(d);
+    CamPipelineStop(&d->Pipe, Powered);
 }
 
 static EVT_WDF_INTERRUPT_ISR CamIsr;
@@ -524,7 +169,7 @@ static BOOLEAN CamIsr(_In_ WDFINTERRUPT Interrupt, _In_ ULONG MessageID)
             bool changed = false;
             const uint32_t next = CamRingOnVsync(&d->Ring, &changed);
             if (changed) {
-                const uint64_t base = CamSlotDma(d, next);     /* IOVA or physical */
+                const uint64_t base = CamFrameMgrSlotDma(&d->FrameMgr, next);
                 (void)SunxiVinHwSetBuffer(&io, base, d->StreamTwoPlanes ? base + d->StreamLumaBytes : 0u);
             }
         }
@@ -553,6 +198,30 @@ static VOID CamDpc(_In_ WDFINTERRUPT Interrupt, _In_ WDFOBJECT AssociatedObject)
     }
     if (InterlockedExchange(&d->FrameSignal, 0) != 0) KeSetEvent(&d->DoneEvent, IO_NO_INCREMENT, FALSE);
 }
+
+static NTSTATUS CamStartStreamInternal(
+    _In_ CAM_DEVICE *d, _In_ ULONG Width, _In_ ULONG Height, _In_ ULONG Fps,
+    _In_ ULONG StrideY, _In_ ULONG StrideC, _In_ ULONG Format,
+    _In_ ULONG FrameBytes, _In_ BOOLEAN HFlip, _In_ BOOLEAN VFlip);
+
+NTSTATUS CamInternalStartStream(_In_ PVOID Context, _In_ ULONG Width, _In_ ULONG Height, _In_ ULONG Format);
+NTSTATUS CamInternalStartStreamEx(_In_ PVOID Context, _In_ ULONG Width, _In_ ULONG Height, _In_ ULONG Fps, _In_ ULONG Format);
+VOID CamInternalStopStream(_In_ PVOID Context);
+NTSTATUS CamInternalAcquireFrame(
+    _In_ PVOID Context, _In_ ULONG TimeoutMs,
+    _Out_ PULONG SlotIndexOut, _Out_ PVOID *RawPtrOut, _Out_ PULONG RawStrideBytesOut,
+    _Out_ PULONG BytesUsedOut, _Out_ PULONG SequenceOut, _Out_ PULONGLONG TimestampQpcOut,
+    _Out_ PULONG DroppedCountOut);
+VOID CamInternalReleaseFrame(_In_ PVOID Context, _In_ ULONG SlotIndex);
+NTSTATUS CamInternalDequeueFrame(
+    _In_ PVOID Context, _In_ ULONG TimeoutMs,
+    _Out_writes_bytes_(BufferBytes) PVOID OutBuffer, _In_ ULONG BufferBytes,
+    _Out_ PULONG SequenceOut, _Out_ PULONGLONG TimestampQpcOut, _Out_ PULONG BytesUsedOut);
+NTSTATUS CamInternalSetExposureGain(_In_ PVOID Context, _In_ ULONG ExposureLines, _In_ ULONG Gain16);
+VOID CamInternalQueryCaps(_In_ PVOID Context, _Out_ SUNXI_CAMERA_CAPS *CapsOut);
+NTSTATUS CamInternalQueryModeInfo(
+    _In_ PVOID Context, _In_ ULONG Width, _In_ ULONG Height, _In_ ULONG Fps,
+    _Out_ SUNXI_CAMERA_MODE_INFO *ModeOut);
 
 static EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL CamIoControl;
 
@@ -590,68 +259,67 @@ static VOID CamIoControl(
         break;
     }
 
+    case IOCTL_SUNXI_CAM_DIAG: {
+        SUNXI_CAM_DIAG_OUT *out = NULL;
+        status = WdfRequestRetrieveOutputBuffer(Request, sizeof(*out), (PVOID *)&out, NULL);
+        if (NT_SUCCESS(status)) {
+            KeWaitForSingleObject(&d->Lock, Executive, KernelMode, FALSE, NULL);
+            CamPipelineReadDiag(&d->Pipe, &d->Dma, d->DmaIndex, d->FrameMgr.Frames.Translating, out);
+            KeReleaseMutex(&d->Lock, FALSE);
+            info = sizeof(*out);
+        }
+        break;
+    }
+
+    case IOCTL_SUNXI_CAM_SENSOR_CTRL: {
+        SUNXI_CAM_SENSOR_CTRL_REQ *req = NULL;
+        SUNXI_CAM_SENSOR_CTRL_OUT *out = NULL;
+        status = WdfRequestRetrieveInputBuffer(Request, sizeof(*req), (PVOID *)&req, NULL);
+        if (NT_SUCCESS(status)) {
+            KeWaitForSingleObject(&d->Lock, Executive, KernelMode, FALSE, NULL);
+            if (req->Op == 0u) {
+                status = Imx214SetExposureGain(&d->Pipe.Sensor, req->Param1, req->Param2);
+            } else if (req->Op == 1u) {
+                status = WdfRequestRetrieveOutputBuffer(Request, sizeof(*out), (PVOID *)&out, NULL);
+                if (NT_SUCCESS(status)) {
+                    UCHAR val = 0u;
+                    status = Imx214ReadReg(&d->Pipe.Sensor, (USHORT)req->Param1, &val);
+                    if (NT_SUCCESS(status)) {
+                        out->Value = val;
+                        info = sizeof(*out);
+                    }
+                }
+            } else if (req->Op == 2u) {
+                status = Imx214WriteReg(&d->Pipe.Sensor, (USHORT)req->Param1, (UCHAR)req->Param2);
+            } else {
+                status = STATUS_INVALID_PARAMETER;
+            }
+            KeReleaseMutex(&d->Lock, FALSE);
+        }
+        break;
+    }
+
     case IOCTL_SUNXI_CAM_START_STREAM: {
         SUNXI_CAM_STREAM_REQ *req = NULL;
         status = WdfRequestRetrieveInputBuffer(Request, sizeof(*req), (PVOID *)&req, NULL);
         if (!NT_SUCCESS(status)) break;
-        /* The DMA writes the whole span of the format (luma + NV12/NV21 chroma): every slot holds it. */
         uint64_t lumaBytes = 0u, spanBytes = 0u;
         SUNXI_VIN_FORMAT_INFO fmtInfo;
         if (req->FrameBytes == 0u || req->FrameBytes > CAM_MAX_FRAME_BYTES ||
             !SunxiVinFormatInfo((SUNXI_VIN_FORMAT)req->Format, &fmtInfo) ||
             !CameraStreamSpan(req->Format, req->Width, req->Height, req->StrideY, req->StrideC, &lumaBytes, &spanBytes) ||
             spanBytes > CAM_MAX_FRAME_BYTES ||
-            (fmtInfo.TwoPlanes && (lumaBytes & ((1u << CSIC_DMA_ADDR_SHIFT) - 1u)) != 0u)) {   /* F1_BUFA is a word address */
+            (fmtInfo.TwoPlanes && (lumaBytes & ((1u << CSIC_DMA_ADDR_SHIFT) - 1u)) != 0u)) {
             status = STATUS_INVALID_PARAMETER;
             break;
         }
-        KeWaitForSingleObject(&d->Lock, Executive, KernelMode, FALSE, NULL);
-        CamStopLocked(d, TRUE);     /* a running stream is replaced, never reprogrammed under the DMA */
-        status = CamFramesAlloc(d, req->FrameBytes > (ULONG)spanBytes ? req->FrameBytes : (ULONG)spanBytes,
-                                CAM_RING_BUFFERS);
-        if (!NT_SUCCESS(status)) {
-            KeReleaseMutex(&d->Lock, FALSE);
-            break;
-        }
-        SUNXI_VIN_CFG cfg;
-        cfg.Width = req->Width;
-        cfg.Height = req->Height;
-        cfg.RoiX = 0u;
-        cfg.RoiY = 0u;
-        cfg.StrideY = req->StrideY;
-        cfg.StrideC = req->StrideC;
-        cfg.Format = (SUNXI_VIN_FORMAT)req->Format;
-        cfg.HFlip = (req->HFlip != 0u);
-        cfg.VFlip = (req->VFlip != 0u);
-        const uint64_t slot0 = CamSlotDma(d, 0u);
-        if (!SunxiVinHwConfigure(&io, &cfg) ||
-            !SunxiVinHwSetBuffer(&io, slot0, fmtInfo.TwoPlanes ? slot0 + lumaBytes : 0u)) {
-            SunxiVinHwStop(&io);
-            CamFramesFree(d, TRUE);
-            status = STATUS_INVALID_PARAMETER;
-        } else {
-            CamRouteInput(d);
-            WdfInterruptAcquireLock(d->Interrupt);
-            (void)CamRingInit(&d->Ring, d->Frames.Slots);    /* slot 0 = the address just written */
-            d->StreamFrameBytes = req->FrameBytes;
-            d->StreamLumaBytes = (ULONG)lumaBytes;
-            d->StreamTwoPlanes = fmtInfo.TwoPlanes;
-            d->Streaming = TRUE;
-            WdfInterruptReleaseLock(d->Interrupt);
-            KeClearEvent(&d->DoneEvent);
-            d->DmaRunning = TRUE;
-            SunxiVinHwStart(&io, TRUE);
-            status = STATUS_SUCCESS;
-        }
-        KeReleaseMutex(&d->Lock, FALSE);
+        status = CamStartStreamInternal(d, req->Width, req->Height, 30u, req->StrideY, req->StrideC,
+                                        req->Format, req->FrameBytes, req->HFlip != 0u, req->VFlip != 0u);
         break;
     }
 
     case IOCTL_SUNXI_CAM_STOP_STREAM: {
-        KeWaitForSingleObject(&d->Lock, Executive, KernelMode, FALSE, NULL);
-        CamStopLocked(d, TRUE);
-        CamFramesFree(d, TRUE);     /* unmapped at once: the IOVA window is shared */
-        KeReleaseMutex(&d->Lock, FALSE);
+        CamInternalStopStream(d);
         status = STATUS_SUCCESS;
         break;
     }
@@ -664,48 +332,14 @@ static VOID CamIoControl(
         SUNXI_CAM_FRAME_HDR *out = NULL;
         status = WdfRequestRetrieveOutputBuffer(Request, sizeof(*out) + d->StreamFrameBytes, (PVOID *)&out, NULL);
         if (!NT_SUCCESS(status)) break;
-
-        /*
-         * Take the newest finished frame (it becomes the ring's Cpu slot, which the writer
-         * is never given: cam_ring.h), copy it, give the slot back. Waits up to 500 ms.
-         */
-        uint32_t idx = 0u, seq = 0u;
-        ULONG bytes = 0u;
+        ULONG seq = 0u, bytes = 0u;
         ULONGLONG ts = 0ULL;
-        BOOLEAN have = FALSE;
-        const ULONGLONG deadline = KeQueryInterruptTime() + 10000ULL * 500ULL;
-        for (;;) {
-            WdfInterruptAcquireLock(d->Interrupt);
-            if (d->Streaming && CamRingTake(&d->Ring, &idx, &seq)) {
-                ts = d->SlotTimestampQpc[idx];
-                bytes = d->StreamFrameBytes;
-                have = TRUE;
-            }
-            WdfInterruptReleaseLock(d->Interrupt);
-            const ULONGLONG now = KeQueryInterruptTime();
-            if (have || !d->Streaming || now >= deadline) break;
-            LARGE_INTEGER to;
-            to.QuadPart = -(LONGLONG)(deadline - now);
-            (void)KeWaitForSingleObject(&d->DoneEvent, Executive, KernelMode, FALSE, &to);
-        }
-        /* The ring cannot go meanwhile: STOP_STREAM / CAPTURE come through this same sequential queue. */
-        if (!have) {
-            status = STATUS_IO_TIMEOUT;
-        } else {
-            if (d->Frames.Kind == CamFramesNone || idx >= d->Frames.Slots || bytes > d->Frames.SlotBytes) {
-                status = STATUS_IO_TIMEOUT;
-            } else {
-                CamSlotForCpu(d, idx, bytes);
-                out->Sequence = seq;
-                out->BytesUsed = bytes;
-                out->TimestampQpc = ts;
-                RtlCopyMemory(out + 1, CamSlotVa(d, idx), bytes);
-                info = sizeof(*out) + bytes;
-                status = STATUS_SUCCESS;
-            }
-            WdfInterruptAcquireLock(d->Interrupt);
-            CamRingRelease(&d->Ring, idx);
-            WdfInterruptReleaseLock(d->Interrupt);
+        status = CamInternalDequeueFrame(d, 500u, out + 1, d->StreamFrameBytes, &seq, &ts, &bytes);
+        if (NT_SUCCESS(status)) {
+            out->Sequence = seq;
+            out->BytesUsed = bytes;
+            out->TimestampQpc = ts;
+            info = sizeof(*out) + bytes;
         }
         break;
     }
@@ -716,7 +350,6 @@ static VOID CamIoControl(
         status = WdfRequestRetrieveInputBuffer(Request, sizeof(*req), (PVOID *)&req, NULL);
         if (NT_SUCCESS(status)) {
             uint64_t required = 0ULL;
-            /* YUYV (2 bytes per pixel) is what the writer is set to below: required then covers its span. */
             if (!CameraValidatePacked(req, &required) || req->bytes_per_pixel != 2u || req->stride > 0xFFFFu ||
                 required > CAM_MAX_FRAME_BYTES || required > OutputBufferLength) {
                 status = STATUS_INVALID_PARAMETER;
@@ -725,8 +358,8 @@ static VOID CamIoControl(
             }
             if (NT_SUCCESS(status)) {
                 KeWaitForSingleObject(&d->Lock, Executive, KernelMode, FALSE, NULL);
-                CamStopLocked(d, TRUE);     /* a running stream ends here */
-                status = CamFramesAlloc(d, (ULONG)required, 1u);
+                CamStopLocked(d, TRUE);
+                status = CamFrameMgrAlloc(&d->FrameMgr, (ULONG)required, 1u);
                 if (!NT_SUCCESS(status)) {
                     KeReleaseMutex(&d->Lock, FALSE);
                     break;
@@ -741,29 +374,31 @@ static VOID CamIoControl(
                 cfg.Format = SunxiVinFmtYuyv;
                 cfg.HFlip = FALSE;
                 cfg.VFlip = FALSE;
-                if (!SunxiVinHwConfigure(&io, &cfg) || !SunxiVinHwSetBuffer(&io, CamSlotDma(d, 0u), 0ULL)) {
+                if (!SunxiVinHwConfigure(&io, &cfg) || !SunxiVinHwSetBuffer(&io, CamFrameMgrSlotDma(&d->FrameMgr, 0u), 0ULL)) {
                     SunxiVinHwStop(&io);
                     status = STATUS_INVALID_PARAMETER;
                 } else {
-                    CamRouteInput(d);
+                    (VOID)CamPipelineStartFront(&d->Pipe, d->DmaIndex, req->roi_width, req->roi_height, SunxiVinFmtYuyv, FALSE);
                     KeClearEvent(&d->DoneEvent);
                     d->DmaRunning = TRUE;
-                    SunxiVinHwStart(&io, FALSE);    /* the ISR drops CAP_EN at the first FD */
+                    SunxiVinHwStart(&io, FALSE);
+                    (VOID)CamPipelineStartSensor(&d->Pipe, req->roi_width, req->roi_height);
 
                     LARGE_INTEGER to;
                     to.QuadPart = -10000LL * 1000LL;
                     NTSTATUS wst = KeWaitForSingleObject(&d->DoneEvent, Executive, KernelMode, FALSE, &to);
-                    CamHwHalt(d);                   /* the frame is complete before the CPU reads it */
+                    CamHwHalt(d);
+                    CamPipelineStop(&d->Pipe, TRUE);
                     if (wst == STATUS_TIMEOUT) {
                         status = STATUS_IO_TIMEOUT;
                     } else {
-                        CamSlotForCpu(d, 0u, (SIZE_T)required);
-                        RtlCopyMemory(outBuf, CamSlotVa(d, 0u), (SIZE_T)required);
+                        CamFrameMgrSlotForCpu(&d->FrameMgr, 0u, (SIZE_T)required);
+                        RtlCopyMemory(outBuf, CamFrameMgrSlotVa(&d->FrameMgr, 0u), (SIZE_T)required);
                         info = (SIZE_T)required;
                         status = STATUS_SUCCESS;
                     }
                 }
-                CamFramesFree(d, TRUE);     /* one frame, then the IOVA range goes back */
+                CamFrameMgrFree(&d->FrameMgr, TRUE);
                 KeReleaseMutex(&d->Lock, FALSE);
             }
         }
@@ -782,76 +417,22 @@ static EVT_WDF_DEVICE_RELEASE_HARDWARE CamRelease;
 static EVT_WDF_DEVICE_D0_ENTRY CamD0Entry;
 static EVT_WDF_DEVICE_D0_EXIT CamD0Exit;
 
-static VOID CamUnmap(CAM_MMIO *m)
-{
-    if (m->Va) MmUnmapIoSpace(m->Va, m->Bytes);
-    m->Va = NULL;
-    m->Bytes = 0u;
-}
-
-static NTSTATUS CamMap(CAM_MMIO *m, PCM_PARTIAL_RESOURCE_DESCRIPTOR mem)
-{
-    m->Va = (PUCHAR)MmMapIoSpaceEx(mem->u.Memory.Start, mem->u.Memory.Length, PAGE_READWRITE | PAGE_NOCACHE);
-    if (!m->Va) return STATUS_INSUFFICIENT_RESOURCES;
-    m->Bytes = mem->u.Memory.Length;
-    return STATUS_SUCCESS;
-}
-
-/*
- * Memory resources in docs/acpi-interface.md order (A7Z Camera VIN): CSIC_TOP first, the
- * writer window (CSIC_DMAn) last. With a single resource it is the writer and no input
- * routing is done. No register is touched here: the VI domain may still be off (D0Entry).
- */
 static NTSTATUS CamPrepare(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST Raw, _In_ WDFCMRESLIST Translated)
 {
     CAM_DEVICE *d = CamDev(Device);
-    ULONG count = 0u;
-    while (SunxiResource(Translated, CmResourceTypeMemory, 0, count)) ++count;
-    if (count == 0u) return STATUS_DEVICE_CONFIGURATION_ERROR;
-
-    PCM_PARTIAL_RESOURCE_DESCRIPTOR dmaT = SunxiResource(Translated, CmResourceTypeMemory, 0, count - 1u);
-    PCM_PARTIAL_RESOURCE_DESCRIPTOR dmaR = SunxiResource(Raw, CmResourceTypeMemory, 0, count - 1u);
-    uint32_t dmaIndex = 0u;
-    if (!dmaT || !dmaR || dmaT->u.Memory.Length < CSIC_DMA_WINDOW_MIN ||
-        !SunxiVinDmaIndexFromPhys((uint64_t)dmaR->u.Memory.Start.QuadPart, &dmaIndex)) {
-        TraceLoggingWrite(SunxiTrace, "SunxiCamResources", TraceLoggingString("no CSIC_DMA window", "Error"),
-            TraceLoggingUInt32(count, "MemoryResources"));
-        return STATUS_DEVICE_CONFIGURATION_ERROR;
-    }
-    d->DmaIndex = dmaIndex;
-    NTSTATUS status = CamMap(&d->Dma, dmaT);
+    NTSTATUS status = CamPipelinePrepare(Device, Raw, Translated, &d->Pipe, &d->Dma, &d->DmaIndex);
     if (!NT_SUCCESS(status)) return status;
-
-    if (count >= 2u) {
-        PCM_PARTIAL_RESOURCE_DESCRIPTOR topT = SunxiResource(Translated, CmResourceTypeMemory, 0, 0);
-        PCM_PARTIAL_RESOURCE_DESCRIPTOR topR = SunxiResource(Raw, CmResourceTypeMemory, 0, 0);
-        if (topT && topR && (uint64_t)topR->u.Memory.Start.QuadPart == CSIC_TOP_PHYS &&
-            topT->u.Memory.Length >= CSIC_TOP_WINDOW_MIN) {
-            status = CamMap(&d->Top, topT);
-            if (!NT_SUCCESS(status)) {
-                CamUnmap(&d->Dma);
-                return status;
-            }
-        }
-    }
-    TraceLoggingWrite(SunxiTrace, "SunxiCamResources",
-        TraceLoggingUInt32(dmaIndex, "Dma"),
-        TraceLoggingBoolean(d->Top.Va != NULL, "CsicTop"),
-        TraceLoggingUInt32(count, "MemoryResources"));
 
     WDF_DMA_ENABLER_CONFIG dmaCfg;
     WDF_DMA_ENABLER_CONFIG_INIT(&dmaCfg, WdfDmaProfilePacket, CAM_DMA_TOTAL_BYTES);
-    /* Only the contiguous fallback uses it; frame buffers are made per DMA job (CamFramesAlloc). */
-    status = WdfDmaEnablerCreate(Device, &dmaCfg, WDF_NO_OBJECT_ATTRIBUTES, &d->DmaEnabler);
+    status = WdfDmaEnablerCreate(Device, &dmaCfg, WDF_NO_OBJECT_ATTRIBUTES, &d->FrameMgr.DmaEnabler);
     if (!NT_SUCCESS(status)) {
-        CamUnmap(&d->Top);
-        CamUnmap(&d->Dma);
+        CamPipelineRelease(&d->Pipe, &d->Dma);
         return status;
     }
     return STATUS_SUCCESS;
 }
 
-/* Powered and clocked: put the writer in its stopped state (whatever firmware left running). */
 static NTSTATUS CamD0Entry(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STATE Previous)
 {
     UNREFERENCED_PARAMETER(Previous);
@@ -862,22 +443,24 @@ static NTSTATUS CamD0Entry(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STATE Pr
         SunxiVinHwStop(&io);
     }
     d->DmaRunning = FALSE;
+    if (d->Pipe.Sensor.I2c) {
+        USHORT chipId = 0u;
+        NTSTATUS pst = Imx214Probe(&d->Pipe.Sensor, &chipId);
+        TraceLoggingWrite(SunxiTrace, "SunxiCamSensorProbe",
+            TraceLoggingHexUInt16(chipId, "ChipId"),
+            TraceLoggingNTStatus(pst, "Status"));
+    }
     KeReleaseMutex(&d->Lock, FALSE);
     return STATUS_SUCCESS;
 }
 
-/*
- * Still in D0 here (VIN powered and clocked): the last point at which master
- * CSI's micro TLB may be switched back to bypass. The power-managed queue has
- * no request in flight (no EvtIoStop: the framework waits for them).
- */
 static NTSTATUS CamD0Exit(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STATE Target)
 {
     UNREFERENCED_PARAMETER(Target);
     CAM_DEVICE *d = CamDev(Device);
     KeWaitForSingleObject(&d->Lock, Executive, KernelMode, FALSE, NULL);
     CamStopLocked(d, TRUE);
-    CamFramesFree(d, TRUE);
+    CamFrameMgrFree(&d->FrameMgr, TRUE);
     KeReleaseMutex(&d->Lock, FALSE);
     return STATUS_SUCCESS;
 }
@@ -887,14 +470,280 @@ static NTSTATUS CamRelease(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST Translated)
     UNREFERENCED_PARAMETER(Translated);
     CAM_DEVICE *d = CamDev(Device);
     KeWaitForSingleObject(&d->Lock, Executive, KernelMode, FALSE, NULL);
-    CamStopLocked(d, FALSE);    /* D0Exit halted the writer; no VIN register without power */
-    /* D0Exit freed the ring already; anything left is freed without touching the (maybe unpowered) micro TLB. */
-    CamFramesFree(d, FALSE);
+    CamStopLocked(d, FALSE);
+    CamFrameMgrFree(&d->FrameMgr, FALSE);
     KeReleaseMutex(&d->Lock, FALSE);
-    CamDropIommu(d);
-    CamUnmap(&d->Top);
-    CamUnmap(&d->Dma);
-    if (d->DmaEnabler) { WdfObjectDelete(d->DmaEnabler); d->DmaEnabler = NULL; }
+    CamFrameMgrDropIommu(&d->FrameMgr);
+    CamPipelineRelease(&d->Pipe, &d->Dma);
+    if (d->FrameMgr.DmaEnabler) {
+        WdfObjectDelete(d->FrameMgr.DmaEnabler);
+        d->FrameMgr.DmaEnabler = NULL;
+    }
+    return STATUS_SUCCESS;
+}
+
+/* ---- Kernel-mode stream interface for sunxi_cam_avstream.sys (SUNXI\VIN_AVSTREAM) ---- */
+
+static NTSTATUS CamStartStreamInternal(
+    _In_ CAM_DEVICE *d, _In_ ULONG Width, _In_ ULONG Height, _In_ ULONG Fps,
+    _In_ ULONG StrideY, _In_ ULONG StrideC, _In_ ULONG Format,
+    _In_ ULONG FrameBytes, _In_ BOOLEAN HFlip, _In_ BOOLEAN VFlip)
+{
+    if (!d || !d->Dma.Va) return STATUS_DEVICE_NOT_READY;
+    SUNXI_VIN_FORMAT_INFO fmtInfo;
+    if (!SunxiVinFormatInfo((SUNXI_VIN_FORMAT)Format, &fmtInfo)) return STATUS_INVALID_PARAMETER;
+    uint64_t lumaBytes = 0u, spanBytes = 0u;
+    if (!CameraStreamSpan(Format, Width, Height, StrideY, StrideC, &lumaBytes, &spanBytes) ||
+        spanBytes == 0u || spanBytes > CAM_MAX_FRAME_BYTES) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    const ULONG allocBytes = (FrameBytes > (ULONG)spanBytes) ? FrameBytes : (ULONG)spanBytes;
+
+    SUNXI_VIN_HW_IO io = MakeVinIo(d);
+    KeWaitForSingleObject(&d->Lock, Executive, KernelMode, FALSE, NULL);
+    CamStopLocked(d, TRUE);
+    NTSTATUS status = CamFrameMgrAlloc(&d->FrameMgr, allocBytes, CAM_RING_BUFFERS);
+    if (!NT_SUCCESS(status)) {
+        KeReleaseMutex(&d->Lock, FALSE);
+        return status;
+    }
+
+    SUNXI_VIN_CFG cfg = {
+        Width, Height, 0u, 0u, StrideY, StrideC, (SUNXI_VIN_FORMAT)Format,
+        HFlip ? true : false, VFlip ? true : false
+    };
+    const uint64_t slot0 = CamFrameMgrSlotDma(&d->FrameMgr, 0u);
+    if (!SunxiVinHwConfigure(&io, &cfg) ||
+        !SunxiVinHwSetBuffer(&io, slot0, fmtInfo.TwoPlanes ? slot0 + lumaBytes : 0u)) {
+        SunxiVinHwStop(&io);
+        CamFrameMgrFree(&d->FrameMgr, TRUE);
+        status = STATUS_INVALID_PARAMETER;
+    } else {
+        (VOID)CamPipelineStartFront(&d->Pipe, d->DmaIndex, Width, Height, Format, TRUE);
+        InterlockedExchange(&d->FramesCaptured, 0);
+        InterlockedExchange(&d->FramesDropped, 0);
+        InterlockedExchange(&d->FifoOverflows, 0);
+        InterlockedExchange(&d->BorrowedSlotMask, 0);
+
+        ExReInitializeRundownProtection(&d->FrameRundown);
+        d->FrameRundownArmed = TRUE;
+
+        WdfInterruptAcquireLock(d->Interrupt);
+        (void)CamRingInit(&d->Ring, d->FrameMgr.Frames.Slots);
+        d->StreamFrameBytes = FrameBytes ? FrameBytes : (ULONG)spanBytes;
+        d->StreamStrideY = StrideY;
+        d->StreamLumaBytes = (ULONG)lumaBytes;
+        d->StreamTwoPlanes = fmtInfo.TwoPlanes;
+        d->Streaming = TRUE;
+        WdfInterruptReleaseLock(d->Interrupt);
+
+        KeClearEvent(&d->DoneEvent);
+        d->DmaRunning = TRUE;
+        SunxiVinHwStart(&io, TRUE);
+        if (d->Pipe.Sensor.I2c) {
+            status = Imx214StartStreamEx(&d->Pipe.Sensor, Width, Height, Fps);
+            TraceLoggingWrite(SunxiTrace, "SunxiCamSensorStart",
+                TraceLoggingUInt32(Width, "Width"),
+                TraceLoggingUInt32(Height, "Height"),
+                TraceLoggingUInt32(Fps, "Fps"),
+                TraceLoggingNTStatus(status, "Status"));
+        } else {
+            status = STATUS_SUCCESS;
+        }
+        if (!NT_SUCCESS(status)) {
+            CamStopLocked(d, TRUE);
+            CamFrameMgrFree(&d->FrameMgr, TRUE);
+        }
+    }
+    KeReleaseMutex(&d->Lock, FALSE);
+    return status;
+}
+
+NTSTATUS CamInternalStartStreamEx(
+    _In_ PVOID Context, _In_ ULONG Width, _In_ ULONG Height, _In_ ULONG Fps, _In_ ULONG Format)
+{
+    SUNXI_VIN_FORMAT_INFO fmtInfo;
+    if (!SunxiVinFormatInfo((SUNXI_VIN_FORMAT)Format, &fmtInfo)) return STATUS_INVALID_PARAMETER;
+    const ULONG strideY = Width * fmtInfo.BytesPerPixelY;
+    const ULONG strideC = fmtInfo.TwoPlanes ? Width : 0u;
+    uint64_t lumaBytes = 0u, spanBytes = 0u;
+    if (!CameraStreamSpan(Format, Width, Height, strideY, strideC, &lumaBytes, &spanBytes)) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    return CamStartStreamInternal((CAM_DEVICE *)Context, Width, Height, Fps, strideY, strideC,
+                                  Format, (ULONG)spanBytes, FALSE, FALSE);
+}
+
+NTSTATUS CamInternalStartStream(_In_ PVOID Context, _In_ ULONG Width, _In_ ULONG Height, _In_ ULONG Format)
+{
+    return CamInternalStartStreamEx(Context, Width, Height, 30u, Format);
+}
+
+VOID CamInternalStopStream(_In_ PVOID Context)
+{
+    CAM_DEVICE *d = (CAM_DEVICE *)Context;
+    if (!d) return;
+    KeWaitForSingleObject(&d->Lock, Executive, KernelMode, FALSE, NULL);
+    CamStopLocked(d, TRUE);
+    CamFrameMgrFree(&d->FrameMgr, TRUE);
+    KeReleaseMutex(&d->Lock, FALSE);
+}
+
+NTSTATUS CamInternalAcquireFrame(
+    _In_ PVOID Context, _In_ ULONG TimeoutMs,
+    _Out_ PULONG SlotIndexOut, _Out_ PVOID *RawPtrOut, _Out_ PULONG RawStrideBytesOut,
+    _Out_ PULONG BytesUsedOut, _Out_ PULONG SequenceOut, _Out_ PULONGLONG TimestampQpcOut,
+    _Out_ PULONG DroppedCountOut)
+{
+    CAM_DEVICE *d = (CAM_DEVICE *)Context;
+    *SlotIndexOut = CAM_RING_NONE;
+    *RawPtrOut = NULL;
+    *RawStrideBytesOut = 0u;
+    *BytesUsedOut = 0u;
+    *SequenceOut = 0u;
+    *TimestampQpcOut = 0ULL;
+    *DroppedCountOut = 0u;
+
+    if (!d) return STATUS_DEVICE_NOT_READY;
+    if (!ExAcquireRundownProtection(&d->FrameRundown)) return STATUS_DEVICE_NOT_READY;
+
+    uint32_t idx = 0u, seq = 0u;
+    ULONG bytes = 0u, stride = 0u, dropped = 0u;
+    ULONGLONG ts = 0ULL;
+    BOOLEAN have = FALSE;
+    const ULONGLONG deadline = KeQueryInterruptTime() + 10000ULL * (TimeoutMs ? TimeoutMs : 100u);
+
+    for (;;) {
+        WdfInterruptAcquireLock(d->Interrupt);
+        if (d->Streaming && CamRingTake(&d->Ring, &idx, &seq)) {
+            ts = d->SlotTimestampQpc[idx];
+            bytes = d->StreamFrameBytes;
+            stride = d->StreamStrideY;
+            dropped = (ULONG)InterlockedCompareExchange(&d->FramesDropped, 0, 0);
+            have = TRUE;
+        }
+        WdfInterruptReleaseLock(d->Interrupt);
+        const ULONGLONG now = KeQueryInterruptTime();
+        if (have || !d->Streaming || now >= deadline) break;
+        LARGE_INTEGER to;
+        to.QuadPart = -(LONGLONG)(deadline - now);
+        (void)KeWaitForSingleObject(&d->DoneEvent, Executive, KernelMode, FALSE, &to);
+    }
+
+    if (!have) {
+        const BOOLEAN stillStreaming = d->Streaming;
+        ExReleaseRundownProtection(&d->FrameRundown);
+        return stillStreaming ? STATUS_IO_TIMEOUT : STATUS_DEVICE_NOT_READY;
+    }
+
+    if (d->FrameMgr.Frames.Kind == CamFramesNone ||
+        idx >= d->FrameMgr.Frames.Slots ||
+        bytes > d->FrameMgr.Frames.SlotBytes) {
+        WdfInterruptAcquireLock(d->Interrupt);
+        (void)CamRingReleaseCpu(&d->Ring, idx);
+        WdfInterruptReleaseLock(d->Interrupt);
+        ExReleaseRundownProtection(&d->FrameRundown);
+        return STATUS_DEVICE_NOT_READY;
+    }
+
+    /* Invalidate cache lines (DC CIVAC) for zero-copy direct read from kernel VA. */
+    CamFrameMgrSlotForCpu(&d->FrameMgr, idx, bytes);
+    InterlockedOr(&d->BorrowedSlotMask, (LONG)(1u << idx));
+
+    *SlotIndexOut = idx;
+    *RawPtrOut = CamFrameMgrSlotVa(&d->FrameMgr, idx);
+    *RawStrideBytesOut = stride;
+    *BytesUsedOut = bytes;
+    *SequenceOut = seq;
+    *TimestampQpcOut = ts;
+    *DroppedCountOut = dropped;
+    return STATUS_SUCCESS;
+}
+
+VOID CamInternalReleaseFrame(_In_ PVOID Context, _In_ ULONG SlotIndex)
+{
+    CAM_DEVICE *d = (CAM_DEVICE *)Context;
+    if (!d || SlotIndex >= CAM_RING_MAX_SLOTS) return;
+    const LONG bit = (LONG)(1u << SlotIndex);
+    const LONG prev = InterlockedAnd(&d->BorrowedSlotMask, ~bit);
+    if ((prev & bit) == 0) return;
+
+    WdfInterruptAcquireLock(d->Interrupt);
+    (void)CamRingReleaseCpu(&d->Ring, SlotIndex);
+    WdfInterruptReleaseLock(d->Interrupt);
+    ExReleaseRundownProtection(&d->FrameRundown);
+}
+
+NTSTATUS CamInternalDequeueFrame(
+    _In_ PVOID Context, _In_ ULONG TimeoutMs,
+    _Out_writes_bytes_(BufferBytes) PVOID OutBuffer, _In_ ULONG BufferBytes,
+    _Out_ PULONG SequenceOut, _Out_ PULONGLONG TimestampQpcOut, _Out_ PULONG BytesUsedOut)
+{
+    *SequenceOut = 0u;
+    *TimestampQpcOut = 0ULL;
+    *BytesUsedOut = 0u;
+
+    ULONG slotIdx = CAM_RING_NONE, rawStride = 0u, bytes = 0u, seq = 0u, dropped = 0u;
+    PVOID rawPtr = NULL;
+    ULONGLONG ts = 0ULL;
+    NTSTATUS status = CamInternalAcquireFrame(
+        Context, TimeoutMs, &slotIdx, &rawPtr, &rawStride, &bytes, &seq, &ts, &dropped);
+    if (!NT_SUCCESS(status)) return status;
+
+    if (bytes <= BufferBytes && rawPtr != NULL) {
+        RtlCopyMemory(OutBuffer, rawPtr, bytes);
+        *SequenceOut = seq;
+        *TimestampQpcOut = ts;
+        *BytesUsedOut = bytes;
+    } else {
+        status = STATUS_BUFFER_TOO_SMALL;
+    }
+    CamInternalReleaseFrame(Context, slotIdx);
+    return status;
+}
+
+NTSTATUS CamInternalSetExposureGain(_In_ PVOID Context, _In_ ULONG ExposureLines, _In_ ULONG Gain16)
+{
+    CAM_DEVICE *d = (CAM_DEVICE *)Context;
+    if (!d) return STATUS_DEVICE_NOT_READY;
+    KeWaitForSingleObject(&d->Lock, Executive, KernelMode, FALSE, NULL);
+    NTSTATUS st = Imx214SetExposureGain(&d->Pipe.Sensor, ExposureLines, Gain16);
+    KeReleaseMutex(&d->Lock, FALSE);
+    return st;
+}
+
+VOID CamInternalQueryCaps(_In_ PVOID Context, _Out_ SUNXI_CAMERA_CAPS *CapsOut)
+{
+    CAM_DEVICE *d = (CAM_DEVICE *)Context;
+    RtlZeroMemory(CapsOut, sizeof(*CapsOut));
+    if (!d) return;
+    CapsOut->SensorChipId = d->Pipe.Sensor.ChipId;
+    CapsOut->HasSensor = (d->Pipe.Sensor.I2c != NULL) ? 1u : 0u;
+    CapsOut->NativeWidth = 1920u;
+    CapsOut->NativeHeight = 1080u;
+    CapsOut->NativeVts = 2128u;
+    CapsOut->NativeLineTimeNs = 15650u;
+}
+
+NTSTATUS CamInternalQueryModeInfo(
+    _In_ PVOID Context, _In_ ULONG Width, _In_ ULONG Height, _In_ ULONG Fps,
+    _Out_ SUNXI_CAMERA_MODE_INFO *ModeOut)
+{
+    UNREFERENCED_PARAMETER(Context);
+    if (!ModeOut) return STATUS_INVALID_PARAMETER;
+    RtlZeroMemory(ModeOut, sizeof(*ModeOut));
+    IMX214_MODE_TIMING timing;
+    if (!Imx214GetModeTiming(Width, Height, Fps, &timing)) {
+        return STATUS_NOT_SUPPORTED;
+    }
+    ModeOut->Width = timing.Width;
+    ModeOut->Height = timing.Height;
+    ModeOut->Fps = timing.Fps;
+    ModeOut->Vts = timing.Vts;
+    ModeOut->Hts = timing.Hts;
+    ModeOut->LineTimeNs = timing.LineTimeNs;
+    ModeOut->RawStrideBytes = timing.Width * 2u;
+    ModeOut->FrameBytes = timing.Width * timing.Height * 2u;
     return STATUS_SUCCESS;
 }
 
@@ -923,6 +772,9 @@ static NTSTATUS CamAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT Init)
     d->Device = device;
     KeInitializeMutex(&d->Lock, 0);
     KeInitializeEvent(&d->DoneEvent, SynchronizationEvent, FALSE);
+    ExInitializeRundownProtection(&d->FrameRundown);
+    ExWaitForRundownProtectionRelease(&d->FrameRundown);
+    d->FrameRundownArmed = FALSE;
     (void)CamRingInit(&d->Ring, 1u);
 
     WDF_INTERRUPT_CONFIG icfg;
@@ -933,14 +785,16 @@ static NTSTATUS CamAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT Init)
     WDF_IO_QUEUE_CONFIG qcfg;
     WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&qcfg, WdfIoQueueDispatchSequential);
     qcfg.EvtIoDeviceControl = CamIoControl;
-    /* CamIoControl waits (mutex, events, KeDelayExecutionThread) and allocates MDLs: PASSIVE_LEVEL. */
     WDF_OBJECT_ATTRIBUTES qattr;
     WDF_OBJECT_ATTRIBUTES_INIT(&qattr);
     qattr.ExecutionLevel = WdfExecutionLevelPassive;
     status = WdfIoQueueCreate(device, &qcfg, &qattr, WDF_NO_HANDLE);
     if (!NT_SUCCESS(status)) return status;
 
-    return WdfDeviceCreateDeviceInterface(device, &GUID_DEVINTERFACE_SUNXI_CAMERA, NULL);
+    status = WdfDeviceCreateDeviceInterface(device, &GUID_DEVINTERFACE_SUNXI_CAMERA, NULL);
+    if (!NT_SUCCESS(status)) return status;
+    (VOID)CamCreateAvstreamChild(device, d);
+    return STATUS_SUCCESS;
 }
 
 static VOID CamUnload(_In_ WDFDRIVER Driver) { UNREFERENCED_PARAMETER(Driver); SunxiLogUnregister(); }

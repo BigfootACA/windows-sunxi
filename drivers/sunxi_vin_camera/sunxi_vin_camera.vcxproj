@@ -11,9 +11,14 @@
 <ItemDefinitionGroup><ClCompile><AdditionalIncludeDirectories>.;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories></ClCompile></ItemDefinitionGroup>
 <ItemGroup>
 <ClCompile Include="driver.c"/>
+<ClCompile Include="cam_frames.c"/>
 <ClCompile Include="capture_bounds.c"/>
 <ClCompile Include="vin_hw.c"/>
 <ClCompile Include="cam_ring.c"/>
+<ClCompile Include="mipi_csi_hw.c"/>
+<ClCompile Include="imx214.c"/>
+<ClCompile Include="cam_pipeline.c"/>
+<ClCompile Include="cam_child_pdo.c"/>
 <Inf Include="sunxi_vin_camera.inf"/>
 <FilesToPackage Include="$(TargetPath)"/>
 <ProjectReference Include="..\..\lib\sunxi_common\sunxi_common.vcxproj"><Project>{6D4DF532-E1A3-4138-88E3-BC8F5C42E2B0}</Project></ProjectReference>

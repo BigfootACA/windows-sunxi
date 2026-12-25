@@ -2,9 +2,9 @@
 /*
  * Host test of cam_ring.c with a model of the writer: F0_BUFA is latched at VS (TRM p.1051),
  * the frame is written into the latched slot until FD. The model fails if the writer ever
- * writes the slot DEQUEUE is copying. The same model runs the previous scheme (2 slots,
- * register flipped at FD) to show the overrun it had. Build:
- *   gcc -std=c11 -Wall -Wextra -I. -fsanitize=address,undefined test_cam_ring.c cam_ring.c
+ * writes the slot DEQUEUE/AcquireFrame is holding. The same model runs the previous scheme
+ * (2 slots, register flipped at FD) to show the overrun it had. Build:
+ *   gcc -std=c11 -Wall -Wextra -Werror -I. -fsanitize=address,undefined test_cam_ring.c cam_ring.c
  */
 #include <stdio.h>
 #include <string.h>
@@ -17,12 +17,13 @@ static uint32_t rng = 12345u;
 static uint32_t Rand(uint32_t n) { rng = rng * 1103515245u + 12345u; return (rng >> 16) % n; }
 
 /*
- * One run: frames of 8 "lines"; the consumer (DEQUEUE) takes a ready frame at a random
- * line and copies it for copyLines lines. lateIsr: the VS of some frames is serviced only
- * together with the next FD (ISR latency), FD processed first as the driver does.
- * Returns the number of lines written into the slot being copied.
+ * One run: frames of 8 "lines"; the consumer takes a ready frame at a random line and
+ * holds it for copyLines lines. lateIsr: the VS of some frames is serviced only together
+ * with the next FD (ISR latency), FD processed first as the driver does.
+ * Returns the number of lines written into the slot being held by CPU.
  */
-static uint32_t RunNew(uint32_t slots, uint32_t frames, uint32_t copyLines, int lateIsr, uint32_t *delivered)
+static uint32_t RunNew(uint32_t slots, uint32_t frames, uint32_t copyLines, int lateIsr,
+                       uint32_t *delivered, uint32_t *droppedOut)
 {
     CAM_RING r;
     uint32_t reg, latched = CAM_RING_NONE, overrun = 0u, cpuLeft = 0u, cpuSlot = CAM_RING_NONE, lastSeq = 0u;
@@ -48,8 +49,12 @@ static uint32_t RunNew(uint32_t slots, uint32_t frames, uint32_t copyLines, int 
                     cpuSlot = s; cpuLeft = copyLines; ++*delivered;
                 }
             }
-            if (cpuSlot != CAM_RING_NONE && latched == cpuSlot) ++overrun;   /* writer hits the copy */
-            if (cpuSlot != CAM_RING_NONE && --cpuLeft == 0u) { CamRingRelease(&r, cpuSlot); cpuSlot = CAM_RING_NONE; }
+            if (cpuSlot != CAM_RING_NONE && latched == cpuSlot) ++overrun;   /* writer hits borrowed slot */
+            if (cpuSlot != CAM_RING_NONE && --cpuLeft == 0u) {
+                CHECK(CamRingReleaseCpu(&r, cpuSlot));
+                CHECK(!CamRingReleaseCpu(&r, cpuSlot)); /* idempotent double release */
+                cpuSlot = CAM_RING_NONE;
+            }
         }
         /* FD (and a late VS serviced with it: FD first). */
         (void)CamRingOnFrameDone(&r);
@@ -59,6 +64,7 @@ static uint32_t RunNew(uint32_t slots, uint32_t frames, uint32_t copyLines, int 
             pendingVs = 0;
         }
     }
+    if (droppedOut) *droppedOut = r.Dropped;
     return overrun;
 }
 
@@ -84,7 +90,7 @@ static uint32_t RunOld(uint32_t frames, uint32_t copyLines)
 
 int main(void)
 {
-    uint32_t got = 0u;
+    uint32_t got = 0u, drops3 = 0u, drops4 = 0u;
 
     /* Step by step: 3 slots, a slow consumer. */
     {
@@ -109,6 +115,39 @@ int main(void)
         CHECK(CamRingOnVsync(&r, &ch) == 2u && r.Write == 1u);  /* free slot 2 preferred over nothing */
         CHECK(!CamRingInit(&r, 0u) && !CamRingInit(&r, CAM_RING_MAX_SLOTS + 1u));
     }
+
+    /* Step by step: 4-slot zero-copy borrow keeps Ready alive across VS (0 drops!). */
+    {
+        CAM_RING r;
+        bool ch = false;
+        uint32_t s = 99u, seq = 0u;
+        CHECK(CamRingInit(&r, 4u) && r.Prog == 0u);
+        CHECK(CamRingOnVsync(&r, &ch) == 1u && ch && r.Write == 0u);
+        CHECK(CamRingOnFrameDone(&r) && r.Ready == 0u);
+        /* Borrow slot 0 for zero-copy ISP processing. */
+        CHECK(CamRingTake(&r, &s, &seq) && s == 0u && seq == 1u && r.Cpu == 0u);
+        /* Frame 2 starts into slot 1, programs slot 2. */
+        CHECK(CamRingOnVsync(&r, &ch) == 2u && r.Write == 1u);
+        CHECK(CamRingOnFrameDone(&r) && r.Ready == 1u);
+        /* Frame 3 starts into slot 2 while slot 0 is STILL borrowed and slot 1 is Ready:
+         * with 4 slots, slot 3 is free -> slot 1 is NOT dropped! */
+        CHECK(CamRingOnVsync(&r, &ch) == 3u && r.Write == 2u);
+        CHECK(r.Ready == 1u && r.Dropped == 0u);
+        /* Idempotency and invalid-slot release checks. */
+        CHECK(!CamRingReleaseCpu(&r, 1u));                      /* wrong slot */
+        CHECK(!CamRingReleaseCpu(&r, 4u));                      /* out-of-range */
+        CHECK(!CamRingReleaseCpu(&r, CAM_RING_NONE));
+        CHECK(r.Cpu == 0u);
+        CHECK(CamRingReleaseCpu(&r, 0u) && r.Cpu == CAM_RING_NONE);
+        CHECK(!CamRingReleaseCpu(&r, 0u));                      /* second release is a no-op */
+        /* Immediately acquire frame 2 (slot 1) with zero drops! */
+        CHECK(CamRingTake(&r, &s, &seq) && s == 1u && seq == 2u);
+        /* Concurrent StopStream simulation: ring re-init while slot 1 was out, then late release. */
+        CHECK(CamRingInit(&r, 1u));
+        CHECK(!CamRingReleaseCpu(&r, 1u));
+        CHECK(r.Cpu == CAM_RING_NONE);
+    }
+
     /* Fewer than 3 slots: a frame latched again is never handed out. */
     {
         CAM_RING r;
@@ -120,15 +159,22 @@ int main(void)
         CHECK(!CamRingTake(&r, &s, &seq));                      /* slot 0 is Prog again */
     }
 
-    /* Randomised: never an overrun with 3 slots, also with late ISRs and slow copies. */
+    /* Randomised: never an overrun with 3 or 4 slots, also with late ISRs and slow copies. */
     for (uint32_t copy = 1u; copy <= 20u; ++copy) {
-        CHECK(RunNew(3u, 2000u, copy, 0, &got) == 0u);
+        CHECK(RunNew(3u, 2000u, copy, 0, &got, &drops3) == 0u);
         CHECK(got > 0u);
-        CHECK(RunNew(3u, 2000u, copy, 1, &got) == 0u);
-        CHECK(RunNew(4u, 2000u, copy, 1, &got) == 0u);
+        CHECK(RunNew(3u, 2000u, copy, 1, &got, &drops3) == 0u);
+        CHECK(RunNew(4u, 2000u, copy, 1, &got, &drops4) == 0u);
+        CHECK(got > 0u);
     }
+    /* A consumer holding each slot for ~7/8 of a frame drops fewer frames on 4 slots than 3. */
+    rng = 77777u;
+    CHECK(RunNew(3u, 4000u, 7u, 0, &got, &drops3) == 0u);
+    rng = 77777u;
+    CHECK(RunNew(4u, 4000u, 7u, 0, &got, &drops4) == 0u);
+    CHECK(drops4 < drops3);
     /* A consumer faster than the frame rate gets frames continuously. */
-    CHECK(RunNew(3u, 1000u, 4u, 0, &got) == 0u && got > 500u);
+    CHECK(RunNew(4u, 1000u, 4u, 0, &got, &drops4) == 0u && got > 500u);
 
     {
         uint32_t oldOverrun = RunOld(2000u, 6u);

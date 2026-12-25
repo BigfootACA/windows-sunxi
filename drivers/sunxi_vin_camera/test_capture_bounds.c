@@ -19,7 +19,7 @@ int main(void) {
  assert(!CameraStreamSpan(0u,640u,480u,1279u,0u,&l,&t));
  assert(!CameraStreamSpan(4u,4096u,16u,0x10000u,0u,&l,&t));       /* stride field is 16 bits */
  assert(!CameraStreamSpan(3u,0u,480u,1280u,0u,&l,&t));
- assert(!CameraStreamSpan(3u,640u,4097u,1280u,0u,&l,&t));
+ assert(!CameraStreamSpan(3u,640u,8192u,1280u,0u,&l,&t));
  assert(!CameraStreamSpan(5u,640u,480u,1280u,0u,&l,&t));          /* unknown format */
  assert(!CameraStreamSpan(0u,640u,480u,1280u,0u,0,&t));
  return 0;

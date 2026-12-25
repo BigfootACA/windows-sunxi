@@ -5,7 +5,7 @@ Class=Camera
 ClassGuid={ca3e7ab9-b4c3-4ae6-8251-579ef933890f}
 Provider=%Provider%
 CatalogFile=sunxi_vin_camera.cat
-DriverVer=12/10/2026,1.0.0.1
+DriverVer=12/25/2026,1.0.0.11
 PnpLockdown=1
 
 [Manufacturer]
@@ -13,15 +13,18 @@ PnpLockdown=1
 
 [Models.NTarm64.10.0...26100]
 %DeviceName%=SunxiCam,ACPI\RADXA930
+%AvsDeviceName%=SunxiCamAvs,SUNXI\VIN_AVSTREAM
 
 [DestinationDirs]
 DriverFiles=13
+AvsDriverFiles=13
 
 [SourceDisksNames]
 1=%Media%
 
 [SourceDisksFiles]
 sunxi_vin_camera.sys=1
+sunxi_cam_avstream.sys=1
 
 [SunxiCam.NT]
 CopyFiles=DriverFiles
@@ -39,7 +42,44 @@ StartType=3
 ErrorControl=1
 ServiceBinary=%13%\sunxi_vin_camera.sys
 
+[SunxiCamAvs.NT]
+Include=ks.inf, kscaptur.inf
+Needs=KS.Registration, KSCAPTUR.Registration.NT
+CopyFiles=AvsDriverFiles
+
+[AvsDriverFiles]
+sunxi_cam_avstream.sys
+
+[SunxiCamAvs.NT.Interfaces]
+AddInterface=%KSCATEGORY_VIDEO_CAMERA%,%KSSTRING_Filter%,SunxiCamAvs.Interface
+AddInterface=%KSCATEGORY_CAPTURE%,%KSSTRING_Filter%,SunxiCamAvs.Interface
+AddInterface=%KSCATEGORY_VIDEO%,%KSSTRING_Filter%,SunxiCamAvs.Interface
+
+[SunxiCamAvs.Interface]
+AddReg=SunxiCamAvs.Interface.AddReg
+
+[SunxiCamAvs.Interface.AddReg]
+HKR,,CLSID,,%Proxy.CLSID%
+HKR,,FriendlyName,,%AvsFriendlyName%
+
+[SunxiCamAvs.NT.Services]
+AddService=sunxi_cam_avstream,0x00000002,SunxiCamAvsService
+
+[SunxiCamAvsService]
+DisplayName=%AvsDeviceName%
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%13%\sunxi_cam_avstream.sys
+
 [Strings]
 Provider="ClassFun"
 DeviceName="Allwinner MIPI-CSI Camera Capture Controller (VIN)"
+AvsDeviceName="Allwinner MIPI-CSI Camera (AVStream)"
+AvsFriendlyName="Radxa Camera 13MP (Allwinner MIPI-CSI)"
 Media="Allwinner ARM64 Camera Driver Package"
+Proxy.CLSID="{17CCA71B-ECD7-11D0-B908-00A0C9223196}"
+KSCATEGORY_VIDEO_CAMERA="{E5323777-F976-4f5b-9B55-B94699C46E44}"
+KSCATEGORY_CAPTURE="{65E8773D-8F56-11D0-A3B9-00A0C9223196}"
+KSCATEGORY_VIDEO="{6994AD05-93EF-11D0-A3CC-00A0C9223196}"
+KSSTRING_Filter="{9B365890-165F-11D0-A195-0020AFD156E4}"

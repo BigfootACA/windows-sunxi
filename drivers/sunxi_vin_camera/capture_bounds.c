@@ -24,7 +24,7 @@ bool CameraStreamSpan(uint32_t format,uint32_t width,uint32_t height,uint32_t st
  bool two_planes;
  if(!luma_bytes || !total_bytes)return false;
  *luma_bytes=0; *total_bytes=0;
- if(!width || !height || width>4096u || height>4096u || stride_y>0xFFFFu || stride_c>0xFFFFu)return false;
+ if(!width || !height || width>8191u || height>8191u || stride_y>0xFFFFu || stride_c>0xFFFFu)return false;
  switch(format){
  case 0u: case 3u: case 4u: row_y=(uint64_t)width*2u; two_planes=false; break;   /* YUYV, RGB565, RAW10 */
  case 1u: case 2u: row_y=width; two_planes=true; break;                          /* NV12, NV21 */

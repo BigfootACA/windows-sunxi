@@ -23,7 +23,7 @@ Legend: ✅ Board-verified · 🟡 Build-only / Partial · 🚧 In progress · �
 | VE2 H.264 / HEVC / MJPEG HW Encode (up to 4K) | ✅ | Verified on ARM64 & x86; supports CQP, average bitrate, CBR with VUI/HRD/SEI, dynamic bitrate/GOP/mode switching & forced IDR |
 | Zero-Copy Scattered GPU NV12 Texture Input (IOMMU) | ✅ | 720p/1080p/4K direct texture input & dual-slot read-only bitstream verified on both arches |
 | 32-bit x86 (WOW64) System Encoder MFT | ✅ | Dual-view INF registration; byte-identical output between ARM64 and x86 |
-| High-Resolution P-Frame Encode & Live Capture | 🚧 | Single-ref P-frames up to `3840×2160`, verified at 540p, 720p, 1080p and 4K on the A7Z, and at 720p, 1080p and 4K on the CM-A7; live camera input is not tested yet |
+| High-Resolution P-Frame Encode & Live Capture | ✅ | Single-ref P-frames up to `3840×2160`, verified at 540p, 720p, 1080p and 4K on the A7Z, and at 720p, 1080p and 4K on the CM-A7; live camera input verified on the Cubie A7A (IMX214): 1080p30 H.264 at 29.7 fps and HEVC at 29.4 fps; the software ISP takes CPU time, so 1080p60 records at 42 fps and 4K HEVC at 14 fps |
 
 ## Known Limitations & Notes
 
