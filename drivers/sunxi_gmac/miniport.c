@@ -40,24 +40,69 @@ static BOOLEAN CandidateCompatible(SUNXI_DSD dsd)
     return SunxiElement(package, RTL_NUMBER_OF(names), &element) == STATUS_NO_MORE_ENTRIES;
 }
 
+static BOOLEAN HasCompatible(SUNXI_DSD dsd, PCSTR want)
+{
+    SUNXI_ARG package, element;
+    if (!NT_SUCCESS(SunxiProperty(dsd, "compatible", &package))) return FALSE;
+    for (ULONG i = 0; i < 8; ++i) {
+        PCSTR name;
+        NTSTATUS st = SunxiElement(package, i, &element);
+        if (st == STATUS_NO_MORE_ENTRIES) break;
+        if (NT_SUCCESS(st) && NT_SUCCESS(SunxiString(element, &name)) && strcmp(name, want) == 0)
+            return TRUE;
+    }
+    return FALSE;
+}
+
+// The address as the package of six numbers that ACPI allows in _DSD, or as the buffer of older firmware.
+static BOOLEAN ReadMac(SUNXI_DSD dsd, UCHAR mac[6])
+{
+    SUNXI_ARG address, element;
+    ULONGLONG byte;
+    if (!NT_SUCCESS(SunxiProperty(dsd, "mac-address", &address))) return FALSE;
+    if (address->Type == ACPI_METHOD_ARGUMENT_BUFFER) {
+        if (address->DataLength != 6) return FALSE;
+        RtlCopyMemory(mac, address->Data, 6);
+        return TRUE;
+    }
+    for (ULONG i = 0; i < 6; ++i) {
+        if (!NT_SUCCESS(SunxiElement(address, i, &element)) || !NT_SUCCESS(SunxiInteger(element, &byte)) || byte > 0xff)
+            return FALSE;
+        mac[i] = (UCHAR)byte;
+    }
+    return SunxiElement(address, 6, &element) == STATUS_NO_MORE_ENTRIES;
+}
+
 static BOOLEAN CandidateProperties(SUNXI_DSD dsd, GMAC_PLATFORM *platform)
 {
-    SUNXI_ARG address;
-    ULONGLONG handoff, phy, parent;
+    ULONGLONG handoff, phy, parent, csrRange;
     PCSTR mode, board;
-    if (!NT_SUCCESS(SunxiCheckInterface(dsd)) || !CandidateCompatible(dsd) ||
-        !NT_SUCCESS(ReadInteger(dsd, "sunxi,gmac-handoff", &handoff)) || handoff != 1 ||
+    if (!NT_SUCCESS(SunxiCheckInterface(dsd))) return FALSE;
+    if (!NT_SUCCESS(ReadInteger(dsd, "sunxi,gmac-handoff", &handoff)) || handoff != 1 ||
+        !ReadMac(dsd, platform->Mac))
+        return FALSE;
+
+    if (HasCompatible(dsd, GMAC_EQOS_COMPATIBLE)) {
+        if (!NT_SUCCESS(ReadInteger(dsd, "phy-address", &phy)) || phy >= 32)
+            return FALSE;
+        if (!NT_SUCCESS(ReadInteger(dsd, "sunxi,gmac-csr-clock-range", &csrRange)) || csrRange > 15)
+            csrRange = 4;
+        platform->IsEqos = TRUE;
+        platform->PhyAddr = (ULONG)phy;
+        platform->CsrClockRange = (ULONG)csrRange;
+        return TRUE;
+    }
+
+    if (!CandidateCompatible(dsd) ||
         !NT_SUCCESS(ReadString(dsd, "sunxi,gmac-board", &board)) ||
         strcmp(board, "radxa,cubie-a5e") != 0 ||
         !NT_SUCCESS(ReadInteger(dsd, "phy-address", &phy)) || phy != GMAC_A5E_PHY ||
         !NT_SUCCESS(ReadString(dsd, "phy-mode", &mode)) || strcmp(mode, "rgmii-id") != 0 ||
-        !NT_SUCCESS(ReadInteger(dsd, "sunxi,gmac-mdio-parent-hz", &parent)) || parent > MAXULONG ||
-        !NT_SUCCESS(SunxiProperty(dsd, "mac-address", &address)) ||
-        address->Type != ACPI_METHOD_ARGUMENT_BUFFER ||
-        address->DataLength != sizeof(platform->Mac))
+        !NT_SUCCESS(ReadInteger(dsd, "sunxi,gmac-mdio-parent-hz", &parent)) || parent > MAXULONG)
         return FALSE;
+    platform->IsEqos = FALSE;
+    platform->PhyAddr = (ULONG)phy;
     platform->MdioParentHz = (ULONG)parent;
-    RtlCopyMemory(platform->Mac, address->Data, sizeof(platform->Mac));
     return TRUE;
 }
 
@@ -65,27 +110,34 @@ static BOOLEAN CandidateResources(PCM_RESOURCE_LIST raw, PCM_RESOURCE_LIST trans
     GMAC_PLATFORM *platform)
 {
     PCM_PARTIAL_RESOURCE_DESCRIPTOR r, t;
-    if (!raw || !translated || raw->Count != 1 || translated->Count != 1 ||
-        raw->List[0].PartialResourceList.Count != 2 ||
-        translated->List[0].PartialResourceList.Count != 2)
+    ULONG count;
+    BOOLEAN gotMem = FALSE, gotIrq = FALSE;
+    if (!raw || !translated || raw->Count != 1 || translated->Count != 1)
+        return FALSE;
+    count = raw->List[0].PartialResourceList.Count;
+    if (count < 2 || translated->List[0].PartialResourceList.Count != count)
         return FALSE;
     r = raw->List[0].PartialResourceList.PartialDescriptors;
     t = translated->List[0].PartialResourceList.PartialDescriptors;
-    if (r[0].Type != CmResourceTypeMemory || t[0].Type != CmResourceTypeMemory ||
-        r[0].u.Memory.Length != t[0].u.Memory.Length ||
-        (r[0].Flags & (CM_RESOURCE_MEMORY_READ_ONLY | CM_RESOURCE_MEMORY_WRITE_ONLY)) ||
-        (t[0].Flags & (CM_RESOURCE_MEMORY_READ_ONLY | CM_RESOURCE_MEMORY_WRITE_ONLY)) ||
-        r[1].Type != CmResourceTypeInterrupt || t[1].Type != CmResourceTypeInterrupt ||
-        (r[1].Flags & (CM_RESOURCE_INTERRUPT_MESSAGE | CM_RESOURCE_INTERRUPT_LATCHED)) ||
-        (t[1].Flags & (CM_RESOURCE_INTERRUPT_MESSAGE | CM_RESOURCE_INTERRUPT_LATCHED)) ||
-        r[0].ShareDisposition != CmResourceShareDeviceExclusive ||
-        t[0].ShareDisposition != CmResourceShareDeviceExclusive)
-        return FALSE;
-    platform->RawMmio = (ULONGLONG)r[0].u.Memory.Start.QuadPart;
-    platform->TranslatedMmio = (ULONGLONG)t[0].u.Memory.Start.QuadPart;
-    platform->MmioLength = r[0].u.Memory.Length;
-    platform->RawGsiv = r[1].u.Interrupt.Vector;
-    return TRUE;
+    for (ULONG i = 0; i < count; ++i) {
+        if (!gotMem && r[i].Type == CmResourceTypeMemory && t[i].Type == CmResourceTypeMemory) {
+            if (r[i].u.Memory.Length != t[i].u.Memory.Length ||
+                (r[i].Flags & (CM_RESOURCE_MEMORY_READ_ONLY | CM_RESOURCE_MEMORY_WRITE_ONLY)) ||
+                (t[i].Flags & (CM_RESOURCE_MEMORY_READ_ONLY | CM_RESOURCE_MEMORY_WRITE_ONLY)))
+                return FALSE;
+            platform->RawMmio = (ULONGLONG)r[i].u.Memory.Start.QuadPart;
+            platform->TranslatedMmio = (ULONGLONG)t[i].u.Memory.Start.QuadPart;
+            platform->MmioLength = r[i].u.Memory.Length;
+            gotMem = TRUE;
+        } else if (!gotIrq && r[i].Type == CmResourceTypeInterrupt && t[i].Type == CmResourceTypeInterrupt) {
+            if ((r[i].Flags & (CM_RESOURCE_INTERRUPT_MESSAGE | CM_RESOURCE_INTERRUPT_LATCHED)) ||
+                (t[i].Flags & (CM_RESOURCE_INTERRUPT_MESSAGE | CM_RESOURCE_INTERRUPT_LATCHED)))
+                return FALSE;
+            platform->RawGsiv = r[i].u.Interrupt.Vector;
+            gotIrq = TRUE;
+        }
+    }
+    return gotMem && gotIrq;
 }
 
 MINIPORT_INITIALIZE GmacInitialize;

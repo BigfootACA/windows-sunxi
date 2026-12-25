@@ -1,12 +1,11 @@
 ; SPDX-License-Identifier: GPL-2.0-or-later
-; Non-installable review candidate. Keep RADXA400 unpublished in firmware.
 [Version]
 Signature="$Windows NT$"
 Class=Net
 ClassGuid={4d36e972-e325-11ce-bfc1-08002be10318}
 Provider=%Provider%
 CatalogFile=sunxi_gmac.cat
-DriverVer=12/07/2026,0.1.0.0
+DriverVer=12/25/2026,1.0.0.4
 PnpLockdown=1
 
 [Manufacturer]
@@ -58,5 +57,5 @@ LoadOrderGroup=NDIS
 
 [Strings]
 Provider="ClassFun"
-DeviceDescription="Allwinner GMAC0 Ethernet (candidate)"
+DeviceDescription="Allwinner GMAC Ethernet"
 DiskName="Allwinner GMAC0 Ethernet Driver"

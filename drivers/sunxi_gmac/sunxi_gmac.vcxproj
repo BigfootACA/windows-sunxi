@@ -54,8 +54,8 @@
     <ProjectReference Include="..\..\lib\sunxi_common\sunxi_common_wdm.vcxproj">
       <Project>{9FE81D62-0962-4B80-A468-24FC8F237E51}</Project>
     </ProjectReference>
-    <!-- The candidate INF can be reviewed without producing an installable package. -->
-    <None Include="sunxi_gmac.inf" />
+    <Inf Include="sunxi_gmac.inf" />
+    <FilesToPackage Include="$(TargetPath)" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
 </Project>

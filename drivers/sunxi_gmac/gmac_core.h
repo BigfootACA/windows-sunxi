@@ -18,10 +18,12 @@ typedef int GMAC_BOOL;
 
 #define GMAC_A5E_COMPATIBLE "allwinner,sun55i-a523-gmac0"
 #define GMAC_EMAC_COMPATIBLE "allwinner,sun50i-a64-emac"
+#define GMAC_EQOS_COMPATIBLE "allwinner,sunxi-gmac-210"
 #define GMAC_A5E_MMIO_BASE 0x04500000u
 #define GMAC_A5E_MMIO_LENGTH 0x10000u
 #define GMAC_A5E_GSIV 78u
 #define GMAC_A5E_PHY 1u
+#define GMAC_EQOS_MMIO_MIN 0x1200u
 
 #define GMAC_RING_SLOTS 64u
 #define GMAC_DESC_BYTES 16u
@@ -54,6 +56,9 @@ typedef struct {
     GMAC_U32 RawGsiv;
     GMAC_U32 MdioParentHz;
     GMAC_U8 Mac[6];
+    GMAC_U32 PhyAddr;
+    GMAC_U32 CsrClockRange;
+    GMAC_BOOL IsEqos;
 } GMAC_PLATFORM;
 
 typedef struct {
@@ -96,6 +101,11 @@ typedef struct {
     GMAC_U32 TxHead;
     GMAC_U32 TxUsed;
     GMAC_U32 RxHead;
+    GMAC_U32 TxDescBase;
+    GMAC_U32 RxDescBase;
+    GMAC_U32 TxBufBase;
+    GMAC_U32 RxBufBase;
+    GMAC_BOOL Eqos;
     GMAC_BOOL Accepting;
     GMAC_BOOL RxBorrowed;
     GMAC_BOOL RxDiscard;
@@ -148,3 +158,13 @@ GMAC_U32 GmacInterruptAck(const GMAC_CSR_IO *io, GMAC_U32 enabled);
 GMAC_RESULT GmacStopDma(const GMAC_CSR_IO *io);
 // Local reset only after IRQ/DPC rundown and confirmed release of all packets.
 GMAC_RESULT GmacResetStopped(const GMAC_RINGS *rings, const GMAC_CSR_IO *io);
+
+// Synopsys DWC Ethernet QoS (allwinner,sunxi-gmac-210 / snps,dwmac-5.20)
+GMAC_RESULT GmacEqosMdioRead(const GMAC_CSR_IO *io, GMAC_U32 csrRange, GMAC_U32 phy,
+    GMAC_U32 reg, GMAC_U16 *value);
+GMAC_RESULT GmacEqosReadLink(const GMAC_CSR_IO *io, GMAC_U32 csrRange, GMAC_U32 phy,
+    GMAC_LINK *link);
+GMAC_RESULT GmacEqosProgramLink(const GMAC_CSR_IO *io, const GMAC_LINK *link);
+GMAC_U32 GmacEqosInterruptAck(const GMAC_CSR_IO *io);
+GMAC_RESULT GmacEqosStopDma(const GMAC_CSR_IO *io);
+GMAC_RESULT GmacEqosResetStopped(const GMAC_RINGS *rings, const GMAC_CSR_IO *io);

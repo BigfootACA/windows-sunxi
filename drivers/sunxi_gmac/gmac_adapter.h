@@ -13,8 +13,8 @@ typedef struct {
     // Process a sampled link change without bypassing ownership of active DMA.
     NTSTATUS (*ConfigureLink)(void *context, const GMAC_LINK *link);
     void (*InterruptMask)(void *context, GMAC_U32 mask);
-    void (*KickTx)(void *context);
-    void (*KickRx)(void *context);
+    void (*KickTx)(void *context, GMAC_U32 tailSlot);
+    void (*KickRx)(void *context, GMAC_U32 tailSlot);
     BOOLEAN (*Fence)(void *context);
     void (*Release)(void *context);
 } GMAC_BACKEND;
@@ -25,7 +25,7 @@ NDIS_STATUS GmacAttach(NDIS_HANDLE adapter, PDEVICE_OBJECT pdo,
 NDIS_STATUS GmacAcquireVerifiedBackend(PDEVICE_OBJECT pdo, const GMAC_PLATFORM *platform,
     GMAC_BACKEND *backend);
 // PASSIVE, called only by a routed event/worker holding adapter lifetime.
-// No such event source is registered for the offline A5E candidate.
+// A DPC timer schedules exactly one MDIO worker at a time.
 NTSTATUS GmacRefreshLink(NDIS_HANDLE context);
 
 MINIPORT_HALT GmacHalt;

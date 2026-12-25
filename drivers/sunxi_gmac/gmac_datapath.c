@@ -1,6 +1,35 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 #include "gmac_internal.h"
 
+static void CopyToDma(PUCHAR dst, const UCHAR *src, ULONG len)
+{
+    ULONG i = 0;
+    while (i + 8u <= len) {
+        ULONGLONG word;
+        RtlCopyMemory(&word, src + i, sizeof(word));
+        WRITE_REGISTER_ULONG64((volatile ULONGLONG *)(dst + i), word);
+        i += 8u;
+    }
+    while (i < len) {
+        WRITE_REGISTER_UCHAR(dst + i, src[i]);
+        ++i;
+    }
+}
+
+static void CopyFromDma(UCHAR *dst, const UCHAR *src, ULONG len)
+{
+    ULONG i = 0;
+    while (i + 8u <= len) {
+        ULONGLONG word = READ_REGISTER_ULONG64((volatile ULONGLONG *)(src + i));
+        RtlCopyMemory(dst + i, &word, sizeof(word));
+        i += 8u;
+    }
+    while (i < len) {
+        dst[i] = READ_REGISTER_UCHAR((volatile UCHAR *)(src + i));
+        ++i;
+    }
+}
+
 static void Append(GMAC_NBL_CHAIN *chain, PNET_BUFFER_LIST nbl)
 {
     NET_BUFFER_LIST_NEXT_NBL(nbl) = NULL;
@@ -80,8 +109,9 @@ static void ReapTx(GMAC_ADAPTER *a, GMAC_NBL_CHAIN *done)
 static void PumpTx(GMAC_ADAPTER *a, GMAC_NBL_CHAIN *done)
 {
     ULONG work = 0;
+    const ULONG maxUsed = a->Platform.IsEqos ? (GMAC_RING_SLOTS - 1u) : GMAC_RING_SLOTS;
     BOOLEAN queued = FALSE;
-    for (; work < GMAC_RING_SLOTS && a->Rings.TxUsed < GMAC_RING_SLOTS; ++work) {
+    for (; work < maxUsed && a->Rings.TxUsed < maxUsed; ++work) {
         PUCHAR dst;
         PVOID src;
         ULONG length, padded, slot;
@@ -117,7 +147,7 @@ static void PumpTx(GMAC_ADAPTER *a, GMAC_NBL_CHAIN *done)
         a->TxFrames[slot].Kind = GmacAddressKind(a->TxCopy);
         a->TxFrames[slot].Size = padded;
         dst = a->Dma->Common + GMAC_TX_DATA_OFFSET + slot * GMAC_BUFFER_STRIDE;
-        WRITE_REGISTER_BUFFER_UCHAR(dst, a->TxCopy, padded);
+        CopyToDma(dst, a->TxCopy, padded);
         if (GmacTxQueue(&a->Rings, padded, slot + 1u) != GmacOk) {
             a->TxResult = NDIS_STATUS_FAILURE;
             a->TxNext = NULL;
@@ -129,7 +159,8 @@ static void PumpTx(GMAC_ADAPTER *a, GMAC_NBL_CHAIN *done)
     }
     if (queued) {
         KeMemoryBarrier();
-        a->Backend.KickTx(a->Backend.Csr.Context);
+        a->Backend.KickTx(a->Backend.Csr.Context,
+            (a->Rings.TxHead + a->Rings.TxUsed) % GMAC_RING_SLOTS);
     }
 }
 
@@ -191,7 +222,7 @@ static void PumpRx(GMAC_ADAPTER *a, ULONG budget, GMAC_NBL_CHAIN *received)
         }
         if (status != GmacOk) break;
         src = a->Dma->Common + GMAC_RX_DATA_OFFSET + ticket.Slot * GMAC_BUFFER_STRIDE;
-        READ_REGISTER_BUFFER_UCHAR(src, destination, sizeof(destination));
+        CopyFromDma(destination, src, sizeof(destination));
         GmacCountFrame(&a->RxCounters, GmacAddressKind(destination), size);
         admit = ReceiveFilter(a, destination);
         if (admit) {
@@ -202,7 +233,7 @@ static void PumpRx(GMAC_ADAPTER *a, ULONG budget, GMAC_NBL_CHAIN *received)
                 }
             }
         }
-        if (entry) READ_REGISTER_BUFFER_UCHAR(src, entry->Bytes, size);
+        if (entry) CopyFromDma(entry->Bytes, src, size);
         (void)GmacRxReturn(&a->Rings, &ticket);
         if (!entry && admit) ++a->RxCounters.Discards;
         if (entry) {
@@ -216,7 +247,8 @@ static void PumpRx(GMAC_ADAPTER *a, ULONG budget, GMAC_NBL_CHAIN *received)
     }
     if (work) {
         KeMemoryBarrier();
-        a->Backend.KickRx(a->Backend.Csr.Context);
+        a->Backend.KickRx(a->Backend.Csr.Context,
+            (a->Rings.RxHead + GMAC_RING_SLOTS - 1u) % GMAC_RING_SLOTS);
     }
 }
 
@@ -258,7 +290,8 @@ BOOLEAN GmacInterrupt(NDIS_HANDLE context, PBOOLEAN queueDefault, PULONG targetP
     *queueDefault = FALSE;
     *targetProcessors = 0;
     if (!IsAccessible(a) || !IrqRunning(a) || a->IrqHeld ||
-        !GmacInterruptAck(&a->Backend.Csr, GMAC_IRQS))
+        !(a->Platform.IsEqos ? GmacEqosInterruptAck(&a->Backend.Csr) :
+            GmacInterruptAck(&a->Backend.Csr, GMAC_IRQS)))
         return FALSE;
     a->IrqHeld = TRUE;
     GmacDisableInterrupt(a);
@@ -280,10 +313,10 @@ VOID GmacDpc(NDIS_HANDLE context, PVOID dpcContext,
     UNREFERENCED_PARAMETER(reserved);
     NdisAcquireSpinLock(&a->Lock);
     ++a->Drain.Upcalls;
-    if (a->Drain.Phase == GmacRunning && IsAccessible(a)) {
+    if (a->Drain.Phase == GmacRunning && IsAccessible(a) && !a->LinkUpdating && a->Rings.Accepting) {
         ReapTx(a, &done);
-        if (a->Drain.WantRunning && !a->ResetQueued && !a->LinkUpdating) {
-            if (a->Link.Mbps) PumpTx(a, &done);
+        if (a->Drain.WantRunning && a->Link.Mbps && !a->ResetQueued) {
+            PumpTx(a, &done);
             PumpRx(a, budget, &received);
             more = budget != NDIS_INDICATE_ALL_NBLS && GmacRxReady(&a->Rings);
         }
@@ -295,8 +328,8 @@ VOID GmacDpc(NDIS_HANDLE context, PVOID dpcContext,
     if (received.Head) {
         BOOLEAN admit;
         NdisAcquireSpinLock(&a->Lock);
-        admit = a->Drain.Phase == GmacRunning && a->Drain.WantRunning &&
-            !a->ResetQueued && IsAccessible(a);
+        admit = a->Drain.Phase == GmacRunning && a->Drain.WantRunning && a->Link.Mbps &&
+            !a->LinkUpdating && !a->ResetQueued && IsAccessible(a);
         NdisReleaseSpinLock(&a->Lock);
         if (admit)
             NdisMIndicateReceiveNetBufferLists(a->Handle, received.Head,

@@ -56,6 +56,10 @@ typedef struct {
     NDIS_HANDLE Interrupt;
     NDIS_HANDLE ReceivePool;
     NDIS_HANDLE ResetWork;
+    NDIS_HANDLE LinkTimer;
+    NDIS_HANDLE LinkWork;
+    volatile LONG LinkWorkQueued;
+    volatile LONG LinkTimerActive;
     NDIS_SPIN_LOCK Lock;
     KMUTEX MediaGate;
     GMAC_DMA_STORAGE *Dma;
@@ -84,6 +88,7 @@ typedef struct {
     BOOLEAN ResetQueued;
     BOOLEAN LinkIndicating;
     BOOLEAN LinkUpdating;
+    UCHAR LinkReadFailures;
     GMAC_U64 ResetEpoch;
     GMAC_MEDIA_COUNTERS TxCounters;
     GMAC_MEDIA_COUNTERS RxCounters;

@@ -74,7 +74,7 @@ static GMAC_CSR_IO MakeIo(MOCK *mock)
 static void TestCandidate(void)
 {
     GMAC_PLATFORM p = { GMAC_A5E_MMIO_BASE, GMAC_A5E_MMIO_BASE, GMAC_A5E_MMIO_LENGTH,
-        GMAC_A5E_GSIV, 200000000, { 2, 0, 0, 0, 0, 1 } };
+        GMAC_A5E_GSIV, 200000000, { 2, 0, 0, 0, 0, 1 }, GMAC_A5E_PHY, 0, 0 };
     GMAC_U32 clock = 4;
     assert(GmacValidPlatform(&p));
     p.RawMmio = 0x04510000;
@@ -319,6 +319,140 @@ static void TestMedia(void)
     assert(!GmacSameLink(&up, &different) && !GmacSameLink(&up, &down));
 }
 
+typedef struct {
+    GMAC_U32 MacConfig;
+    GMAC_U32 MdioAddr;
+    GMAC_U32 MdioData;
+    GMAC_U32 DmaMode;
+    GMAC_U32 DmaDebug0;
+    GMAC_U32 TxCtrl;
+    GMAC_U32 RxCtrl;
+    GMAC_U32 IrqEnable;
+    GMAC_U32 Status;
+    GMAC_U16 Phy[32];
+    unsigned Steps, Releases, Acquires, Delay, BmsrReads;
+} EQOS_MOCK;
+
+static GMAC_U32 EqosMockRead(void *context, GMAC_U32 offset)
+{
+    EQOS_MOCK *m = context;
+    switch (offset) {
+    case 0x0000: return m->MacConfig;
+    case 0x0200: return m->MdioAddr;
+    case 0x0204: return m->MdioData;
+    case 0x1000: return m->DmaMode;
+    case 0x100c: return m->DmaDebug0;
+    case 0x1104: return m->TxCtrl;
+    case 0x1108: return m->RxCtrl;
+    case 0x1134: return m->IrqEnable;
+    case 0x1160: return m->Status;
+    default: assert(0); return 0;
+    }
+}
+
+static void EqosMockWrite(void *context, GMAC_U32 offset, GMAC_U32 value)
+{
+    EQOS_MOCK *m = context;
+    switch (offset) {
+    case 0x0000: m->MacConfig = value; break;
+    case 0x0200:
+        m->MdioAddr = value;
+        if (value & 1u) m->Delay = 2;
+        break;
+    case 0x0204: m->MdioData = value; break;
+    case 0x1000: m->DmaMode = value; break;
+    case 0x1104: m->TxCtrl = value; break;
+    case 0x1108: m->RxCtrl = value; break;
+    case 0x1134: m->IrqEnable = value; break;
+    case 0x1160: m->Status &= ~value; break;
+    default: assert(0); break;
+    }
+}
+
+static void EqosMockStep(void *context)
+{
+    EQOS_MOCK *m = context;
+    ++m->Steps;
+    m->DmaMode &= ~1u;
+    if (m->Delay && --m->Delay == 0) {
+        const unsigned reg = (m->MdioAddr >> 16) & 31u;
+        m->MdioData = m->Phy[reg];
+        if (reg == 1 && m->BmsrReads++ == 0) m->MdioData &= ~4u;
+        m->MdioAddr &= ~1u;
+    }
+}
+
+static void EqosRelease(void *context) { ++((EQOS_MOCK *)context)->Releases; }
+static void EqosAcquire(void *context) { ++((EQOS_MOCK *)context)->Acquires; }
+
+static void TestEqos(void)
+{
+    GMAC_PLATFORM p = { 0x04500000, 0x04500000, 0x8000, 204, 0,
+        { 0x02, 0x95, 0xb0, 0xe7, 0xe6, 0x44 }, 1, 4, 1 };
+    EQOS_MOCK m = {0};
+    const GMAC_CSR_IO io = { &m, EqosMockRead, EqosMockWrite, EqosMockStep };
+    const GMAC_DMA_ORDER order = { &m, EqosRelease, EqosAcquire };
+    const GMAC_DMA_LAYOUT txLayout = { 0x1000, 0x10000 };
+    const GMAC_DMA_LAYOUT rxLayout = { 0x2000, 0x40000 };
+    GMAC_DESCRIPTOR tx[GMAC_RING_SLOTS] = {0}, rx[GMAC_RING_SLOTS] = {0};
+    GMAC_RINGS rings = {0};
+    GMAC_LINK link;
+    GMAC_TICKET ticket;
+    GMAC_U64 id;
+    GMAC_U32 bytes;
+    GMAC_RESULT wire;
+    GMAC_RX_FAULT fault;
+
+    assert(GmacValidPlatform(&p));
+    p.PhyAddr = 32;
+    assert(!GmacValidPlatform(&p));
+    p.PhyAddr = 1;
+    p.CsrClockRange = 16;
+    assert(!GmacValidPlatform(&p));
+    p.CsrClockRange = 4;
+
+    m.Phy[2] = 0x7b74;
+    m.Phy[3] = 0x4412;
+    m.Phy[1] = 0x0124;
+    m.Phy[4] = 0x01e1;
+    m.Phy[5] = 0x01e1;
+    m.Phy[9] = 0x0200;
+    m.Phy[10] = 0x3800;
+    assert(GmacEqosReadLink(&io, 4, 1, &link) == GmacOk && link.Mbps == 1000 && link.FullDuplex);
+    m.Phy[10] = 0;
+    assert(GmacEqosReadLink(&io, 4, 1, &link) == GmacOk && link.Mbps == 100 && link.FullDuplex);
+
+    // Suspended TX/RX DMA states (TPS0=6, RPS0=4) with ST=0, SR=0 must be accepted as stopped.
+    m.MacConfig = 3;
+    m.TxCtrl = 1;
+    m.RxCtrl = 1;
+    m.IrqEnable = 0xc0c1u;
+    m.Status = 0xc4c4u;
+    m.DmaDebug0 = 0x00006400u;
+    assert(GmacEqosStopDma(&io) == GmacOk);
+    assert(m.IrqEnable == 0 && !(m.MacConfig & 3u) && !(m.TxCtrl & 1u) && !(m.RxCtrl & 1u));
+
+    rings.Eqos = 1;
+    assert(GmacBindRings(&rings, tx, rx, &txLayout, &rxLayout, &order, &io) == GmacOk);
+    assert((rx[0].Next & 0xc1000000u) == 0xc1000000u && rx[0].Status == 0x40000u);
+    for (GMAC_U64 i = 1; i < GMAC_RING_SLOTS; ++i) assert(GmacTxQueue(&rings, 60, i) == GmacOk);
+    assert(GmacTxQueue(&rings, 60, 500) == GmacBusy);
+    tx[0].Next = 0;
+    assert(GmacTxComplete(&rings, &id, &wire) == GmacOk && id == 1 && wire == GmacOk);
+
+    rx[0].Next = 0x30000040u; // FD|LD, 64 bytes (FCS already stripped)
+    assert(GmacRxPeek(&rings, &ticket, &bytes, &fault) == GmacOk && bytes == 64 && ticket.Slot == 0);
+    assert(GmacRxReturn(&rings, &ticket) == GmacOk);
+    assert((rx[0].Next & 0xc1000000u) == 0xc1000000u);
+
+    m.Status = 0x0000c4c4u;
+    assert(GmacEqosInterruptAck(&io) == 0x0000c0c0u && (m.Status & 0xc0c0u) == 0);
+
+    GmacCloseAdmission(&rings);
+    while (GmacAbortStopped(&rings, &io, &id) == GmacCancelled) {}
+    assert(GmacEqosResetStopped(&rings, &io) == GmacOk);
+}
+
 int main(void)
 {
     TestCandidate();
@@ -327,6 +461,7 @@ int main(void)
     TestNdisRundown();
     TestPauseDuringResetFinalDecision();
     TestMedia();
-    puts("A5E GMAC0 candidate, descriptor rings, Clause-22, IRQ and NDIS rundown: PASS");
+    TestEqos();
+    puts("A5E + EQoS GMAC0 candidate, descriptor rings, Clause-22, IRQ and NDIS rundown: PASS");
     return 0;
 }
