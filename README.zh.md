@@ -58,7 +58,7 @@
 | [`sunxi_vivante_npu`](drivers/sunxi_vivante_npu/) | `ACPI\RADXA920` | WDDM ComputeAccelerator + UMD12 GPUVA + ONNX Runtime EP / Windows ML（INT8/FP16/FP32，MobileNetV2 A76 0.186 s） | 🚧 | [详细状态](docs/zh/status/sunxi_vivante_npu.md) |
 | [`sunxi_deinterlacer`](drivers/sunxi_deinterlacer/) | `ACPI\RADXA940` | KMDF DI 3.x 硬件去交错与 TNR，联动 D3D11 VideoProcessorBlt | ✅ | [详细状态](docs/zh/status/sunxi_deinterlacer.md) |
 | [`sunxi_g2d`](drivers/sunxi_g2d/) | `ACPI\RADXA910` | KMDF 2D 图形引擎（填充 / Blit / 混合 / 旋转 / 缩放 / CSC） | ✅ | [详细状态](docs/zh/status/sunxi_g2d.md) |
-| [`sunxi_vin_camera`](drivers/sunxi_vin_camera/) | `ACPI\RADXA930` | KMDF / AVStream VIN 与 MIPI CSI-2 相机驱动（基于 TRM DMA 寄存器表） | 🟡 | [详细状态](docs/zh/status/sunxi_vin_camera.md) |
+| [`sunxi_vin_camera`](drivers/sunxi_vin_camera/) | `ACPI\RADXA930` | KMDF / AVStream VIN 与 MIPI CSI-2 相机驱动（IMX214 1080p/4K/13MP、整数 Bayer10→NV12 ISP + 3A、IOMMU CSI） | ✅ | [详细状态](docs/zh/status/sunxi_vin_camera.md) |
 
 ### 电源管理与温控
 
@@ -107,7 +107,7 @@
 |---|---|---|---|---|
 | [`sunxi_wireless_power`](drivers/sunxi_wireless_power/) | `ACPI\RADXA410` | KMDF 无线模组（Wi-Fi + 蓝牙）板级电源与复位管理 | ✅ | [详细状态](docs/zh/status/sunxi_wireless_power.md) |
 | [`sunxi_gmac`](drivers/sunxi_gmac/) | `ACPI\RADXA400` | KMDF + NDIS 6.x DesignWare GMAC 千兆以太网微型端口 | 🟡 | [详细状态](docs/zh/status/sunxi_gmac.md) |
-| [`aicsemi_aic8800`](drivers/aicsemi_aic8800/) | `USB\VID_A69C&PID_8D80`/`8D81` | 开源 AICSemi AIC8800 USB 固件引导与 WiFiCx 驱动骨架 | 🚧 | [详细状态](docs/zh/status/aicsemi_aic8800.md) |
+| [`aicsemi_aic8800`](drivers/aicsemi_aic8800/) | `USB\VID_A69C&PID_8D80`/`8D81` | 开源 AICSemi AIC8800 USB 固件下载与 WiFiCx 无线驱动（Wi-Fi 5 已实机验证） | 🚧 | [详细状态](docs/zh/status/aicsemi_aic8800.md) |
 
 ### 音频、输入与杂项
 
@@ -116,6 +116,7 @@
 | [`sunxi_audio`](drivers/sunxi_audio/) | `ACPI\RADXA700`–`730` | PortCls / WaveRT 综合音频（HDMI、I2S、DMIC、SPDIF） | 🟡 | [详细状态](docs/zh/status/sunxi_audio.md) |
 | [`sunxi_axp_power_key`](drivers/sunxi_axp_power_key/) | `ACPI\RADXA501` | KMDF HID 电源键微型驱动 | ✅ | [详细状态](docs/zh/status/sunxi_axp_power_key.md) |
 | [`sunxi_adc_keys`](drivers/sunxi_adc_keys/) | `ACPI\RADXA600` | KMDF HID LRADC 模拟按键微型驱动 | ✅ | [详细状态](docs/zh/status/sunxi_adc_keys.md) |
+| [`sunxi_gt911_touch`](drivers/sunxi_gt911_touch/) | `ACPI\RADXA630` | KMDF HID Goodix GT911 5 点 I2C 电容触摸屏微型驱动 | ✅ | [详细状态](docs/zh/status/sunxi_gt911_touch.md) |
 | [`sunxi_infrared_remote`](drivers/sunxi_infrared_remote/) | `ACPI\RADXA610` / `611` | KMDF HID 红外接收（已加载）与红外发射（已构建） | 🚧 | [详细状态](docs/zh/status/sunxi_infrared_remote.md) |
 | [`sunxi_leds`](drivers/sunxi_leds/) | `ACPI\RADXA620` | KMDF 板载 GPIO 指示灯驱动 | ✅ | [详细状态](docs/zh/status/sunxi_leds.md) |
 | [`sunxi_rgb_led`](drivers/sunxi_rgb_led/) | `ACPI\RADXA621` | KMDF LEDC 可寻址 RGB 灯带控制器 | 🟡 | [详细状态](docs/zh/status/sunxi_rgb_led.md) |
@@ -158,6 +159,7 @@ windows-sunxi.sln     Visual Studio / WDK 解决方案文件
    - 目标板开启测试签名（`bcdedit /set testsigning on`），通过 `tools/test-sign.ps1` 完成测试签名与目录校验。
 2. **基于 Mesa 的用户态图形驱动**（Linux 主机 LLVM-MinGW 交叉构建）：
    - ARM64 用户态（`sunxi_gpu_umd.dll`、`sunxi_gpu_wgl.dll`、`vulkan_powervr_mesa.dll`、`sunxi_gpu_opencl.dll`）：`tools/mesa-g1-arm64.sh`
+   - ARM64X 版 64 位用户态（同时供 ARM64 与模拟执行的 x64 程序使用，含 D3D12 与视频 MFT；先运行上一项）：`tools/mesa-g1-arm64x.sh`
    - 32 位 x86（WOW64）用户态：`tools/mesa-g1-x86.sh`
    - 32 位 x86 视频解码 MFT：`tools/build-video-mft-x86.sh`
 

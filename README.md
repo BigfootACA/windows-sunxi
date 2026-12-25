@@ -58,7 +58,7 @@ Legend: ✅ Board-verified on A733 (A7Z / CM-A7) · 🚧 In progress / partially
 | [`sunxi_vivante_npu`](drivers/sunxi_vivante_npu/) | `ACPI\RADXA920` | WDDM ComputeAccelerator + UMD12 GPUVA + ONNX Runtime EP / Windows ML (INT8/FP16/FP32, MobileNetV2 0.186 s on A76) | 🚧 | [Status Matrix](docs/en/status/sunxi_vivante_npu.md) |
 | [`sunxi_deinterlacer`](drivers/sunxi_deinterlacer/) | `ACPI\RADXA940` | KMDF DI 3.x de-interlacer & TNR, wired to D3D11 VideoProcessorBlt | ✅ | [Status Matrix](docs/en/status/sunxi_deinterlacer.md) |
 | [`sunxi_g2d`](drivers/sunxi_g2d/) | `ACPI\RADXA910` | KMDF 2D graphics engine (fill/blit/blend/rotate/scale/CSC) | ✅ | [Status Matrix](docs/en/status/sunxi_g2d.md) |
-| [`sunxi_vin_camera`](drivers/sunxi_vin_camera/) | `ACPI\RADXA930` | KMDF / AVStream VIN & MIPI CSI-2 camera driver (TRM DMA tables) | 🟡 | [Status Matrix](docs/en/status/sunxi_vin_camera.md) |
+| [`sunxi_vin_camera`](drivers/sunxi_vin_camera/) | `ACPI\RADXA930` | KMDF / AVStream VIN & MIPI CSI-2 camera driver (IMX214 1080p/4K/13MP, integer Bayer10→NV12 ISP + 3A, IOMMU CSI) | ✅ | [Status Matrix](docs/en/status/sunxi_vin_camera.md) |
 
 ### Power & Thermal
 
@@ -107,7 +107,7 @@ Legend: ✅ Board-verified on A733 (A7Z / CM-A7) · 🚧 In progress / partially
 |---|---|---|---|---|
 | [`sunxi_wireless_power`](drivers/sunxi_wireless_power/) | `ACPI\RADXA410` | KMDF wireless module (Wi-Fi + BT) power & reset controller | ✅ | [Status Matrix](docs/en/status/sunxi_wireless_power.md) |
 | [`sunxi_gmac`](drivers/sunxi_gmac/) | `ACPI\RADXA400` | KMDF + NDIS 6.x DesignWare GMAC Ethernet miniport | 🟡 | [Status Matrix](docs/en/status/sunxi_gmac.md) |
-| [`aicsemi_aic8800`](drivers/aicsemi_aic8800/) | `USB\VID_A69C&PID_8D80`/`8D81` | Open-source AICSemi AIC8800 USB boot & WiFiCx skeleton | 🚧 | [Status Matrix](docs/en/status/aicsemi_aic8800.md) |
+| [`aicsemi_aic8800`](drivers/aicsemi_aic8800/) | `USB\VID_A69C&PID_8D80`/`8D81` | Open-source AICSemi AIC8800 USB firmware loader & WiFiCx wireless driver (Wi-Fi 5 board-verified) | 🚧 | [Status Matrix](docs/en/status/aicsemi_aic8800.md) |
 
 ### Audio, Input & Misc
 
@@ -116,6 +116,7 @@ Legend: ✅ Board-verified on A733 (A7Z / CM-A7) · 🚧 In progress / partially
 | [`sunxi_audio`](drivers/sunxi_audio/) | `ACPI\RADXA700`–`730` | PortCls / WaveRT audio (HDMI, I2S, DMIC, SPDIF) | 🟡 | [Status Matrix](docs/en/status/sunxi_audio.md) |
 | [`sunxi_axp_power_key`](drivers/sunxi_axp_power_key/) | `ACPI\RADXA501` | KMDF HID power button minidriver | ✅ | [Status Matrix](docs/en/status/sunxi_axp_power_key.md) |
 | [`sunxi_adc_keys`](drivers/sunxi_adc_keys/) | `ACPI\RADXA600` | KMDF HID LRADC analog key minidriver | ✅ | [Status Matrix](docs/en/status/sunxi_adc_keys.md) |
+| [`sunxi_gt911_touch`](drivers/sunxi_gt911_touch/) | `ACPI\RADXA630` | KMDF HID Goodix GT911 5-point I2C touchscreen minidriver | ✅ | [Status Matrix](docs/en/status/sunxi_gt911_touch.md) |
 | [`sunxi_infrared_remote`](drivers/sunxi_infrared_remote/) | `ACPI\RADXA610` / `611` | KMDF HID IR receiver (verified) & IR transmitter (built) | 🚧 | [Status Matrix](docs/en/status/sunxi_infrared_remote.md) |
 | [`sunxi_leds`](drivers/sunxi_leds/) | `ACPI\RADXA620` | KMDF onboard GPIO LEDs driver | ✅ | [Status Matrix](docs/en/status/sunxi_leds.md) |
 | [`sunxi_rgb_led`](drivers/sunxi_rgb_led/) | `ACPI\RADXA621` | KMDF addressable RGB LEDC controller | 🟡 | [Status Matrix](docs/en/status/sunxi_rgb_led.md) |
@@ -158,6 +159,7 @@ windows-sunxi.sln     Visual Studio / WDK solution for kernel drivers & WDK UMDs
    - Enable test signing on the target board (`bcdedit /set testsigning on`) and sign packages with `tools/test-sign.ps1`.
 2. **Mesa-based graphics UMDs** (Linux cross-build via LLVM-MinGW):
    - ARM64 UMDs (`sunxi_gpu_umd.dll`, `sunxi_gpu_wgl.dll`, `vulkan_powervr_mesa.dll`, `sunxi_gpu_opencl.dll`): `tools/mesa-g1-arm64.sh`
+   - 64-bit UMDs as ARM64X (for ARM64 and emulated x64 programs, including D3D12 and the video MFT; run the step above first): `tools/mesa-g1-arm64x.sh`
    - 32-bit x86 WOW64 UMDs: `tools/mesa-g1-x86.sh`
    - 32-bit x86 Video MFT: `tools/build-video-mft-x86.sh`
 
