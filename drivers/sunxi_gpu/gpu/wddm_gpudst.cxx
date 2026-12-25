@@ -26,17 +26,18 @@ bool ZcGpuDstUsable(const WddmAllocation *dst)
 {
     /* An application's shared surface has its own producer: only DXGKRNL's (no token, or a
      * bit-63 token of the kernel's staging bookkeeping) is offered. */
-    if (!g_SunxiGpuDstWrite || !g_SunxiZeroCopy || !dst || !dst->ApertureMdl || dst->ScanoutKey ||
+    if (!g_SunxiGpuDstWrite || !g_SunxiZeroCopy || !dst || dst->ScanoutKey ||
         (dst->ShareToken && !(dst->ShareToken >> 63)) || !dst->Width || !dst->Height || !dst->SizeBytes)
         return false;
     if (dst->Format != D3DDDIFMT_A8R8G8B8 && dst->Format != D3DDDIFMT_X8R8G8B8) return false;
     const ULONG pitch = dst->Pitch ? dst->Pitch : dst->Width * 4u;
     if (pitch < dst->Width * 4u || (pitch & 63u) || static_cast<ULONGLONG>(pitch) * dst->Height > dst->SizeBytes)
         return false;
-    const PMDL mdl = dst->ApertureMdl;
-    if (MmGetMdlByteOffset(mdl) != 0u || (dst->ApertureMdlOffsetBytes & (PAGE_SIZE - 1u))) return false;
+    SIZE_T off = 0u;
+    const PMDL mdl = ZcDstMdl(dst, &off);
+    if (!mdl || MmGetMdlByteOffset(mdl) != 0u || (off & (PAGE_SIZE - 1u))) return false;
     const SIZE_T total = ADDRESS_AND_SIZE_TO_SPAN_PAGES(MmGetMdlVirtualAddress(mdl), MmGetMdlByteCount(mdl));
-    const SIZE_T first = dst->ApertureMdlOffsetBytes >> PAGE_SHIFT;
+    const SIZE_T first = off >> PAGE_SHIFT;
     const SIZE_T pages = (dst->SizeBytes + PAGE_SIZE - 1u) >> PAGE_SHIFT;
     return first + pages <= total && pages <= 0x10000u;
 }
@@ -103,8 +104,8 @@ VOID ZcRetargetGpuDst(Adapter *a, WddmAllocation *alloc, bool unmap)
                 alloc->GpuDstOff = 0u;
             }
         } else if (ZcGpuDstUsable(alloc)) {
-            const PMDL mdl = alloc->ApertureMdl;
-            const SIZE_T off = alloc->ApertureMdlOffsetBytes;
+            SIZE_T off = 0u;
+            const PMDL mdl = ZcDstMdl(alloc, &off);
             const ULONG pages = static_cast<ULONG>((alloc->SizeBytes + PAGE_SIZE - 1u) >> PAGE_SHIFT);
             changed = SunxiGpuBoRetargetForeign(&a->Gpu.Mem, token, MmGetMdlPfnArray(mdl) + (off >> PAGE_SHIFT), pages);
             if (changed != MAXULONG) {
@@ -170,8 +171,8 @@ NTSTATUS ZcGpuDstEscape(Adapter *a, SUNXI_WDDM_SHARE_ESC *esc, bool gdi)
         }
     }
     if (dst && ZcGpuDstUsable(dst)) {
-        const PMDL mdl = dst->ApertureMdl;
-        const SIZE_T off = dst->ApertureMdlOffsetBytes;
+        SIZE_T off = 0u;
+        const PMDL mdl = ZcDstMdl(dst, &off);
         if (dst->GpuDstToken && (dst->GpuDstMdl != mdl || dst->GpuDstOff != off)) {
             st = STATUS_DEVICE_BUSY;   /* moved without a paging call seen: not offered again */
         } else if (dst->GpuDstToken) {

@@ -6,11 +6,11 @@ ULONG g_SunxiApertureCached = 1u;
 ULONG g_SunxiZeroCopy = 1u;
 ULONG g_SunxiGpuDstWrite = 1u;   /* Parameters\GpuDstWrite: offer staging surfaces for GPU-written presents */
 ULONG g_SunxiScanoutIommu = 1u;  /* Parameters\ScanoutIommu: primaries behind the IOMMU are scanned out through it (DE0 translating) */
-ULONG g_SunxiGdiAccel = 1u;     /* Parameters\GdiAccel (default 1): report GDI hardware acceleration (DxgkDdiRenderKm, GDI surfaces) */
+ULONG g_SunxiGdiAccel = 1u;     /* Parameters\GdiAccel: GDI hardware acceleration (DxgkDdiRenderKm / RenderGdi, GDI surfaces); 0 = off */
 volatile LONG g_GdiAccelActive = 0;   /* reported in DRIVERCAPS (GdiAccel and a cache-coherent aperture) */
 ULONG g_SunxiWddmInterface24 = 0u;    /* Parameters\WddmInterface24 (default 0): DDI interface 2.4 at WDDM 2.0 (docs/gpu-perf-counters.md) */
 ULONG g_SunxiWddmGpuMmu = 0u;         /* Parameters\WddmGpuMmu (default 0): 1=WDDM 2.0+GpuMmu, 2=WDDM 2.1+GpuMmu */
-ULONG g_SunxiWddmMpo = 1u;            /* Parameters\WddmMpo (default 1 when WddmGpuMmu >= 2): WDDM 2.1 MPO3 */
+ULONG g_SunxiWddmMpo = 1u;            /* Parameters\WddmMpo (when WddmGpuMmu >= 2): 0 off, 1 video, OpenGL and Vulkan windows, 2 every window */
 ULONG g_SunxiWddmTargetVersion = 0x3200u; /* Parameters\WddmTargetVersion (default 0x3200 = WDDM 3.2) */
 ULONG g_SunxiHags = 1u;                   /* Parameters\SunxiHags (default 1): WDDM 2.7+/3.2 HAGS Hardware Queues (#82) */
 ULONG g_SunxiNativeFence = 1u;            /* Parameters\SunxiNativeFence (default 1): WDDM 3.1+/3.2 Native GPU Fence (#82) */
@@ -385,6 +385,7 @@ NTSTATUS SunxiGpuInitializeWddmRenderDriver(
                 outInit->DxgkDdiGetRootPageTableSize = WddmGetRootPageTableSize;
                 outInit->DxgkDdiSetRootPageTable = WddmSetRootPageTable;
                 outInit->DxgkDdiSubmitCommandVirtual = WddmSubmitCommandVirtual;
+                outInit->DxgkDdiRenderGdi = WddmRenderGdi;
             }
             if (ddiVer >= DXGKDDI_INTERFACE_VERSION_WDDM2_1) {
                 outInit->DxgkDdiUpdateMonitorLinkInfo = WddmUpdateMonitorLinkInfo;

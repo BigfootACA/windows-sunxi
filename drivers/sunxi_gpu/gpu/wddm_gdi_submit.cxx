@@ -77,6 +77,9 @@ NTSTATUS APIENTRY WddmRender(HANDLE hContext, DXGKARG_RENDER *p)
     return STATUS_SUCCESS;
 }
 
+/* DXGK_CREATECONTEXTFLAGS::VirtualAddressing, kept in WddmContext::Flags. */
+constexpr ULONG kCtxFlagVirtualAddressing = 0x4u;
+
 NTSTATUS APIENTRY WddmPresent(HANDLE hContext, DXGKARG_PRESENT *p)
 {
     DdiTimer ddiTimer(kDdiPresent);
@@ -102,8 +105,32 @@ NTSTATUS APIENTRY WddmPresent(HANDLE hContext, DXGKARG_PRESENT *p)
     } diag = {};
 
     if (p->pAllocationList) {
-        const auto &srcEnt = p->pAllocationList[DXGK_PRESENT_SOURCE_INDEX];
-        const auto &dstEnt = p->pAllocationList[DXGK_PRESENT_DESTINATION_INDEX];
+        /*
+         * A context with GPU virtual addressing gets DXGK_PRESENTALLOCATIONINFO
+         * entries (32 bytes) in the same union, not DXGK_ALLOCATIONLIST (24):
+         * read as the latter, no surface was recognised and no blt was done.
+         */
+        struct PresentEntry {
+            HANDLE hDeviceSpecificAllocation;
+            PHYSICAL_ADDRESS PhysicalAddress;
+            ULONG SegmentId;
+        } srcEnt = {}, dstEnt = {};
+        const bool virt = (ctx->Flags & kCtxFlagVirtualAddressing) != 0u;
+        auto entry = [p, virt](ULONG i, PresentEntry *e) {
+            if (virt) {
+                const DXGK_PRESENTALLOCATIONINFO &n = p->pAllocationInfo[i];
+                e->hDeviceSpecificAllocation = n.hDeviceSpecificAllocation;
+                e->PhysicalAddress = n.PhysicalAddress;
+                e->SegmentId = n.SegmentId;
+            } else {
+                const DXGK_ALLOCATIONLIST &n = p->pAllocationList[i];
+                e->hDeviceSpecificAllocation = n.hDeviceSpecificAllocation;
+                e->PhysicalAddress = n.PhysicalAddress;
+                e->SegmentId = n.SegmentId;
+            }
+        };
+        entry(DXGK_PRESENT_SOURCE_INDEX, &srcEnt);
+        entry(DXGK_PRESENT_DESTINATION_INDEX, &dstEnt);
         srcSeg = srcEnt.SegmentId;
         dstSeg = dstEnt.SegmentId;
 
@@ -157,7 +184,7 @@ NTSTATUS APIENTRY WddmPresent(HANDLE hContext, DXGKARG_PRESENT *p)
                 zp->Job = zcJob;
                 zcQueued = true;
             }
-            if (p->pPatchLocationListOut && p->PatchLocationListOutSize >= 2u) {
+            if (!virt && p->pPatchLocationListOut && p->PatchLocationListOutSize >= 2u) {
                 /* Offsets relative to this present's start in the DMA buffer:
                  * blt presents get their own DMA buffer from DXGKRNL. */
                 D3DDDI_PATCHLOCATIONLIST *pl = p->pPatchLocationListOut;
@@ -225,7 +252,8 @@ NTSTATUS APIENTRY WddmPresent(HANDLE hContext, DXGKARG_PRESENT *p)
                 }
                 if (copiedBytes) {
                     diag.ViaShare = 4u; /* copied at present time, from the share store */
-                } else if (d && srcEnt.SegmentId != 0u && srcAlloc->Width && srcAlloc->Height) {
+                } else if (d && (srcEnt.SegmentId != 0u || srcAlloc->ApertureMdl || srcAlloc->PteVa) &&
+                           srcAlloc->Width && srcAlloc->Height) {
                     const UCHAR *s = ResolveAllocPtr(a, srcAlloc, srcEnt.SegmentId,
                         static_cast<ULONGLONG>(srcEnt.PhysicalAddress.QuadPart), &sB);
                     if (s) {
@@ -511,6 +539,13 @@ NTSTATUS APIENTRY WddmSubmitCommandVirtual(HANDLE hAdapter, const DXGKARG_SUBMIT
     const ULONG prevSub = (node < kWddmEngineNodeCount)
         ? static_cast<ULONG>(InterlockedCompareExchange(&a->NodeLastSubmitted[node], 0, 0))
         : 0u;
+    TraceLoggingWrite(SunxiTrace, "SubmitVirtualPriv",
+        TraceLoggingPointer(p->hContext, "Context"), TraceLoggingUInt32(node, "Node"),
+        TraceLoggingUInt32(p->SubmissionFenceId, "Fence"), TraceLoggingUInt32(p->DmaBufferSize, "DmaBytes"),
+        TraceLoggingPointer(p->pDmaBufferPrivateData, "Priv"), TraceLoggingUInt32(p->DmaBufferPrivateDataSize, "PrivBytes"),
+        TraceLoggingUInt32(p->DmaBufferUmdPrivateDataSize, "UmdBytes"),
+        TraceLoggingHexUInt32(p->pDmaBufferPrivateData && p->DmaBufferPrivateDataSize >= sizeof(ULONG)
+                                  ? *static_cast<const ULONG *>(p->pDmaBufferPrivateData) : 0u, "Magic"));
 
     if (p->pDmaBufferPrivateData && p->DmaBufferPrivateDataSize >= sizeof(ZcPresentPriv)) {
         auto *zp = static_cast<ZcPresentPriv *>(p->pDmaBufferPrivateData);

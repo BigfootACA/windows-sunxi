@@ -10,7 +10,7 @@
 | **ACPI 硬件 ID** | `ACPI\RADXA800`（仅显示）、`ACPI\RADXA801`（DE352 + PowerVR BXM-4-64 MC1）、`ACPI\RADXA802`（预留 Mali） |
 | **Windows 安装类** | `Display` (`{4d36e968-e325-11ce-bfc1-08002be10318}`) |
 | **驱动模型** | Full WDDM 3.2（`0x3200`，DDI `0x11008`）+ 40-bit 3 级 PowerVR GpuMmu + 6 节点原生 VidSch 调度器 |
-| **多架构支持** | ARM64 内核/用户态 + 32 位 x86（WOW64）全栈用户态 UMD（D3D9/D3D11/D3D12/Vulkan/OpenGL/OpenCL/Video MFT） |
+| **多架构支持** | ARM64 内核/用户态 + 32 位 x86（WOW64）全栈用户态 UMD（D3D9/D3D11/D3D12/Vulkan/OpenGL/OpenCL/Video MFT）；64 位用户态库为 ARM64X，模拟执行的 x64 程序也能使用 GPU |
 | **实机验证平台** | Radxa Cubie A7Z / CM-A7（Allwinner A733 / `sun60iw2`，PowerVR BXM-4-64 MC1 `BVNC 36.56.104.183`，Windows 11 ARM64） |
 | **内置固件** | PowerVR MIPS 固件随驱动包一起打包分发，无需额外外置固件目录 |
 
@@ -41,7 +41,8 @@
 |---|---|---|
 | HDMI 2.0 最高 `3840×2160@30Hz` 扫描输出 | ✅ | 4K30 / 1080p60 稳定输出，支持 0° / 90° / 180° / 270° 旋转与模式热切换 |
 | DE352 TFBD（PowerVR FBCDC `16×4`）无损压缩直扫 | ✅ | `VI0`/`UI0` 硬件解压直扫支持最高 4K30，显著降低内存带宽并提升 1080p/4K 渲染帧率与温控表现 |
-| WDDM 多平面叠加（MPO3 / DirectFlip / 独立翻转） | ✅ | DE352 `UI0` + `VI0` 硬件多平面零拷贝合成，DWM 卸载零死锁 |
+| WDDM 多平面叠加（MPO3 / DirectFlip / 独立翻转） | ✅ | DE352 `UI0` + `VI0` 硬件多平面零拷贝合成，DWM 卸载零死锁；A7Z HDMI 冷启动后 MPO 开启桌面正常（`1.0.0.705`；`1.0.0.700` 漏编修正，桌面全黑）；默认由视频和自家 OpenGL／Vulkan 窗口使用叠加平面，其他窗口由 DWM 合成（`1.0.0.719`，A7Z：AIO Graphics Test 的 D3D12 窗口 63 → 657 fps，桌面恢复 62 Hz） |
+| GDI 硬件加速与 `IDXGISurface1::GetDC` 互操作 | ✅ | GpuMmu 下默认开启；GDI 与 D3D9／D3D11 双向读写逐像素正确，包括 GDI 兼容交换链（`1.0.0.754`，A7Z；CM-A7 未测）。限制：GDI 画完后本设备不再使用的共享表面，其他进程看不到 GDI 的内容 |
 | 硬件鼠标光标平面（`UI1`）与 10-bit 硬件 Gamma / CMU | ✅ | 64×64 ARGB32/1bpp 硬件光标；1024×10-bit Gamma LUT + 3×4 Q10 色彩矩阵（支持 Night Light 与 ICC） |
 | HDR10（10-bit `R10G10B10A2`）/ scRGB（FP16）与 VRR | 🟡 | D3D11 / D3D12 / Vulkan 10-bit HDR10 + scRGB 扫出、HDMI Deep Color/InfoFrame 与动态刷新率切换均已实测通过；物理 HDR/VRR 面板光学实拍待外接对应显示器 |
 | DE352 硬件回写（Write-Back / RTWB） | ✅ | 支持 IOMMU 下的连续/分散页零拷贝 GPU BO 回写（ARGB / BT.709 NV12 全通道 0 LSB 误差） |
@@ -56,12 +57,14 @@
 
 | API | 版本 / 级别 | ARM64 | x86 (WOW64) | 实机验收与核心特性 |
 |---|---|---|---|---|
-| **Direct3D 12** | **Feature Level `12_0`**，**SM 6.5 (DXIL)**，DDI `0080` / `0101` | ✅ | ✅ | Placed Resource 堆别名、BC1–BC7、`Texture1D`/`RWTexture3D`、Tiled Resources Tier 2、Native TBDR RenderPass Tier 2、GPU 零回读间接 Dispatch、多队列无锁并发（3 队列最高 `2.56×` 重叠加速）、`PipelineLibrary` 磁盘缓存、零拷贝 Flip-Model Present、跨进程共享与 D3D11 互操作、DirectML 算子验证、软 FP64/INT64 & 16-bit Ops |
-| **Direct3D 11** | **Feature Level `11_0` / `11_1`**（默认开启） | ✅ | ✅ | 16 种 `OutputMergerLogicOp`、CB 局部偏移、`min16float`、`ClearView`、`Discard11_1`、`UpdateSubresource1`、FL 11.1 TIR（DWM 零崩溃）、1024 线程 CS、UAV Counters、BC1–BC7、硬件 4× MSAA |
+| **Direct3D 12** | **Feature Level `12_0`**，**SM 6.5 (DXIL)**，DDI `0080` / `0101` | ✅ | ✅ | Placed Resource 堆别名、BC1–BC7、`Texture1D`/`RWTexture3D`、Tiled Resources Tier 2、Native TBDR RenderPass Tier 2、GPU 零回读间接 Dispatch、多队列无锁并发（3 队列最高 `2.56×` 重叠加速）、`PipelineLibrary` 磁盘缓存、零拷贝 Flip-Model Present、跨进程共享与 D3D11 互操作、DirectML 算子验证、软 FP64/INT64 & 16-bit Ops。`1.0.0.808`（A7Z）：根签名、描述符、拷贝和队列的转换重写，并与 WARP 逐字节比较：`g1-d3d12-edges` 46/46、`g1-d3d12-edges2` 18/18，ARM64 与 32 位都通过（`1.0.0.793` 在第一组里约一半失败）；其他寄存器空间、运行时索引的缓冲区数组（最多 16 个）、直接传递控制点的 Hull Shader、`Wait` 早于 `Signal` 的多队列顺序现在都正常。已知限制：每个着色器阶段最多 16 个着色器缓冲区；空磁贴的写入只在保留缓冲区上会被丢弃，保留纹理不会；共用同一块内存的磁贴在映射改变时才看到彼此的内容，不是立即 |
+| **Direct3D 11** | **Feature Level `11_0` / `11_1`**（默认开启） | ✅ | ✅ | 16 种 `OutputMergerLogicOp`、CB 局部偏移、`min16float`、`ClearView`、`Discard11_1`、`UpdateSubresource1`、FL 11.1 TIR（DWM 零崩溃）、1024 线程 CS、UAV Counters、BC1–BC7、硬件 4× MSAA；未绑定资源、只读深度、TYPELESS 视图、`A8_UNORM` 渲染目标、几何着色器、曲面细分、stream output、深度偏移、压缩纹理与越界访问等 311 种边界用法与 WARP 比对，301 种一致、10 种为已知差异，随机命令序列（`tests/gpu/g1-d3d-fuzz.cpp`）也一致（A7Z、CM-A7、A7A 均为 `1.0.0.793`）。硬件的顶点坐标精度为 1/16 像素（Direct3D 规定 1/256），三角形边缘可能差一个像素 |
 | **Direct3D 9 / D3D9Ex / DirectDraw** | **SM 3.0 + FFP** | ✅ | ✅ | 原生 Gallium WDDM D3D9 UMD（非转发层），支持 MRT、Depth/AlphaTest、`INTZ`/`DF24`/`DF16` 深度纹理、CubeMap、VolumeTexture、硬件 Instancing、D3D9Ex↔D3D11 共享纹理及 `IDirectDraw7` |
 | **Vulkan** | **Vulkan `1.4.348`**（106 项设备扩展） | ✅ | ✅ | 完整 1.4 特性（`dynamicRenderingLocalRead`、`pushDescriptor`、`maintenance5/6`、`synchronization2`、`timeline_semaphore`）、Win32 外部内存/信号量（NT & KMT）、`VK_EXT_memory_budget`、`VK_KHR_calibrated_timestamps`、`VK_EXT_full_screen_exclusive`、BC1–BC7、零拷贝 DXGI Flip-Model WSI（HDR10 / scRGB / Immediate Tearing）、支持 Session 0（SSH/服务）与 Session 1（桌面） |
 | **OpenGL (WGL)** | **OpenGL `4.0` Core & Compatibility**（叠加 GL 4.2–4.4 ARB） | ✅ | ✅ | 原生 PowerVR WGL ICD，支持软 FP64/INT64、`ARB_tessellation_shader`、`ARB_draw_indirect`、`ARB_base_instance`、`ARB_texture_query_lod`、SSBO/ImageStore/Atomic、`ARB_timer_query` 与磁盘着色器缓存 |
 | **OpenCL** | **OpenCL `3.0` / `1.2`**（PowerVR CDM） | ✅ | ✅ | Universal DCH OpenCL ICD，内置 OpenCL C → NIR 与 SPIR-V 1.5 IL，支持 2D/3D Image、`cl_khr_d3d11_sharing`、`cl_khr_gl_sharing` |
+
+模拟执行的 x64 程序（`1.0.0.817`，A7Z）：D3D9、D3D11、D3D12、OpenGL 与 OpenCL 都能创建硬件设备并得到正确的绘制或计算结果；Vulkan 的计算、清除、HDR 与零拷贝窗口输出测试通过，图形管线绘制尚未单独测试；D3D12 与 D3D11 的边界测试也全部通过。x64 程序的 D3D11 DXVA H.264 硬件解码（3 段共 800 帧）与 ARM64 逐帧一致；其他视频格式、编码与性能尚未测试。
 
 ---
 
@@ -69,10 +72,11 @@
 
 | 路径 | 状态 | 实机验收与说明 |
 |---|---|---|
-| D3D11 DXVA 硬件视频解码 + 视频处理器（含 DI） | ✅ | H.264 / HEVC（含 Main 10）/ VP8 / VP9 / VC-1 等对接 `sunxi_cedar_ve`；`VideoProcessorBlt` 对接 `sunxi_deinterlacer`（含缺参考帧 Bob 回退） |
+| D3D11 DXVA 硬件视频解码 + 视频处理器（含 DI） | ✅ | H.264 / HEVC（含 Main 10）/ VP8 / VP9 / VC-1 等对接 `sunxi_cedar_ve`；`VideoProcessorBlt` 对接 `sunxi_deinterlacer`（含缺参考帧 Bob 回退）；异步解码，Edge 1080p60 约 62 fps，开头约 5 秒会丢帧（`1.0.0.762`，A7Z；CM-A7 未测） |
 | D3D9 DXVA2 硬件视频解码 + `VideoProcessBlt` | ✅ | 15 个 Cedar VE Profile + BT.601/BT.709 CSC / ProcAmp / 缩放与子流混合，H.264 逐比特一致 |
 | D3D12 `ID3D12VideoDecoder`（H.264 / HEVC） | ✅ | 双架构实测对接 Cedar VE 硬解，像素误差 `MAE Y=0.00–0.12` |
 | D3D12 `ID3D12VideoEncoder`（H.264 / HEVC） | ✅ | 双架构实测对接 VE2 硬件编码（IDR + P 帧、CQP/CBR），与 D3D12/Vulkan 解码端到端交叉闭环通过 |
+| D3D12 `ID3D12VideoProcessor` | ✅ | NV12 / P010 / 8 位与 10 位 RGB、双流混合、缩放、旋转／翻转、Bob；没有色调映射（如实报告不支持）。由 CPU 计算，一帧 1080p 约需 30–85 ms（A7Z、CM-A7、A7A 均为 `1.0.0.812`） |
 | Vulkan `VK_KHR_video_decode_queue`（H.264 / HEVC） | ✅ | 独立解码队列族（`qfam=2`），双架构实测硬解像素精确 |
 | Vulkan `VK_KHR_video_encode_queue`（H.264 / HEVC） | ✅ | 独立编码队列族（`qfam=3`），双架构实测对接 VE2 硬编，与 Vulkan/D3D12 解码端到端交叉闭环通过 |
 

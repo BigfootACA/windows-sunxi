@@ -119,7 +119,7 @@ try {
     New-Item -ItemType Directory -Force $hdrOut | Out-Null
     $incRoot = Join-Path $kitsInc $WdkVersion
     $headers = @(
-        'um\d3d10umddi.h', 'um\d3dumddi.h', 'um\dxgiddi.h', 'um\dxmini.h',
+        'um\d3d10umddi.h', 'um\d3d12umddi.h', 'um\d3dumddi.h', 'um\dxgiddi.h', 'um\dxmini.h',
         'um\d3d11TokenizedProgramFormat.hpp',
         'shared\d3dkmddi.h', 'shared\d3dkmdt.h', 'shared\d3dkmthk.h', 'shared\d3dukmdt.h',
         'km\wmidata.h'

@@ -202,6 +202,12 @@ NTSTATUS PipelineMap(
             }
             const LONGLONG pa = d.u.Memory.Start.QuadPart;
             const ULONG len = d.u.Memory.Length;
+            /*
+             * Device trees give some optional blocks one byte or a few
+             * registers short of their page (dsi0 0xfff, dsi0_phy 0x1ff).
+             * A mapping covers whole pages, so compare whole pages.
+             */
+            const ULONG pageLen = (len <= MAXULONG - PAGE_SIZE) ? static_cast<ULONG>(ROUND_TO_PAGES(len)) : len;
 
             bool matchedBase = false;
             for (ULONG b = 0; b < 4u; ++b) {
@@ -223,10 +229,17 @@ NTSTATUS PipelineMap(
                 kMinTconTv1, kMinEdp0, kMinEdp0Top, kMinSerdesTop1,
                 kMinSerdesTop2, kMinCombo0Top, kMinCombo0Pma, kMinAuxHpd
             };
+            /*
+             * A known optional window that is too short only costs its own
+             * output. It must not fail the whole mapping: that used to leave
+             * HDMI mode setting and the 3D core off as well.
+             */
             bool matchedExtra = false;
             for (ULONG k = 0; k < 8u; ++k) {
-                if (pa == dpBases[k] && len >= dpMins[k] && !dpWin[k].Found) {
-                    dpWin[k] = { d.u.Memory.Start, len, true };
+                if (pa == dpBases[k]) {
+                    if (pageLen >= dpMins[k] && !dpWin[k].Found) {
+                        dpWin[k] = { d.u.Memory.Start, pageLen, true };
+                    }
                     ++extraMem;
                     matchedExtra = true;
                     break;
@@ -238,8 +251,10 @@ NTSTATUS PipelineMap(
             const LONGLONG dsiBases[4] = { kBaseVo0, kBaseTconLcd0, kBaseDsi0, kBaseDsi0Phy };
             const ULONG dsiMins[4]     = { kMinVo0,  kMinTconLcd0,  kMinDsi0,  kMinDsi0Phy };
             for (ULONG k = 0; k < 4u; ++k) {
-                if (pa == dsiBases[k] && len >= dsiMins[k] && !dsiWin[k].Found) {
-                    dsiWin[k] = { d.u.Memory.Start, len, true };
+                if (pa == dsiBases[k]) {
+                    if (pageLen >= dsiMins[k] && !dsiWin[k].Found) {
+                        dsiWin[k] = { d.u.Memory.Start, pageLen, true };
+                    }
                     ++extraMem;
                     matchedExtra = true;
                     break;

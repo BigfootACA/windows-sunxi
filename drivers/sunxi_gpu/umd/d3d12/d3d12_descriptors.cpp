@@ -264,6 +264,7 @@ VOID APIENTRY DdiCreateSrv(D3D12DDI_HDEVICE, CONST D3D12DDIARG_CREATE_SHADER_RES
     out->Res = static_cast<GpuUmdResource *>(pDesc->hDrvResource.pDrvPrivate);
     out->Format = pDesc->Format;
     out->Dim = static_cast<UINT32>(pDesc->ResourceDimension);
+    out->Swizzle = pDesc->Shader4ComponentMapping;
     auto clampU16 = [](UINT v) -> UINT16 {
         return (v == 0xFFFFFFFFu || v >= 0xFFFFu) ? static_cast<UINT16>(0xFFFFu) : static_cast<UINT16>(v);
     };
@@ -386,6 +387,8 @@ VOID APIENTRY DdiCreateUav(D3D12DDI_HDEVICE, CONST D3D12DDIARG_CREATE_UNORDERED_
                 elemStride = 4u;
             }
         }
+        out->CounterRes = static_cast<GpuUmdResource *>(pDesc->Buffer.hDrvCounterResource.pDrvPrivate);
+        out->CounterOffset = pDesc->Buffer.CounterOffsetInBytes;
         out->ByteOffset = pDesc->Buffer.FirstElement * elemStride;
         out->ByteSize = static_cast<UINT64>(pDesc->Buffer.NumElements) * elemStride;
     } else if (pDesc->ResourceDimension == D3D12DDI_RD_TEXTURE1D) {
@@ -506,6 +509,10 @@ HRESULT APIENTRY DdiCreateQueryHeap(
             qh->Values = static_cast<UINT64 *>(
                 HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(UINT64) * qh->Count));
             if (!qh->Values) return E_OUTOFMEMORY;
+            if (qh->Type == D3D12DDI_QUERY_HEAP_TYPE_OCCLUSION || qh->Type == D3D12DDI_QUERY_HEAP_TYPE_SO_STATISTICS) {
+                qh->Queries = static_cast<void **>(HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(void *) * qh->Count));
+                if (!qh->Queries) return E_OUTOFMEMORY;
+            }
         }
     }
     return S_OK;
@@ -515,6 +522,12 @@ VOID APIENTRY DdiDestroyQueryHeap(D3D12DDI_HDEVICE, D3D12DDI_HQUERYHEAP hQh)
 {
     auto *qh = static_cast<GpuUmdQueryHeap *>(hQh.pDrvPrivate);
     if (!qh) return;
+    if (qh->Queries) {
+        for (UINT i = 0u; i < qh->Count; ++i) {
+            if (qh->Queries[i]) qh->Device->PvrBridge.QueryDestroy(qh->Device->PvrCtx, qh->Queries[i]);
+        }
+        HeapFree(GetProcessHeap(), 0, qh->Queries);
+    }
     if (qh->Values) HeapFree(GetProcessHeap(), 0, qh->Values);
     if (qh->PipeStats) HeapFree(GetProcessHeap(), 0, qh->PipeStats);
     memset(qh, 0, sizeof(*qh));

@@ -152,7 +152,8 @@ extern ULONG g_SunxiGpuFwLogType;   /* Parameters\FwLogType: firmware trace log_
 extern ULONG g_SunxiGpuFwApmLatencyMs;   /* Parameters\FwApmLatencyMs: firmware active power management latency */
 extern ULONG g_SunxiGpuFwCachePolicy;    /* Parameters\FwCachePolicy: bit 0 firmware code, bit 1 firmware data cached (MIPS) */
 extern ULONG g_SunxiGpuFwCtxSwitch;      /* Parameters\FwCtxSwitch: 0=off, 1=default (GEOM|FRAG|CDM + FAST), or custom mask */
-extern ULONG g_SunxiGpuFwHcsDeadlineMs;  /* Parameters\FwHcsDeadlineMs: Hard Context Switch deadline ms (0=off) */
+extern ULONG g_SunxiGpuWaitBoost;        /* Parameters\WaitBoost: jobs the CPU waits for go before the process's other work (gpu_submit.cxx) */
+extern ULONG g_SunxiGpuFwHcsDeadlineMs;/* Parameters\FwHcsDeadlineMs: Hard Context Switch deadline ms (0=off) */
 extern ULONG g_SunxiGpuRuntimePm;        /* Parameters\GpuRuntimePm: 0=off, 1=PoFx F0/F1 + D3 power-gating (default 1) */
 extern ULONG g_SunxiGpuIdleSuspendMs;    /* Parameters\GpuIdleSuspendMs: idle ms before dropping PoFx active (default 2000) */
 extern ULONG g_SunxiGpuDvfsFloorKhz;     /* Parameters\GpuDvfsFloorKhz: governor floor while busy, 0 = none */

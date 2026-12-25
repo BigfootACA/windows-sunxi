@@ -53,7 +53,7 @@ static void runCase(FILE *out, bool warp, const char *spec)
                                 200, 200, 320, 240, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
     pump();
 
-    IDXGIAdapter *adapter = warp ? nullptr : findAdapter(L"Allwinner");
+    IDXGIAdapter *adapter = warp ? nullptr : findAdapter(L"PowerVR");
     DXGI_SWAP_CHAIN_DESC scd = {};
     scd.BufferCount = count;
     scd.BufferDesc.Width = 320;

@@ -24,6 +24,17 @@
 #include <string>
 #include <vector>
 
+/* The same tests for an emulated x64 process, which uses the ARM64X libraries. */
+#ifdef _WIN64
+#define ARCH_NAME "x64"
+#define REG_WOW(name) name
+#define VULKAN_DLL L"vulkan_powervr_mesa.dll"
+#else
+#define ARCH_NAME "32-bit x86 (WOW64)"
+#define REG_WOW(name) name L"Wow"
+#define VULKAN_DLL L"vulkan_powervr_mesa_x86.dll"
+#endif
+
 static int g_Pass = 0;
 static int g_Fail = 0;
 
@@ -85,8 +96,12 @@ static void Test_W0_Arch()
     char msg[256];
     std::snprintf(msg, sizeof(msg), "ptr=%zuB procMachine=0x%04x nativeMachine=0x%04x",
                   sizeof(void *), procMach, natMach);
+#ifdef _WIN64
+    Record(ok2 && procMach == 0 && natMach == 0xAA64, "W0_x64_ProcessArch", msg);
+#else
     Record(sizeof(void *) == 4 && ok2 && procMach == 0x014c && natMach == 0xAA64,
            "W0_WOW64_ProcessArch", msg);
+#endif
 }
 
 // ---------------------------------------------------------------------------
@@ -461,8 +476,8 @@ static void Test_W4_OpenGL()
 static void Test_W5_OpenCL()
 {
     std::wstring icdPath;
-    if (!ReadClassRegString(L"OpenCLDriverNameWow", icdPath)) {
-        Record(false, "W5_OpenCL_ICD_CDM", "OpenCLDriverNameWow registry value missing");
+    if (!ReadClassRegString(REG_WOW(L"OpenCLDriverName"), icdPath)) {
+        Record(false, "W5_OpenCL_ICD_CDM", "OpenCL driver name missing in the registry");
         return;
     }
     HMODULE mod = LoadLibraryW(icdPath.c_str());
@@ -549,15 +564,15 @@ static void Test_W5_OpenCL()
 static void Test_W6_Vulkan()
 {
     std::wstring jsonPath;
-    if (!ReadClassRegString(L"VulkanDriverNameWow", jsonPath)) {
-        Record(false, "W6_Vulkan_ICD_Enum", "VulkanDriverNameWow registry value missing");
+    if (!ReadClassRegString(REG_WOW(L"VulkanDriverName"), jsonPath)) {
+        Record(false, "W6_Vulkan_ICD_Enum", "Vulkan driver name missing in the registry");
         return;
     }
-    // Derive vulkan_powervr_mesa_x86.dll path next to json
+    // The library lies next to the json
     std::wstring dllPath = jsonPath;
     size_t pos = dllPath.find_last_of(L"\\/");
     if (pos != std::wstring::npos)
-        dllPath = dllPath.substr(0, pos + 1) + L"vulkan_powervr_mesa_x86.dll";
+        dllPath = dllPath.substr(0, pos + 1) + VULKAN_DLL;
 
     HMODULE mod = LoadLibraryW(dllPath.c_str());
     if (!mod) {
@@ -625,7 +640,7 @@ int main(int argc, char **argv)
 {
     const char *only = (argc > 1) ? argv[1] : nullptr;
     auto want = [&](const char *tag) { return !only || std::strcmp(only, tag) == 0; };
-    std::printf("=== sunxi_gpu 32-bit x86 (WOW64) Hardware Acceleration Suite ===\n");
+    std::printf("=== sunxi_gpu " ARCH_NAME " Hardware Acceleration Suite ===\n");
     std::fflush(stdout);
     if (want("W0")) Test_W0_Arch();
     if (want("W1")) Test_W1_D3D9();

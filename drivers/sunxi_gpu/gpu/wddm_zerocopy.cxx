@@ -357,6 +357,7 @@ struct ZcJob {
     UINT64 GpuDstToken;
     /* Not a present: GDI commands (WddmRenderKm) the worker runs on the CPU, in order. */
     struct GdiBatch *Gdi;
+    UINT64 GdiDst;           /* the surfaces they write: GdiTokenBit of each share token */
     /* Optional WDDM 2.7+/3.2 HwQueue 64-bit progress fence completion (#82). */
     VOID *HwqFenceCpuVa;
     UINT64 HwqFenceId;
@@ -491,13 +492,14 @@ VOID ZcWorker(PVOID)
                 bool same = false;
                 if (dst) {
                     ExAcquireFastMutex(&g_ShareLock);
-                    same = dst->GpuDstToken == j->GpuDstToken && dst->GpuDstMdl == dst->ApertureMdl &&
-                           dst->GpuDstOff == dst->ApertureMdlOffsetBytes;
+                    SIZE_T off = 0u;
+                    const PMDL mdl = ZcDstMdl(dst, &off);
+                    same = mdl && dst->GpuDstToken == j->GpuDstToken && dst->GpuDstMdl == mdl && dst->GpuDstOff == off;
                     ExReleaseFastMutex(&g_ShareLock);
                 }
                 if (same) {
                     SIZE_T vaBytes = 0u;
-                    UCHAR *va = dst->SegmentId
+                    UCHAR *va = (dst->SegmentId || dst->PteVa)
                         ? ResolveAllocPtr(a, dst, dst->SegmentId, static_cast<ULONGLONG>(dst->SegmentAddr.QuadPart), &vaBytes)
                         : nullptr;
                     const ULONG pitch = dst->Pitch ? dst->Pitch : dst->Width * 4u;
@@ -534,6 +536,15 @@ VOID ZcWorker(PVOID)
                 j->SrcPin = 0u;
             }
             const LARGE_INTEGER t2 = KeQueryPerformanceCounter(nullptr);
+            TraceLoggingWrite(SunxiTrace, "ZcJobDone",
+                TraceLoggingUInt32(dropped ? 0u : gdiJob ? 1u : j->GpuWrote ? 2u : 3u, "Kind"),
+                TraceLoggingUInt64(j->SrcToken, "Token"),
+                TraceLoggingUInt64(copied, "Copied"),
+                TraceLoggingBool(aperture, "Aperture"),
+                TraceLoggingInt64((startIt - j->BuiltAt) / 10, "SinceBuiltUs"),
+                TraceLoggingInt64(j->SubmittedAt ? (startIt - j->SubmittedAt) / 10 : -1, "SinceSubmitUs"),
+                TraceLoggingInt64(f.QuadPart ? (t1.QuadPart - t0.QuadPart) * 1000000 / f.QuadPart : 0, "WaitUs"),
+                TraceLoggingInt64(f.QuadPart ? (t2.QuadPart - t1.QuadPart) * 1000000 / f.QuadPart : 0, "CopyUs"));
             /* Lost frame: the producer goes back to publishing its surface. */
             if (j->SrcToken) ShareSetZcBlt(j->SrcToken, copied != 0u);
             if (f.QuadPart && !dropped && !gdiJob) {
@@ -628,9 +639,11 @@ bool ZcQueuePresent(Adapter *a, WddmAllocation *src, WddmAllocation *dst, const 
         z->LastDstRect = p->DstRect;
         /* The GPU drew into this very target, still on the pages it was offered with,
          * at the place this present puts the frame. */
-        if (z->GpuWrote && z->GpuDstId && dst->GpuDstToken &&
-            static_cast<ULONG>(dst->GpuDstToken) == z->GpuDstId && dst->GpuDstMdl == dst->ApertureMdl &&
-            dst->GpuDstOff == dst->ApertureMdlOffsetBytes && RectEq(p->DstRect, z->GpuDstRect) &&
+        SIZE_T dstOff = 0u;
+        const PMDL dstMdl = ZcDstMdl(dst, &dstOff);
+        if (z->GpuWrote && z->GpuDstId && dst->GpuDstToken && dstMdl &&
+            static_cast<ULONG>(dst->GpuDstToken) == z->GpuDstId && dst->GpuDstMdl == dstMdl &&
+            dst->GpuDstOff == dstOff && RectEq(p->DstRect, z->GpuDstRect) &&
             ZcGpuDstRectOk(p->SrcRect, p->DstRect, src, dst)) {
             gpuWrote = true;
             gpuTok = dst->GpuDstToken;
@@ -689,6 +702,7 @@ bool ZcQueuePresent(Adapter *a, WddmAllocation *src, WddmAllocation *dst, const 
         j.GpuWrote = gpuWrote;
         j.GpuDstToken = gpuTok;
         j.Gdi = nullptr;
+        j.GdiDst = 0ULL;
         j.HwqFenceCpuVa = nullptr;
         j.HwqFenceId = 0ULL;
         if (ZcAsync *z = ZcAsyncFind(src->ShareToken, false)) InterlockedIncrement(&z->Pending);
@@ -703,7 +717,7 @@ bool ZcQueuePresent(Adapter *a, WddmAllocation *src, WddmAllocation *dst, const 
 }
 
 /* A free deferred job carrying batch b (State 1, like a built present). PASSIVE_LEVEL. */
-bool ZcQueueGdi(Adapter *a, GdiBatch *b, ULONG *outJob)
+bool ZcQueueGdi(Adapter *a, GdiBatch *b, UINT64 dstBits, ULONG *outJob)
 {
     if (!ZcEnsureWorker()) return false;
     const ULONGLONG until = KeQueryInterruptTime() + 2000ull * 10000ull;   /* 2 s */
@@ -723,6 +737,7 @@ bool ZcQueueGdi(Adapter *a, GdiBatch *b, ULONG *outJob)
             j.State = 1;
             j.A = a;
             j.Gdi = b;
+            j.GdiDst = dstBits;
             j.BuiltAt = static_cast<LONGLONG>(KeQueryInterruptTime());
         }
         KeReleaseSpinLock(&g_ZcLock, irql);
@@ -821,6 +836,37 @@ VOID ZcWaitCopies(UINT64 token, ULONG timeoutMs)
         ExReleaseFastMutex(&g_ShareLock);
         if (pending <= 0 || KeQueryInterruptTime() >= until) return;
         KeClearEvent(&g_ZcDone);
+        LARGE_INTEGER t;
+        t.QuadPart = -10000LL;   /* 1 ms, then look again */
+        KeWaitForSingleObject(&g_ZcDone, Executive, KernelMode, FALSE, &t);
+    }
+}
+
+/* Until no GDI batch that writes the surface is on its way (or timeoutMs): GDI's drawing is recorded when its
+ * device context is flushed, but the worker runs it later, and a lock of the allocation does not wait for it.
+ * PASSIVE_LEVEL. */
+VOID ZcWaitGdi(UINT64 token, ULONG timeoutMs)
+{
+    const UINT64 bit = GdiTokenBit(token);
+    if (!bit || InterlockedCompareExchange(&g_ZcInit, 0, 0) != 2) return;
+    const ULONGLONG from = KeQueryInterruptTime(), until = from + static_cast<ULONGLONG>(timeoutMs) * 10000ull;
+    bool waited = false;
+    for (;;) {
+        bool pending = false;
+        KeClearEvent(&g_ZcDone);
+        KIRQL irql;
+        KeAcquireSpinLock(&g_ZcLock, &irql);
+        for (ULONG i = 0; i < kZcJobs && !pending; ++i) pending = g_ZcJobs[i].State != 0 && (g_ZcJobs[i].GdiDst & bit) != 0;
+        KeReleaseSpinLock(&g_ZcLock, irql);
+        const ULONGLONG now = KeQueryInterruptTime();
+        if (!pending || now >= until) {
+            if (waited) {
+                TraceLoggingWrite(SunxiTrace, "GdiWait", TraceLoggingUInt64(token, "Token"),
+                    TraceLoggingInt64(static_cast<LONGLONG>(now - from) / 10, "WaitUs"), TraceLoggingBool(pending, "TimedOut"));
+            }
+            return;
+        }
+        waited = true;
         LARGE_INTEGER t;
         t.QuadPart = -10000LL;   /* 1 ms, then look again */
         KeWaitForSingleObject(&g_ZcDone, Executive, KernelMode, FALSE, &t);

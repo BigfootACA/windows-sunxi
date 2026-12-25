@@ -88,7 +88,7 @@ NTSTATUS APIENTRY WddmQueryAdapterInfo(HANDLE hAdapter, const DXGKARG_QUERYADAPT
          * through DxgkDdiRenderKm (run on the CPU by the deferred-job worker, in
          * submission order) and windowed presents go to DWM's redirection surface.
          * Needs a cache-coherent aperture segment (the GDI surfaces live there). */
-        g_GdiAccelActive = (!GpuMmuActive() && g_SunxiGdiAccel &&
+        g_GdiAccelActive = (g_SunxiGdiAccel != 0u &&
                             (g_SunxiApertureCached || (a->Gpu.PowerLeaseHeld && a->Gpu.Lease.CacheCoherent))) ? 1 : 0;
         if (g_GdiAccelActive) {
             caps->PresentationCaps.DriverSupportsCddDwmInterop = 0u;

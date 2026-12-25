@@ -39,6 +39,10 @@ HRESULT MakeResidentSync(GpuUmdDevice *dev, const D3DKMT_HANDLE *handles, UINT c
                          D3DDDI_MAKERESIDENT_FLAGS flags);
 void RegisterVidMmResource(GpuUmdDevice *dev, GpuUmdResource *r);
 void UnregisterVidMmResource(GpuUmdDevice *dev, GpuUmdResource *r);
+UINT32 MemoryKind(const GpuUmdResource *r);
+SunxiD12BufView BufferRange(const GpuUmdResource *r, UINT64 offset, UINT64 bytes);
+SunxiD12BufView BufferAt(GpuUmdDevice *dev, D3D12DDI_GPU_VIRTUAL_ADDRESS va, UINT64 bytes);
+SunxiD12Tex TextureOf(const GpuUmdResource *r);
 bool ResolveGpuVa(GpuUmdDevice *dev, D3D12DDI_GPU_VIRTUAL_ADDRESS va,
                   void **outCpu, UINT64 *outAvailBytes);
 void FreeVidMmResource(GpuUmdResource *r);
@@ -47,6 +51,12 @@ HRESULT AllocVidMmResource(GpuUmdDevice *dev, UINT64 bytes, UINT width, UINT hei
                            HANDLE hRtResource, UINT32 heapFlags,
                            GpuUmdResource *out);
 HRESULT SubmitVirtualMarker(GpuUmdCommandQueue *q, UINT opCount);
+void RunCommandLists(GpuUmdCommandQueue *q, UINT count, CONST D3D12DDI_HCOMMANDLIST *lists, bool marker);
+bool ReleaseOps(GpuUmdCommandList *cl);
+bool DeferCommandLists(GpuUmdCommandQueue *q, UINT count, CONST D3D12DDI_HCOMMANDLIST *lists);
+bool QueueBusy(GpuUmdCommandQueue *q);
+void SettleQueue(GpuUmdCommandQueue *q);
+void DestroyQueueWorker(GpuUmdCommandQueue *q);
 void ReleaseQueue(GpuUmdCommandQueue *q);
 GpuTileMeta CalcResourceTileMetaRaw(
     D3D12DDI_RESOURCE_TYPE type, DXGI_FORMAT fmt, UINT64 width, UINT height,
@@ -210,6 +220,7 @@ D3DKMT_HANDLE APIENTRY DdiCheckResAllocHandle(D3D12DDI_HDEVICE, D3D12DDI_HRESOUR
 
 /* ---------- d3d12_cmdlist.cpp ---------- */
 GpuUmdRecordedOp *AllocRecordedOp(GpuUmdCommandList *cl);
+void SnapshotGraphics(GpuUmdRecordedOp *op, const GpuUmdCommandList *cl);
 VOID APIENTRY ClBuildRtAs0054(D3D12DDI_HCOMMANDLIST, CONST D3D12DDIARG_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_0054 *);
 VOID APIENTRY ClEmitRtPostbuildInfo0054(D3D12DDI_HCOMMANDLIST, CONST D3D12DDIARG_EMIT_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_0054 *);
 VOID APIENTRY ClCopyRtAs0054(D3D12DDI_HCOMMANDLIST, CONST D3D12DDIARG_COPY_RAYTRACING_ACCELERATION_STRUCTURE_0054 *);
@@ -284,17 +295,15 @@ VOID APIENTRY ClInitializeMetaCommand(D3D12DDI_HCOMMANDLIST, D3D12DDI_HMETACOMMA
 VOID APIENTRY ClExecuteMetaCommand(D3D12DDI_HCOMMANDLIST, D3D12DDI_HMETACOMMAND_0052, CONST void *, SIZE_T);
 
 /* ---------- d3d12_queue_exec.cpp ---------- */
-void ExecuteDispatchOp(
-    GpuUmdDevice *dev, const GpuUmdRecordedOp &op, UINT32 dispatchFlags = 0u,
-    void *indirectCpuPtr = nullptr, UINT64 indirectSizeBytes = 0ULL, UINT32 indirectOffset = 0u);
-void ExecuteDrawOp(
-    GpuUmdDevice *dev, const GpuUmdRecordedOp &op,
-    UINT32 drawFlags, const FLOAT *clearColor, FLOAT clearDepth, UINT32 clearStencil);
-bool IsIntegerDxgiFormat(DXGI_FORMAT fmt);
-void CpuClearRtvResource(GpuUmdResource *dst, const FLOAT color[4],
-                         UINT mipSlice = 0u, UINT arraySlice = 0u);
-void CpuClearUavResource(const GpuUmdRecordedOp &op);
-bool DrawTargetsMatch(const GpuUmdRecordedOp &a, const GpuUmdRecordedOp &b);
+void ClearEmptyTiles(GpuUmdDevice *dev);
+void ExecuteDispatchOp(GpuUmdDevice *dev, const GpuUmdRecordedOp &op, const SunxiD12BufView *indirect);
+void ExecuteDrawOp(GpuUmdDevice *dev, const GpuUmdRecordedOp &op);
+void ExecuteIndirectOp(GpuUmdDevice *dev, const GpuUmdRecordedOp &op);
+void ExecuteClearOp(GpuUmdDevice *dev, const GpuUmdRecordedOp &op);
+void ExecuteCopyBufferOp(GpuUmdDevice *dev, const GpuUmdRecordedOp &op);
+void ExecuteResolveOp(GpuUmdDevice *dev, const GpuUmdRecordedOp &op);
+bool ReadBuffer(GpuUmdDevice *dev, const GpuUmdResource *r, UINT64 offset, void *out, UINT bytes);
+bool WriteBuffer(GpuUmdDevice *dev, const SunxiD12BufView &dst, const void *data, UINT bytes);
 
 /* ---------- d3d12_queue_ddi.cpp ---------- */
 VOID APIENTRY CqExecuteCommandLists(D3D12DDI_HCOMMANDQUEUE hQueue, UINT count, CONST D3D12DDI_HCOMMANDLIST *pCmdLists);
@@ -303,9 +312,9 @@ VOID APIENTRY CqWaitForFence(D3D12DDI_HCOMMANDQUEUE hQueue, D3D12DDIARG_FENCE_OP
 
 /* ---------- d3d12_queue_tiles.cpp ---------- */
 bool TryExecuteAsyncQueueFastPath(
-    GpuUmdCommandQueue *q, UINT count, CONST D3D12DDI_HCOMMANDLIST *pCmdLists, bool gpuResidentPipeline);
+    GpuUmdCommandQueue *q, UINT count, CONST D3D12DDI_HCOMMANDLIST *pCmdLists, bool marker);
 void ExecuteCopyTilesOp(GpuUmdDevice *dev, const GpuUmdRecordedOp &op);
-void ExecuteCopyTex2DOp(GpuUmdDevice *dev, const GpuUmdRecordedOp &op, bool &didBridgeWork);
+void ExecuteCopyTex2DOp(GpuUmdDevice *dev, const GpuUmdRecordedOp &op);
 VOID APIENTRY CqUpdateTileMappings(
     D3D12DDI_HCOMMANDQUEUE hQueue, D3D12DDI_HRESOURCE hRes, UINT numRegions,
     const D3D12DDI_TILED_RESOURCE_COORDINATE *pRegionStartCoords,
@@ -337,6 +346,8 @@ VOID APIENTRY ClEncodeFrame0082(D3D12DDI_HCOMMANDLIST hCl, D3D12DDI_HVIDEOENCODE
 /* ---------- d3d12_video_dec.cpp ---------- */
 void FreeVideoDecodePayload(GpuUmdVideoDecodePayload *p);
 void ExecuteVideoDecodeOp(GpuUmdDevice *dev, const GpuUmdRecordedOp &op);
+void ExecuteVideoProcessOp(GpuUmdDevice *dev, const GpuUmdRecordedOp &op);
+bool IsVideoProcessSupported(DXGI_FORMAT inFmt, DXGI_COLOR_SPACE_TYPE inCs, DXGI_FORMAT outFmt, DXGI_COLOR_SPACE_TYPE outCs);
 HRESULT APIENTRY DdiVideoGetCaps(D3D12DDI_HDEVICE hDev, CONST D3D12DDIARG_VIDEO_GETCAPS_0020 *pArgs);
 SIZE_T APIENTRY DdiCalcVideoDecoderSize(D3D12DDI_HDEVICE, CONST D3D12DDIARG_CREATE_VIDEO_DECODER_0032 *);
 HRESULT APIENTRY DdiCreateVideoDecoder(D3D12DDI_HDEVICE hDev, CONST D3D12DDIARG_CREATE_VIDEO_DECODER_0032 *pArgs, D3D12DDI_HVIDEODECODER_0020 hDec);

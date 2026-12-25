@@ -11,12 +11,33 @@
 #include <dxgi1_6.h>
 #include <d3dcompiler.h>
 #include <DirectML.h>
+#ifdef __MINGW32__ /* its __uuidof does not read the identifiers in DirectML.h */
+__CRT_UUID_DECL(IDMLDevice, 0x6dbd6437, 0x96fd, 0x423f, 0xa9, 0x8c, 0xae, 0x5e, 0x7c, 0x2a, 0x57, 0x3f)
+__CRT_UUID_DECL(IDMLOperator, 0x26caae7a, 0x3081, 0x4633, 0x95, 0x81, 0x22, 0x6f, 0xbe, 0x57, 0x69, 0x5d)
+__CRT_UUID_DECL(IDMLCompiledOperator, 0x6b15e56a, 0xbf5c, 0x4902, 0x92, 0xd8, 0xda, 0x3a, 0x65, 0x0a, 0xfe, 0xa4)
+__CRT_UUID_DECL(IDMLOperatorInitializer, 0x427c1113, 0x435c, 0x469c, 0x86, 0x76, 0x4d, 0x5d, 0xd0, 0x72, 0xf8, 0x13)
+__CRT_UUID_DECL(IDMLBindingTable, 0x29c687dc, 0xde74, 0x4e3b, 0xab, 0x00, 0x11, 0x68, 0xf2, 0xfc, 0x3c, 0xfc)
+__CRT_UUID_DECL(IDMLCommandRecorder, 0xe6857a76, 0x2e3e, 0x4fdd, 0xbf, 0xf4, 0x5d, 0x2b, 0xa1, 0x0f, 0xb4, 0x53)
+#endif
 #include <cstdio>
 #include <cstdlib>
 #include <cstdint>
 #include <cstring>
 #include <cmath>
 #include <vector>
+
+/* GetBindingProperties returns a structure by value: MSVC passes its address as the second argument, mingw on ARM64 in x8. */
+static DML_BINDING_PROPERTIES BindingProps(IDMLDispatchable *d)
+{
+#ifdef __MINGW32__
+    DML_BINDING_PROPERTIES p = {};
+    using Fn = void *(STDMETHODCALLTYPE *)(IDMLDispatchable *, DML_BINDING_PROPERTIES *);
+    (*reinterpret_cast<Fn **>(d))[8](d, &p); /* after IUnknown 3, IDMLObject 4, IDMLDeviceChild 1 */
+    return p;
+#else
+    return d->GetBindingProperties();
+#endif
+}
 
 #pragma comment(lib, "d3d12.lib")
 #pragma comment(lib, "dxgi.lib")
@@ -226,8 +247,8 @@ int main()
         dml->CreateOperatorInitializer(1, &comp, IID_PPV_ARGS(&init));
         dml->CreateCommandRecorder(IID_PPV_ARGS(&rec));
 
-        DML_BINDING_PROPERTIES initProps = init->GetBindingProperties();
-        DML_BINDING_PROPERTIES execProps = comp->GetBindingProperties();
+        DML_BINDING_PROPERTIES initProps = BindingProps(init);
+        DML_BINDING_PROPERTIES execProps = BindingProps(comp);
         UINT descCount = std::max(initProps.RequiredDescriptorCount, execProps.RequiredDescriptorCount);
         if (descCount < 16) descCount = 16;
 

@@ -47,8 +47,19 @@ static volatile LONG g_EngIovaLog;
 /* The page revoked foreign mappings point at (one zeroed page, kept until unload). */
 PMDL g_ForeignDummy;
 
+/*
+ * Finds the IOMMU driver once. At boot this driver may ask before the IOMMU
+ * device has started: a miss is tried again, once a second at most, for the
+ * first kIommuLookupTries misses, and only then taken as "none".
+ */
+static const LONG kIommuLookupTries = 120;
+
 static void IommuLookup()
 {
+    static volatile LONG misses;
+    static volatile LONG64 nextTry;
+    if (InterlockedCompareExchange(&g_IommuState, 2, 2) == 2) return;
+    if (static_cast<LONG64>(KeQueryInterruptTime()) < ReadAcquire64(&nextTry)) return;
     if (InterlockedCompareExchange(&g_IommuState, 1, 0) != 0) return;
     PWSTR list = nullptr;
     NTSTATUS st = IoGetDeviceInterfaces(&GUID_SUNXI_IOMMU_INTERFACE, nullptr, 0, &list);
@@ -84,15 +95,35 @@ static void IommuLookup()
             if (NT_SUCCESS(st) && iface.MapPages && iface.Unmap) {
                 g_Iommu = iface;
                 g_IommuFile = file;
+                /*
+                 * An earlier load of this driver may have left the display
+                 * engine translating (up to 1.0.0.671 a device restart did):
+                 * this image starts with physical scan-out addresses, which
+                 * would then all fault. Start from bypass.
+                 */
+                if (iface.SetTranslation) {
+                    const NTSTATUS bst = iface.SetTranslation(iface.Header.Context, SUNXI_IOMMU_MASTER_DE0, FALSE);
+                    if (!NT_SUCCESS(bst)) {
+                        SunxiGpuLog("SUNXI_GPU: display engine bypass at start refused (0x%08lx)\n",
+                                    static_cast<ULONG>(bst));
+                    }
+                }
             } else {
                 ObDereferenceObject(file);
             }
         }
     }
     if (list) ExFreePool(list);
-    SunxiGpuLog("SUNXI_GPU: BoCreate: IOMMU for scattered contiguous BOs: %s (0x%08lx)\n",
-                g_Iommu.MapPages ? "found" : "none", static_cast<ULONG>(st));
-    InterlockedExchange(&g_IommuState, 2);
+    const bool found = g_Iommu.MapPages != nullptr;
+    const LONG miss = found ? 0 : InterlockedIncrement(&misses);
+    const bool done = found || miss >= kIommuLookupTries;
+    if (done || miss == 1) {
+        SunxiGpuLog("SUNXI_GPU: IOMMU lookup: %s (0x%08lx, %ld misses)\n",
+                    found ? "found" : (done ? "none" : "not there yet"), static_cast<ULONG>(st),
+                    found ? ReadAcquire(&misses) : miss);
+    }
+    if (!done) WriteRelease64(&nextTry, static_cast<LONG64>(KeQueryInterruptTime()) + 10000000LL);
+    InterlockedExchange(&g_IommuState, done ? 2 : 0);
 }
 
 static bool IommuReaches(const PFN_NUMBER *pfns, ULONG pages)
@@ -290,6 +321,14 @@ NTSTATUS SunxiGpuIommuDisplayTranslate(const ULONGLONG (*ranges)[2], ULONG count
     SunxiGpuLog("SUNXI_GPU: display engine scan-out through the IOMMU: %s (0x%08lx)\n",
                 NT_SUCCESS(st) ? "on" : "refused", static_cast<ULONG>(st));
     return st;
+}
+
+/* Driver unload: the next image assumes bypass (g_DeTranslating starts at 0). */
+VOID SunxiGpuIommuDisplayRelease()
+{
+    if (!InterlockedExchange(&g_DeTranslating, 0) || !g_Iommu.SetTranslation) return;
+    const NTSTATUS st = g_Iommu.SetTranslation(g_Iommu.Header.Context, SUNXI_IOMMU_MASTER_DE0, FALSE);
+    SunxiGpuLog("SUNXI_GPU: display engine scan-out through the IOMMU: off (0x%08lx)\n", static_cast<ULONG>(st));
 }
 
 bool SunxiGpuDisplayTranslating()
@@ -554,10 +593,19 @@ NTSTATUS SunxiGpuBoPinEngine(
         return STATUS_SUCCESS;
     }
 
-    /* Foreign pages (DXGKRNL's) can be retargeted under a mapping: never handed to an engine. */
-    if (bo->Foreign || (bo->AliasOf && mgr->Bos[bo->AliasOf - 1u].Foreign)) return STATUS_INVALID_DEVICE_REQUEST;
-    /* Not reachable this way: what SunxiGpuBoPinContiguous answers for a BO that is not contiguous. */
-    if (!iommu) return STATUS_INVALID_DEVICE_REQUEST;
+    /*
+     * Foreign pages (DXGKRNL's) can be retargeted under a mapping: never handed to an engine.
+     * Without the IOMMU: what SunxiGpuBoPinContiguous answers for a BO that is not contiguous.
+     */
+    const bool foreign = bo->Foreign || (bo->AliasOf && mgr->Bos[bo->AliasOf - 1u].Foreign);
+    if (foreign || !iommu) {
+        static volatile LONG refused;
+        if (InterlockedIncrement(&refused) <= 16)
+            SunxiGpuLog("SUNXI_GPU: BO %lu (%lu KiB, flags 0x%lx) not reachable by an engine: %s\n", handle,
+                        static_cast<ULONG>(bo->SizeBytes / 1024u), static_cast<ULONG>(bo->Flags),
+                        foreign ? "DXGKRNL's pages" : "scattered, no IOMMU");
+        return STATUS_INVALID_DEVICE_REQUEST;
+    }
 
     if (bo->EngIovaPages == 0u) {
         const ULONG pages = static_cast<ULONG>(bo->SizeBytes >> PAGE_SHIFT);
@@ -785,5 +833,7 @@ VOID SunxiGpuBoUnpin(SUNXI_GPU_MEM_MGR *mgr, ULONG handle)
     if (!mgr || !mgr->Initialized || !handle) return;
     MemGuard guard(mgr);
     SUNXI_GPU_BO *bo = FindBoLocked(mgr, handle);
-    if (bo && bo->AccelPins != 0u) --bo->AccelPins;
+    if (!bo || bo->AccelPins == 0u || --bo->AccelPins != 0u || !bo->DestroyPending) return;
+    bo->DestroyPending = false;
+    ReleaseBoLocked(mgr, bo);
 }

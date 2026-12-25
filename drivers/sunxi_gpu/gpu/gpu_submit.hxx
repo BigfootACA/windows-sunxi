@@ -100,6 +100,7 @@ struct SUNXI_GPU_FW_QUEUE {
     SUNXI_GPU_FW_MEM CccbRing;  /* 16 KiB CCCB buffer */
     SUNXI_GPU_FW_MEM CtxState;  /* Suspend state buffer */
     PVR_CCCB_WRITER Writer;
+    ULONG Prio;                 /* the priority the firmware has, or will have after the queued commands */
 };
 
 struct SUNXI_GPU_FW_CTX_OBJ {
@@ -120,6 +121,11 @@ struct SUNXI_GPU_FW_CTX_OBJ {
     ULONG LastHitReset;         /* SUNXI_GPU_SUBMIT_MGR::ResetGen of the last such reset */
     ULONGLONG LastHitTime;      /* KeQueryInterruptTime() of the last such reset */
     bool Faulty;                /* banned: every further submit fails (the process sees DEVICE_LOST) */
+    /* Wait boost (g_SunxiGpuWaitBoost, WaitBoostPriority). */
+    ULONGLONG LastFence;        /* its newest job */
+    bool LastBehind;            /* unrelated jobs of the process were in flight when that was submitted */
+    ULONG BoostHits;            /* times in a row the CPU was held up by such a job */
+    ULONGLONG BoostTime;        /* KeQueryInterruptTime() of the last one */
 };
 
 struct SUNXI_GPU_SUBMIT_MGR {
@@ -127,6 +133,7 @@ struct SUNXI_GPU_SUBMIT_MGR {
     KMUTEX Lock;
     KMUTEX MmuFlushLock;        /* expej serialize-mmu-flush.patch */
     volatile LONG PendingMmuFlushFlags;
+    volatile LONG MmuFlushInFlight;
     ULONG NextFreeListHandle;
     ULONG NextHwrtHandle;
     ULONG NextJobRef;
@@ -138,6 +145,12 @@ struct SUNXI_GPU_SUBMIT_MGR {
 
     /* Shared 4 KiB uncached UFO page in FW heap (per-job one-shot sync checkpoints) */
     SUNXI_GPU_FW_MEM FencePage;
+    /* Read-only userspace-mapped fence progress page (non-paged locked section view) */
+    HANDLE UserFenceSection;
+    PVOID UserFenceSectionObj;
+    PVOID UserFenceSysVa;
+    PMDL UserFenceMdl;
+    SUNXI_GPU_USER_FENCE_PAGE *UserFencePage;
     ULONGLONG FenceSlotSeq[kSunxiGpuFenceSlotCount];
     ULONG FenceSlotCtx[kSunxiGpuFenceSlotCount]; /* ctx handle that owns the job of each slot */
     ULONG FenceSlotHwrt[kSunxiGpuFenceSlotCount]; /* HWRT handle the job of each slot renders with (0 = none) */
@@ -146,6 +159,7 @@ struct SUNXI_GPU_SUBMIT_MGR {
      * is charged to that process. */
     LONGLONG FenceSlotSubmitAt[kSunxiGpuFenceSlotCount];   /* KeQueryPerformanceCounter ticks */
     HANDLE FenceSlotPid[kSunxiGpuFenceSlotCount];
+    volatile LONG64 FenceSlotWaited[kSunxiGpuFenceSlotCount];   /* the job of the slot that last held up a CPU thread */
     KSPIN_LOCK ShareLock;
     LONGLONG ShareLastDone, ShareWindowStart;
     struct { HANDLE Pid; ULONG Jobs; LONGLONG Busy; } Share[8];
@@ -309,6 +323,8 @@ VOID SunxiGpuSubmitWaitFence(
  * reset is starting: they must leave the escape). IRQL <= DISPATCH_LEVEL.
  */
 VOID SunxiGpuSubmitWakeFenceWaiters(SUNXI_GPU_BACKEND *gpu, bool all);
+NTSTATUS SunxiGpuSubmitMapUserFencePage(SUNXI_GPU_BACKEND *gpu, ULONGLONG *outUserVa, ULONG *outBytes);
+VOID SunxiGpuSubmitFreeUserFencePage(SUNXI_GPU_SUBMIT_MGR *mgr);
 VOID SunxiGpuSubmitDumpDiag(SUNXI_GPU_BACKEND *gpu, const char *reason);
 
 /*

@@ -45,6 +45,27 @@ static SIZE_T APIENTRY AdpCalcPrivateDeviceSize(D3D12DDI_HADAPTER, CONST D3D12DD
     return sizeof(GpuUmdDevice);
 }
 
+static void DestroyDeviceParts(GpuUmdDevice *dev)
+{
+    if (dev->PvrCtx && dev->PvrBridge.DestroyContext) {
+        dev->PvrBridge.DestroyContext(dev->PvrCtx);
+        dev->PvrCtx = nullptr;
+    }
+    if (dev->PvrBridge.Module) {
+        FreeLibrary(dev->PvrBridge.Module);
+        memset(&dev->PvrBridge, 0, sizeof(dev->PvrBridge));
+    }
+    if (dev->Paging.hPagingQueue) {
+        D3DDDI_DESTROYPAGINGQUEUE d = {};
+        d.hPagingQueue = dev->Paging.hPagingQueue;
+        dev->KTCallbacks.pfnDestroyPagingQueueCb(dev->hRTDevice.handle, &d);
+        dev->Paging.hPagingQueue = 0u;
+    }
+    free(dev->Bindings);
+    dev->Bindings = nullptr;
+    DeleteCriticalSection(&dev->ExecLock);
+}
+
 static HRESULT APIENTRY AdpCreateDevice(D3D12DDI_HADAPTER hAdp, CONST D3D12DDIARG_CREATEDEVICE_0003 *pArgs)
 {
     if (!pArgs || !pArgs->hDrvDevice.pDrvPrivate) return E_INVALIDARG;
@@ -73,11 +94,15 @@ static HRESULT APIENTRY AdpCreateDevice(D3D12DDI_HADAPTER hAdp, CONST D3D12DDIAR
     dev->Paging.Priority = D3DDDI_PAGINGQUEUE_PRIORITY_NORMAL;
     HRESULT hr = cb.pfnCreatePagingQueueCb(dev->hRTDevice.handle, &dev->Paging);
     if (SUCCEEDED(hr) && LoadPvrBridge(dev->PvrBridge)) {
-        int brc = dev->PvrBridge.CreateContext(&dev->PvrCtx);
+        const int brc = dev->PvrBridge.CreateContext(&dev->PvrCtx);
         TraceFmt(L"sunxi_gpu_d3d12: PowerVR bridge CreateContext rc=%d ctx=%p", brc, dev->PvrCtx);
     }
     TraceFmt(L"sunxi_gpu_d3d12: AdpCreateDevice if=0x%x ver=0x%x flags=0x%x CreatePagingQueue hr=0x%08lx hPq=0x%x",
              pArgs->Interface, pArgs->Version, static_cast<UINT>(pArgs->Flags), hr, dev->Paging.hPagingQueue);
+    if (FAILED(hr) || !dev->PvrCtx) {   // nothing would be drawn: let the application take another adapter
+        DestroyDeviceParts(dev);
+        return FAILED(hr) ? hr : DXGI_ERROR_UNSUPPORTED;
+    }
     return hr;
 }
 
@@ -86,23 +111,7 @@ static VOID APIENTRY AdpDestroyDevice(D3D12DDI_HDEVICE hDev)
     auto *dev = static_cast<GpuUmdDevice *>(hDev.pDrvPrivate);
     TraceFmt(L"sunxi_gpu_d3d12: AdpDestroyDevice dev=%p hPq=0x%x pvr=%p",
              dev, dev ? dev->Paging.hPagingQueue : 0u, dev ? dev->PvrCtx : nullptr);
-    if (dev) {
-        if (dev->PvrCtx && dev->PvrBridge.DestroyContext) {
-            dev->PvrBridge.DestroyContext(dev->PvrCtx);
-            dev->PvrCtx = nullptr;
-        }
-        if (dev->PvrBridge.Module) {
-            FreeLibrary(dev->PvrBridge.Module);
-            memset(&dev->PvrBridge, 0, sizeof(dev->PvrBridge));
-        }
-        if (dev->Paging.hPagingQueue) {
-            D3DDDI_DESTROYPAGINGQUEUE d = {};
-            d.hPagingQueue = dev->Paging.hPagingQueue;
-            dev->KTCallbacks.pfnDestroyPagingQueueCb(dev->hRTDevice.handle, &d);
-            dev->Paging.hPagingQueue = 0u;
-        }
-        DeleteCriticalSection(&dev->ExecLock);
-    }
+    if (dev) DestroyDeviceParts(dev);
 }
 
 static HRESULT APIENTRY AdpCloseAdapter(D3D12DDI_HADAPTER hAdp)

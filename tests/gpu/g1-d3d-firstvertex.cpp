@@ -36,8 +36,8 @@ static IDXGIAdapter *findAdapter(const wchar_t *needle)
 int main(int argc, char **argv)
 {
     const bool warp = argc > 1 && !std::strcmp(argv[1], "warp");
-    IDXGIAdapter *adapter = warp ? nullptr : findAdapter(L"Allwinner");
-    if (!warp && !adapter) { std::printf("FAIL no Allwinner adapter\n"); return 1; }
+    IDXGIAdapter *adapter = warp ? nullptr : findAdapter(L"PowerVR");
+    if (!warp && !adapter) { std::printf("FAIL no PowerVR adapter\n"); return 1; }
     const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0};
     ID3D11Device *dev = nullptr;
     ID3D11DeviceContext *ctx = nullptr;

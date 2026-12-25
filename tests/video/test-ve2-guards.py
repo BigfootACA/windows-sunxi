@@ -51,7 +51,7 @@ typedef struct { ENC_BUF Bufs[EncBufCount]; unsigned char GuardPage[PAGE_SIZE]; 
 """
 code += section(mem_source, "BOOLEAN EncGuardsIntact(", "/* Only completed, unmapped")
 code += r"""
-static int run(ULONG w, ULONG h, BOOLEAN hevc) {
+static int run(ULONG w, ULONG h, BOOLEAN hevc, BOOLEAN split) {
     VE_ENC_DEVICE device={0}, *d=&device;
     memset(d->GuardPage,ENC_GUARD_FILL,PAGE_SIZE);
     struct dims {ULONG Width,Height;} dims={w,h}, *in=&dims;
@@ -59,11 +59,18 @@ static int run(ULONG w, ULONG h, BOOLEAN hevc) {
     const ULONG stride=Align(w,16), rows=Align(h,16);
     const ULONG recY=SUNXI_VE_AVC_REC_Y_BYTES(stride,rows);
     const ULONG recUv=SUNXI_VE_AVC_REC_C_BYTES(stride,rows);
+    const ULONG recBytes=split?recY:recY+recUv;
     const ULONG sideBytes=SUNXI_VE_AVC_SIDE_BYTES(stride,rows);
 """
 code += section(pic_source, "ENC_ACTIVE_GUARD guards[]", "VE_ENC_RATE *rate = file")
 code += r"""
-    assert(guardCount==(hevc?11u:7u));
+    const ULONG own=hevc?11u:7u;
+    assert(guardCount==own+(split?2u:0u));
+    if (split) {
+        assert(guards[own].Slot==EncRecUv && guards[own+1].Slot==EncRefUv);
+        assert(guards[own].Offset==recUv && guards[own+1].Offset==recUv);
+    }
+    assert(guards[0].Offset==(split?recY:recY+recUv) && guards[1].Offset==guards[0].Offset);
     assert(guards[6].Slot==(hevc?EncHevc0:EncAvcMvInfo));
     if (!hevc) assert(guards[6].Offset==((w+63)/64)*4*((h+15)/16)*8);
     for (ULONG i=0;i<guardCount;i++) {
@@ -108,10 +115,12 @@ code += r"""
 }
 int main(void) {
     for(int h=0;h<=1;h++) {
-        assert(!run(320,240,h));
-        assert(!run(768,432,h));
+        assert(!run(320,240,h,FALSE));
+        assert(!run(768,432,h,FALSE));
+        assert(!run(768,432,h,TRUE));
+        assert(!run(3840,2160,h,TRUE));
     }
-    puts("PASS active and allocation guards for AVC and HEVC, normal and deep scans");
+    puts("PASS active and allocation guards for AVC and HEVC, one or two planes, normal and deep scans");
 }
 """
 with tempfile.TemporaryDirectory() as tmp:

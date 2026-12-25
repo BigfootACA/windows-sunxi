@@ -134,6 +134,12 @@ static void TestDsiCalcAndPackets(void)
     assert(DsiCalcDispll(26000000u, 74250000u, 4u, DSI_FMT_RGB888, DSI_MODE_VIDEO_SYNC_PULSE, &pll26));
     assert(pll26.vco_hz >= 1260000000u && pll26.vco_hz <= 2520000000u);
 
+    /* Low-VCO BSP match for Radxa Display 8HD (70 MHz 4-lane RGB888 on 26 MHz DCXO) */
+    DSI_DISPLL_CONFIG pll8hd;
+    assert(DsiCalcDispll(26000000u, 70000000u, 4u, DSI_FMT_RGB888, DSI_MODE_VIDEO_SYNC_PULSE, &pll8hd));
+    assert(pll8hd.n == 49u && pll8hd.m0 == 0u && pll8hd.m1 == 2u && pll8hd.m2 == 2u && pll8hd.m3 == 5u);
+    assert(pll8hd.vco_hz == 1274000000u);
+
     /* DSI timing params for 800x1280@60 panel */
     const DOD_TIMING panel = {
         70000000u, 800u, 40u, 20u, 40u, 1280u, 20u, 4u, 16u, 0u, 0u

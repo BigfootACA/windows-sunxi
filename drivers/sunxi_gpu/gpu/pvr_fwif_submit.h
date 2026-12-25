@@ -38,6 +38,7 @@ extern "C" {
 #define PVR_CCCB_CMD_FENCE                  (212u | PVR_CMD_MAGIC_SHIFTED)
 #define PVR_CCCB_CMD_UPDATE                 (213u | PVR_CMD_MAGIC_SHIFTED)
 #define PVR_CCCB_CMD_FENCE_PR               (215u | PVR_CMD_MAGIC_SHIFTED)
+#define PVR_CCCB_CMD_PRIORITY               (216u | PVR_CMD_MAGIC_SHIFTED)   /* int32_t: the context's priority from here on */
 #define PVR_CCCB_CMD_PADDING                (221u | PVR_CMD_MAGIC_SHIFTED)
 
 /* MMU cache invalidation flags (PVR_KCCB_CMD_MMUCACHE) */

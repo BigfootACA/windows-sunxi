@@ -57,8 +57,8 @@ int main(int argc, char **argv)
     const int rounds = argc > 2 ? std::atoi(argv[2]) : 64;
     const bool flushEach = argc > 3 && std::atoi(argv[3]) != 0;
     const bool prime = argc > 4 && std::atoi(argv[4]) != 0;   /* read each range before overwriting it */
-    IDXGIAdapter *adapter = warp ? nullptr : findAdapter(L"Allwinner");
-    if (!warp && !adapter) { std::printf("FAIL no Allwinner adapter\n"); return 1; }
+    IDXGIAdapter *adapter = warp ? nullptr : findAdapter(L"PowerVR");
+    if (!warp && !adapter) { std::printf("FAIL no PowerVR adapter\n"); return 1; }
     const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0};
     ID3D11Device *dev = nullptr;
     ID3D11DeviceContext *ctx = nullptr;

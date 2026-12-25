@@ -117,7 +117,7 @@ static HRESULT Activate(IClassFactory *factory, IMFTransform **transform, bool h
 {
     MFT_REGISTER_TYPE_INFO input{MFMediaType_Video,MFVideoFormat_NV12};
     MFT_REGISTER_TYPE_INFO output{MFMediaType_Video,jpeg ? MFVideoFormat_MJPG : hevc ? MFVideoFormat_HEVC : MFVideoFormat_H264};
-    constexpr wchar_t name[]=L"Sunxi VE2 H.264 Encoder";
+    constexpr wchar_t name[]=L"Allwinner VE2 H.264 Encoder";
     if (factory) TRY(MFTRegisterLocal(factory,MFT_CATEGORY_VIDEO_ENCODER,name,
                          MFT_ENUM_FLAG_ASYNCMFT | MFT_ENUM_FLAG_HARDWARE,1,&input,1,&output));
     IMFActivate **list=nullptr;
@@ -366,7 +366,7 @@ static HRESULT WriteMp4(int argc, char **args, bool hevc, bool cbr, FrameClock c
         MFT_REGISTER_TYPE_INFO in{MFMediaType_Video,MFVideoFormat_NV12};
         MFT_REGISTER_TYPE_INFO out{MFMediaType_Video,codec};
         TRY(MFTRegisterLocalByCLSID(CLSID_SunxiVeH264Encoder,MFT_CATEGORY_VIDEO_ENCODER,
-            L"Sunxi VE2 HEVC Encoder",MFT_ENUM_FLAG_ASYNCMFT | MFT_ENUM_FLAG_HARDWARE,1,&in,1,&out));
+            L"Allwinner VE2 HEVC Encoder",MFT_ENUM_FLAG_ASYNCMFT | MFT_ENUM_FLAG_HARDWARE,1,&in,1,&out));
     }
     struct Registration {
         bool active;
@@ -390,7 +390,7 @@ static HRESULT WriteMp4(int argc, char **args, bool hevc, bool cbr, FrameClock c
     TRY(output->SetGUID(MF_MT_SUBTYPE,codec));
     TRY(output->SetUINT32(MF_MT_MPEG2_PROFILE,hevc ? 1 : 77));
     TRY(output->SetUINT32(MF_MT_AVG_BITRATE,bps));
-    if (gop>1) TRY(output->SetUINT32(MF_MT_MAX_KEYFRAME_SPACING,gop));
+    TRY(output->SetUINT32(MF_MT_MAX_KEYFRAME_SPACING,gop));
     DWORD stream;
     TRY(writer->AddStream(output.Get(),&stream));
     ComPtr<IMFAttributes> parameters;
@@ -505,7 +505,7 @@ static HRESULT Run(IClassFactory *factory, int argc, char **args, bool hevc, boo
     if (change.spacing) {
         EXPECT(!scan || change.spacing>1);
         EXPECT(change.spacing==1 || (w<=SUNXI_VE_ENC_GOP_MAX_WIDTH && h<=SUNXI_VE_ENC_GOP_MAX_HEIGHT &&
-                                     (hevc || profile==77)));
+                                     profile!=66));
     }
     UINT bps = argc > 7 ? UINT(atoi(args[7])) : 0;
     if (change.modeIndex!=UINT_MAX) EXPECT(bps);
@@ -556,7 +556,11 @@ static HRESULT Run(IClassFactory *factory, int argc, char **args, bool hevc, boo
     EXPECT(MFGetAttributeUINT32(attrs.Get(), MF_TRANSFORM_ASYNC, FALSE));
     EXPECT(MFGetAttributeUINT32(attrs.Get(), MF_SA_D3D11_AWARE, FALSE));
     ComPtr<IMFMediaType> input, output;
-    EXPECT(m->GetInputAvailableType(0,0,&input) == MF_E_TRANSFORM_ASYNC_LOCKED);
+    // These calls work before the unlock, the others do not.
+    TRY(m->GetInputAvailableType(0,0,&input));
+    EXPECT(m->GetOutputCurrentType(0,&output) == MF_E_TRANSFORM_TYPE_NOT_SET);
+    EXPECT(m->GetOutputAvailableType(0,0,&output) == MF_E_TRANSFORM_ASYNC_LOCKED);
+    input.Reset();
     TRY(attrs->SetUINT32(MF_TRANSFORM_ASYNC_UNLOCK,TRUE));
     TRY(m->GetInputAvailableType(0,0,&input));
     TRY(MFSetAttributeRatio(input.Get(),MF_MT_FRAME_RATE,clock.num,clock.den));
@@ -591,7 +595,7 @@ static HRESULT Run(IClassFactory *factory, int argc, char **args, bool hevc, boo
         TRY(SetCodec(api.Get(),CODECAPI_AVEncCommonMeanBitRate,bps));
         TRY(SetCodec(api.Get(),CODECAPI_AVEncMPVGOPSize,gop));
     } else {
-        if (gop>1) TRY(output->SetUINT32(MF_MT_MAX_KEYFRAME_SPACING,gop));
+        if (!jpeg) TRY(output->SetUINT32(MF_MT_MAX_KEYFRAME_SPACING,gop));
         if (bps) TRY(output->SetUINT32(MF_MT_AVG_BITRATE,bps));
         if (cbr) TRY(output->SetUINT32(SUNXI_VE_RATE_CONTROL_MODE,0));
     }
@@ -618,9 +622,13 @@ static HRESULT Run(IClassFactory *factory, int argc, char **args, bool hevc, boo
         EXPECT(V_UI4(&lo)==(1024ull*clock.num+clock.den-1)/clock.den &&
                V_UI4(&hi)==(upper>UINT_MAX ? UINT_MAX : UINT32(upper)) && V_UI4(&step)==1);
         TRY(api->GetParameterRange(&CODECAPI_AVEncMPVGOPSize,&lo,&hi,&step));
-        const bool allowP=w<=SUNXI_VE_ENC_GOP_MAX_WIDTH && h<=SUNXI_VE_ENC_GOP_MAX_HEIGHT && (hevc || profile==77);
+        const bool allowP=w<=SUNXI_VE_ENC_GOP_MAX_WIDTH && h<=SUNXI_VE_ENC_GOP_MAX_HEIGHT && profile!=66;
         EXPECT(V_UI4(&lo)==(scan ? 2u : 1u) && V_UI4(&hi)==(allowP ? SUNXI_VE_ENC_GOP_MAX : 1u));
-        if (!allowP) EXPECT(FAILED(SetCodec(api.Get(),CODECAPI_AVEncMPVGOPSize,2)));
+        // The value is a maximum. A longer request gets the longest GOP there is.
+        VARIANT got{};
+        TRY(SetCodec(api.Get(),CODECAPI_AVEncMPVGOPSize,3000));
+        TRY(api->GetValue(&CODECAPI_AVEncMPVGOPSize,&got));
+        EXPECT(V_UI4(&got)==(allowP ? SUNXI_VE_ENC_GOP_MAX : 1u));
         TRY(SetCodec(api.Get(),CODECAPI_AVEncCommonRateControlMode,eAVEncCommonRateControlMode_UnconstrainedVBR));
         VARIANT mode{};
         TRY(api->GetValue(&CODECAPI_AVEncCommonRateControlMode,&mode));
@@ -633,7 +641,6 @@ static HRESULT Run(IClassFactory *factory, int argc, char **args, bool hevc, boo
         TRY(SetCodec(api.Get(),CODECAPI_AVEncMPVGOPSize,gop));
         TRY(SetCodec(api.Get(),CODECAPI_AVEncCommonRateControlMode,eAVEncCommonRateControlMode_CBR));
         EXPECT(FAILED(SetCodec(api.Get(),CODECAPI_AVEncCommonMeanBitRate,1)));
-        EXPECT(FAILED(SetCodec(api.Get(),CODECAPI_AVEncMPVGOPSize,31)));
         EXPECT(FAILED(SetCodec(api.Get(),CODECAPI_AVEncCommonRateControlMode,99)));
         TRY(CheckCodec(api.Get(),bps,gop));
     }
@@ -840,7 +847,7 @@ static HRESULT Run(IClassFactory *factory, int argc, char **args, bool hevc, boo
     };
     UINT nextStride=0,nextUv=0;
     UINT frames = 0;
-    ULONGLONG bytes = 0;
+    ULONGLONG bytes = 0, sent = 0;
     LARGE_INTEGER start,finish,freq;
     QueryPerformanceFrequency(&freq);
     QueryPerformanceCounter(&start);
@@ -1056,7 +1063,13 @@ static HRESULT Run(IClassFactory *factory, int argc, char **args, bool hevc, boo
             if (newBudget && change.index>startIndex) startIndex=change.index;
             const UINT rate=frames>=change.index ? change.bps : bps;
             const UINT64 offset=frames-startIndex;
-            EXPECT(n==clock.Bytes(offset+1,rate)-clock.Bytes(offset,rate));
+            // The size of a picture is free. The stream may be at most
+            // 0.4 s of data ahead of or behind the constant rate.
+            if (!offset) sent=0;
+            sent+=n;
+            const LONGLONG debt=LONGLONG(sent)-LONGLONG(clock.Bytes(offset+1,rate));
+            const LONGLONG reserve=LONGLONG(rate)/20+2;
+            EXPECT(debt<=reserve && debt>=-reserve);
         }
         // The texture path also has two output slots. Hold at most one
         // read-only result so file I/O overlaps the next encode. Keep
@@ -1485,10 +1498,10 @@ static HRESULT CheckTypes(IClassFactory *factory, bool hevc)
     const UINT mainProfile=hevc ? 1u : 77u;
     TRY(output->SetUINT32(SUNXI_VE_VUI_TIMING,TRUE));
     const Test tests[]={
-        {w,h,mainProfile,2,true},{w,h,mainProfile,30,true},{w,h,mainProfile,31,false},
+        {w,h,mainProfile,2,true},{w,h,mainProfile,30,true},{w,h,mainProfile,3000,true},
         {w+2,h,mainProfile,2,false},{w,h+2,mainProfile,2,false},
-        {w,h,66,2,false},{w,h,100,2,false},{w,h,2,1,false},
-        {1280,720,mainProfile,30,false},{1920,1080,mainProfile,30,false},
+        {w,h,66,2,!hevc},{w,h,100,2,!hevc},{w,h,2,1,false},
+        {1280,720,mainProfile,30,true},{1920,1080,mainProfile,30,true},{1088,1920,mainProfile,30,true},
         {1280,720,mainProfile,1,true},{1920,1080,mainProfile,1,true},{3840,2160,hevc ? 1u : 100u,1,true}
     };
     for (const auto &t:tests) {
@@ -1553,8 +1566,13 @@ static HRESULT CheckTypes(IClassFactory *factory, bool hevc)
             CoTaskMemFree(changes);
             changes=nullptr;
         }
-        EXPECT(SetCodec(api.Get(),spacing,0)==E_INVALIDARG);
-        EXPECT(SetCodec(api.Get(),spacing,31)==E_INVALIDARG);
+        // 0 goes back to the media type, and a longer request is a maximum.
+        for (UINT size:{0u,31u}) {
+            TRY(SetCodec(api.Get(),spacing,size));
+            TRY(api->GetValue(&spacing,&v));
+            EXPECT(V_UI4(&v)==(size ? SUNXI_VE_ENC_GOP_MAX : 3u));
+        }
+        TRY(SetCodec(api.Get(),spacing,4));
         EXPECT(api->SetAllDefaults()==MF_E_INVALIDREQUEST);
         TRY(SetCodec(api.Get(),force,1));
         V_VT(&v)=VT_UI4;
@@ -1598,15 +1616,15 @@ static HRESULT CheckTypes(IClassFactory *factory, bool hevc)
     TRY(MFSetAttributeSize(input.Get(),MF_MT_FRAME_SIZE,1920,1080));
     TRY(m->SetInputType(0,input.Get(),0));
     TRY(m->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM,0));
-    EXPECT(SetCodec(api.Get(),CODECAPI_AVEncMPVGOPSize,2)==MF_E_INVALIDMEDIATYPE);
+    TRY(SetCodec(api.Get(),CODECAPI_AVEncMPVGOPSize,2));
     TRY(api->GetValue(&CODECAPI_AVEncMPVGOPSize,&v));
-    EXPECT(V_UI4(&v)==1);
+    EXPECT(V_UI4(&v)==2);
     TRY(m->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH,0));
     ComPtr<IMFShutdown> stop;
     TRY(m.As(&stop));
     TRY(stop->Shutdown());
     puts("PASS live VBR, CBR, GOP, scan and HD bounds, invalid update rollback and flush");
-    puts("PASS MFT profile, GOP and size limits, including HD and UHD all-IDR");
+    puts("PASS MFT profile, GOP and size limits, including HD and UHD");
     return S_OK;
 }
 

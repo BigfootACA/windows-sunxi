@@ -27,23 +27,35 @@ static void EnsureSharedImport(GpuUmdDevice *dev, GpuUmdResource *r)
     }
 }
 
+/* CPU copies of the buffers and textures of an encoder operation; done: the outputs were written. */
+static void SyncVideoOp(GpuUmdDevice *dev, const GpuUmdRecordedOp &op, bool encode, bool done)
+{
+    if (!dev->PvrCtx) return;
+    EnterCriticalSection(&dev->ExecLock);
+    if (!done && op.Src && op.Src->CpuBase) SyncCpuPtr(dev, op.Src->CpuBase, false);
+    if (op.Dst && op.Dst->CpuBase) SyncCpuPtr(dev, op.Dst->CpuBase, done);
+    if (encode && op.CountBuf && op.CountBuf->CpuBase) SyncCpuPtr(dev, op.CountBuf->CpuBase, done);
+    LeaveCriticalSection(&dev->ExecLock);
+}
+
 bool TryExecuteAsyncQueueFastPath(
     GpuUmdCommandQueue *q,
     UINT count,
     CONST D3D12DDI_HCOMMANDLIST *pCmdLists,
-    bool gpuResidentPipeline)
+    bool marker)
 {
     /* Async multi-queue fast path (#78 / #79):
-     * Dedicated VIDEO_DECODE (Node 3), VIDEO_ENCODE (Node 5), and pure CPU-backed
+     * Dedicated VIDEO_DECODE (Node 3), VIDEO_PROCESS (Node 4), VIDEO_ENCODE (Node 5), and pure CPU-backed
      * COPY (Node 2) command lists execute WITHOUT holding Device->ExecLock across
      * Cedar VE/VE2 hardware calls, bulk copies, or WDDM VidSch marker submission. */
-    if (q->NodeOrdinal != 3u && q->NodeOrdinal != 5u && q->NodeOrdinal != 2u) {
+    if (q->NodeOrdinal < 2u) {
         return false;
     }
 
-    bool allVideoDec = (q->NodeOrdinal == 3u);
+    /* decoding and processing: both work on the CPU memory and publish their output themselves */
+    bool allVideoDec = (q->NodeOrdinal == 3u || q->NodeOrdinal == 4u);
     bool allVideoEnc = (q->NodeOrdinal == 5u);
-    bool allPureCopy = (q->NodeOrdinal == 2u);
+    bool allPureCopy = (q->NodeOrdinal == 2u) && q->Device->PvrCtx;
     UINT fastOps = 0u;
     for (UINT i = 0u; i < count && (allVideoDec || allVideoEnc || allPureCopy); ++i) {
         auto *cl = static_cast<GpuUmdCommandList *>(pCmdLists[i].pDrvPrivate);
@@ -52,7 +64,9 @@ bool TryExecuteAsyncQueueFastPath(
         for (UINT k = 0u; k < cl->OpCount; ++k) {
             const auto &op = cl->Ops[k];
             if (allVideoDec) {
-                if (op.Kind != GpuUmdRecordedOp::OpVideoDecode) {
+                /* a surface of another process is presented by RunCommandLists */
+                if (op.Kind != GpuUmdRecordedOp::OpVideoDecode &&
+                    !(op.Kind == GpuUmdRecordedOp::OpVideoProcess && op.Dst && !op.Dst->ShareToken)) {
                     allVideoDec = false;
                 }
             }
@@ -77,10 +91,12 @@ bool TryExecuteAsyncQueueFastPath(
             auto *cl = static_cast<GpuUmdCommandList *>(pCmdLists[i].pDrvPrivate);
             if (!cl) continue;
             for (UINT k = 0u; k < cl->OpCount; ++k) {
-                ExecuteVideoDecodeOp(q->Device, cl->Ops[k]);
+                const auto &op = cl->Ops[k];
+                if (op.Kind == GpuUmdRecordedOp::OpVideoDecode) ExecuteVideoDecodeOp(q->Device, op);
+                else ExecuteVideoProcessOp(q->Device, op);
             }
         }
-        HRESULT hr = SubmitVirtualMarker(q, fastOps);
+        HRESULT hr = marker ? SubmitVirtualMarker(q, fastOps) : S_OK;
         if (FAILED(hr)) {
             TraceFmt(L"sunxi_gpu_d3d12: SubmitVirtualMarker(viddec) failed 0x%08lx", hr);
             q->Failed = true;
@@ -95,19 +111,17 @@ bool TryExecuteAsyncQueueFastPath(
             if (!cl) continue;
             for (UINT k = 0u; k < cl->OpCount; ++k) {
                 const auto &op = cl->Ops[k];
-                if (op.Kind == GpuUmdRecordedOp::OpVideoEncode) {
-                    if (gpuResidentPipeline && op.Src && op.Src->CpuBase) {
-                        EnterCriticalSection(&q->Device->ExecLock);
-                        q->Device->PvrBridge.SyncCpu(q->Device->PvrCtx, op.Src->CpuBase, 0u);
-                        LeaveCriticalSection(&q->Device->ExecLock);
-                    }
-                    ExecuteVideoEncodeOp(op);
-                } else if (op.Kind == GpuUmdRecordedOp::OpVideoResolveEncMeta) {
-                    ExecuteVideoResolveEncMetaOp(op);
-                }
+                /* The encoder reads and writes the CPU memory. Fetch what the GPU wrote, and tell the
+                 * bridge afterwards that the CPU copy of the outputs is the newer one: a later copy
+                 * of a DEFAULT buffer reads its GPU buffer. */
+                const bool encode = op.Kind == GpuUmdRecordedOp::OpVideoEncode;
+                SyncVideoOp(q->Device, op, encode, false);
+                if (encode) ExecuteVideoEncodeOp(op);
+                else ExecuteVideoResolveEncMetaOp(op);
+                SyncVideoOp(q->Device, op, encode, true);
             }
         }
-        HRESULT hr = SubmitVirtualMarker(q, fastOps);
+        HRESULT hr = marker ? SubmitVirtualMarker(q, fastOps) : S_OK;
         if (FAILED(hr)) {
             TraceFmt(L"sunxi_gpu_d3d12: SubmitVirtualMarker(videnc) failed 0x%08lx", hr);
             q->Failed = true;
@@ -124,44 +138,19 @@ bool TryExecuteAsyncQueueFastPath(
                 const auto &op = cl->Ops[k];
                 if (op.Kind == GpuUmdRecordedOp::OpCopyBuffer && op.Dst && op.Src &&
                     op.Dst->CpuBase && op.Src->CpuBase && op.SizeBytes) {
-                    bool gpuCopied = false;
-                    if (gpuResidentPipeline && q->Device->PvrBridge.CopyBuf &&
-                        op.Src->Type == D3D12DDI_RT_BUFFER && op.Dst->Type == D3D12DDI_RT_BUFFER &&
-                        (op.Src->IsDefaultHeap || op.Dst->IsDefaultHeap)) {
-                        SunxiPvrD12CopyBufDesc cb = {};
-                        cb.dst_cpu_ptr = op.Dst->CpuBase;
-                        cb.dst_offset = op.DstOffset;
-                        cb.dst_total_bytes = op.Dst->LogicalBytes ? op.Dst->LogicalBytes : op.Dst->AllocBytes;
-                        cb.src_cpu_ptr = op.Src->CpuBase;
-                        cb.src_offset = op.SrcOffset;
-                        cb.src_total_bytes = op.Src->LogicalBytes ? op.Src->LogicalBytes : op.Src->AllocBytes;
-                        cb.copy_bytes = op.SizeBytes;
-                        if (op.Src->IsDefaultHeap) cb.flags |= SUNXI_D12_COPYBUF_SRC_DEFAULT;
-                        if (op.Dst->IsDefaultHeap) cb.flags |= SUNXI_D12_COPYBUF_DST_DEFAULT;
-                        if (op.Src->IsUploadHeap)  cb.flags |= SUNXI_D12_COPYBUF_SRC_UPLOAD;
-                        if (op.Dst->IsReadbackHeap) cb.flags |= SUNXI_D12_COPYBUF_DST_READBACK;
-                        EnterCriticalSection(&q->Device->ExecLock);
-                        gpuCopied = (q->Device->PvrBridge.CopyBuf(q->Device->PvrCtx, &cb) == 0);
-                        LeaveCriticalSection(&q->Device->ExecLock);
-                    }
-                    if (!gpuCopied) {
-                        if (gpuResidentPipeline) {
-                            EnterCriticalSection(&q->Device->ExecLock);
-                            q->Device->PvrBridge.SyncCpu(q->Device->PvrCtx, op.Src->CpuBase, 0u);
-                            q->Device->PvrBridge.SyncCpu(q->Device->PvrCtx, op.Dst->CpuBase, 1u);
-                            LeaveCriticalSection(&q->Device->ExecLock);
-                        }
-                        if (op.DstOffset + op.SizeBytes <= op.Dst->AllocBytes &&
-                            op.SrcOffset + op.SizeBytes <= op.Src->AllocBytes) {
-                            memmove(static_cast<BYTE *>(op.Dst->CpuBase) + op.DstOffset,
-                                    static_cast<const BYTE *>(op.Src->CpuBase) + op.SrcOffset,
-                                    static_cast<SIZE_T>(op.SizeBytes));
-                        }
-                    }
+                    EnterCriticalSection(&q->Device->ExecLock);
+                    ExecuteCopyBufferOp(q->Device, op);
+                    LeaveCriticalSection(&q->Device->ExecLock);
                 }
             }
         }
-        HRESULT hr = SubmitVirtualMarker(q, fastOps);
+        if (q->Device->PvrCtx) {
+            EnterCriticalSection(&q->Device->ExecLock);
+            ClearEmptyTiles(q->Device);
+            q->Device->PvrBridge.EndExecute(q->Device->PvrCtx);
+            LeaveCriticalSection(&q->Device->ExecLock);
+        }
+        HRESULT hr = marker ? SubmitVirtualMarker(q, fastOps) : S_OK;
         if (FAILED(hr)) {
             TraceFmt(L"sunxi_gpu_d3d12: SubmitVirtualMarker(copy) failed 0x%08lx", hr);
             q->Failed = true;
@@ -305,58 +294,54 @@ void ExecuteCopyTilesOp(GpuUmdDevice *dev, const GpuUmdRecordedOp &op)
             }
         }
     }
-    if (!toBuf && dev->PvrCtx && dev->PvrBridge.EvictPtr) {
-        dev->PvrBridge.EvictPtr(dev->PvrCtx, res->CpuBase);
+    if (!toBuf && dev->PvrCtx) {
+        dev->PvrBridge.SyncCpu(dev->PvrCtx, res->CpuBase, 1u);
     }
 }
 
-void ExecuteCopyTex2DOp(GpuUmdDevice *dev, const GpuUmdRecordedOp &op, bool &didBridgeWork)
+/* One side of a copy: a subresource, or the rows of a buffer from the first texel on. */
+static void CopySide(const GpuUmdResource *r, bool isBuffer, UINT subres, UINT64 offset, UINT pitch, UINT slicePitch,
+                     UINT x, UINT y, UINT z, UINT texelBytes, SunxiD12CopySide *s)
+{
+    if (!isBuffer) {
+        s->tex = TextureOf(r);
+        s->subresource = subres;
+        s->x = x;
+        s->y = y;
+        s->z = z;
+        return;
+    }
+    s->row_pitch = pitch;
+    s->slice_pitch = slicePitch;
+    s->buf = BufferRange(r, offset + static_cast<UINT64>(z) * slicePitch + static_cast<UINT64>(y) * pitch +
+                         static_cast<UINT64>(x) * texelBytes, ~0ULL);
+}
+
+void ExecuteCopyTex2DOp(GpuUmdDevice *dev, const GpuUmdRecordedOp &op)
 {
     EnsureSharedImport(dev, op.Src);
     EnsureSharedImport(dev, op.Dst);
-    bool gpuCopied = false;
-    if (!op.SrcIsBuf && !op.DstIsBuf &&
-        op.Src->Type == D3D12DDI_RT_TEXTURE2D && op.Dst->Type == D3D12DDI_RT_TEXTURE2D &&
-        op.Src->SampleCount <= 1u && op.Dst->SampleCount <= 1u &&
-        !IsBlockCompressedFormat(op.Src->Format) && !IsBlockCompressedFormat(op.Dst->Format) &&
-        op.Src->Format == op.Dst->Format &&
-        dev->PvrCtx && dev->PvrBridge.CopyTex) {
-        const UINT sMips = op.Src->MipLevels ? op.Src->MipLevels : 1u;
-        const UINT dMips = op.Dst->MipLevels ? op.Dst->MipLevels : 1u;
-        SunxiPvrD12CopyTexDesc ct = {};
-        ct.src_cpu_ptr = op.Src->CpuBase;
-        ct.src_width = op.Src->Width;
-        ct.src_height = op.Src->Height;
-        ct.src_depth_or_array = op.Src->DepthOrArraySize ? op.Src->DepthOrArraySize : 1u;
-        ct.src_mip_levels = sMips;
-        ct.src_row_pitch = op.Src->RowPitch;
-        ct.src_dxgi_format = static_cast<UINT32>(op.Src->Format);
-        ct.src_mip = op.SrcSubres % sMips;
-        ct.src_slice = op.SrcSubres / sMips;
-        ct.src_x = op.SrcX;
-        ct.src_y = op.SrcY;
-        ct.src_z = op.SrcZ;
-        ct.dst_cpu_ptr = op.Dst->CpuBase;
-        ct.dst_width = op.Dst->Width;
-        ct.dst_height = op.Dst->Height;
-        ct.dst_depth_or_array = op.Dst->DepthOrArraySize ? op.Dst->DepthOrArraySize : 1u;
-        ct.dst_mip_levels = dMips;
-        ct.dst_row_pitch = op.Dst->RowPitch;
-        ct.dst_dxgi_format = static_cast<UINT32>(op.Dst->Format);
-        ct.dst_mip = op.DstSubres % dMips;
-        ct.dst_slice = op.DstSubres / dMips;
-        ct.dst_x = op.DstX;
-        ct.dst_y = op.DstY;
-        ct.dst_z = op.DstZ;
-        ct.width = op.Width;
-        ct.height = op.Height;
-        ct.depth = op.Depth ? op.Depth : 1u;
-        if (dev->PvrBridge.CopyTex(dev->PvrCtx, &ct) == 0) {
-            didBridgeWork = true;
-            gpuCopied = true;
-        }
+    /* The texel of a plane: 4 bytes of depth or 1 of stencil. */
+    const GpuUmdResource *t = op.SrcIsBuf ? op.Dst : op.Src;
+    const UINT sub = op.SrcIsBuf ? op.DstSubres : op.SrcSubres;
+    const UINT perPlane = (t->MipLevels ? t->MipLevels : 1u) *
+        ((t->Type == D3D12DDI_RT_TEXTURE3D || !t->DepthOrArraySize) ? 1u : t->DepthOrArraySize);
+    UINT texel = t->Bpp ? t->Bpp : 4u;
+    if (t->Format == DXGI_FORMAT_R24G8_TYPELESS || t->Format == DXGI_FORMAT_D24_UNORM_S8_UINT ||
+        t->Format == DXGI_FORMAT_R32G8X24_TYPELESS || t->Format == DXGI_FORMAT_D32_FLOAT_S8X24_UINT) {
+        texel = (sub >= perPlane) ? 1u : 4u;
     }
-    if (!gpuCopied) {
+    SunxiD12CopyDesc d = {};
+    CopySide(op.Dst, op.DstIsBuf, op.DstSubres, op.DstOffset, op.DstPitch, op.DstSlicePitch, op.DstX, op.DstY, op.DstZ, texel, &d.dst);
+    CopySide(op.Src, op.SrcIsBuf, op.SrcSubres, op.SrcOffset, op.SrcPitch, op.SrcSlicePitch, op.SrcX, op.SrcY, op.SrcZ, texel, &d.src);
+    d.width = op.Width;
+    d.height = op.Height;
+    d.depth = op.Depth ? op.Depth : 1u;
+    const int rc = dev->PvrBridge.CopyTexture(dev->PvrCtx, &d);
+    if (rc < 0) {
+        TraceFmt(L"sunxi_gpu_d3d12: texture copy %ux%ux%u format %u rc=%d", d.width, d.height, d.depth, static_cast<UINT>(t->Format), rc);
+    } else if (rc > 0) {
+        /* Block compressed and planar formats: the CPU memory has the contents. */
         SyncCpuPtr(dev, op.Src->CpuBase, false);
         SyncCpuPtr(dev, op.Dst->CpuBase, true);
         const DXGI_FORMAT cFmt = op.SrcIsBuf ? op.Dst->Format : op.Src->Format;
@@ -391,6 +376,22 @@ void ExecuteCopyTex2DOp(GpuUmdDevice *dev, const GpuUmdRecordedOp &op, bool &did
     }
 }
 
+/* Another tile may have the memory that a tile is about to get: its contents are
+ * in the memory of its resource, bring them to the heap first. */
+static void FlushTilesAt(GpuUmdDevice *dev, const GpuUmdResource *heap, UINT heapTile)
+{
+    AcquireSRWLockShared(&dev->ResLock);
+    for (GpuUmdResource *r = dev->ResHead; r; r = r->ListNext) {
+        if (!r->IsReserved || !r->TileMap) continue;
+        for (UINT t = 0u; t < r->TotalTiles; ++t) {
+            if (r->TileMap[t].Heap != heap || r->TileMap[t].HeapTileOffset != heapTile) continue;
+            if (dev->PvrCtx) dev->PvrBridge.SyncCpu(dev->PvrCtx, r->CpuBase, 0u);
+            FlushTileToHeap(r, t);
+        }
+    }
+    ReleaseSRWLockShared(&dev->ResLock);
+}
+
 VOID APIENTRY CqUpdateTileMappings(
     D3D12DDI_HCOMMANDQUEUE hQueue, D3D12DDI_HRESOURCE hRes, UINT numRegions,
     const D3D12DDI_TILED_RESOURCE_COORDINATE *pRegionStartCoords,
@@ -404,6 +405,7 @@ VOID APIENTRY CqUpdateTileMappings(
     auto *res = static_cast<GpuUmdResource *>(hRes.pDrvPrivate);
     auto *heap = static_cast<GpuUmdResource *>(hHeap.pDrvPrivate);
     if (!q || !q->Device || !res || !res->IsReserved || !res->TileMap || !res->TotalTiles) return;
+    SettleQueue(q);
 
     if (res->CpuBase && q->Device->PvrCtx && q->Device->PvrBridge.SyncCpu) {
         q->Device->PvrBridge.SyncCpu(q->Device->PvrCtx, res->CpuBase, 0u);
@@ -456,6 +458,7 @@ VOID APIENTRY CqUpdateTileMappings(
 
         if (slot.Heap != heap || slot.HeapTileOffset != heapTile) {
             if (slot.Heap) FlushTileToHeap(res, tileIdx);
+            FlushTilesAt(q->Device, heap, heapTile);
             slot.Heap = heap;
             slot.HeapTileOffset = heapTile;
             LoadTileFromHeapOrZero(res, tileIdx);
@@ -505,8 +508,8 @@ VOID APIENTRY CqUpdateTileMappings(
         }
     }
 
-    if (res->CpuBase && q->Device->PvrCtx && q->Device->PvrBridge.EvictPtr) {
-        q->Device->PvrBridge.EvictPtr(q->Device->PvrCtx, res->CpuBase);
+    if (res->CpuBase && q->Device->PvrCtx) {
+        q->Device->PvrBridge.SyncCpu(q->Device->PvrCtx, res->CpuBase, 1u);
     }
     TraceFmt(L"sunxi_gpu_d3d12: UpdateTileMappings res=%p heap=%p regions=%u ranges=%u",
              res, heap, numRegions, numRanges);
@@ -523,6 +526,7 @@ VOID APIENTRY CqCopyTileMappings(
     auto *src = static_cast<GpuUmdResource *>(hSrc.pDrvPrivate);
     if (!q || !q->Device || !dst || !src || !pDstCoord || !pSrcCoord || !pSize) return;
     if (!dst->IsReserved || !src->IsReserved || !dst->TileMap || !src->TileMap) return;
+    SettleQueue(q);
 
     if (src->CpuBase && q->Device->PvrCtx && q->Device->PvrBridge.SyncCpu) {
         q->Device->PvrBridge.SyncCpu(q->Device->PvrCtx, src->CpuBase, 0u);
@@ -575,8 +579,8 @@ VOID APIENTRY CqCopyTileMappings(
         }
     }
 
-    if (dst->CpuBase && q->Device->PvrCtx && q->Device->PvrBridge.EvictPtr) {
-        q->Device->PvrBridge.EvictPtr(q->Device->PvrCtx, dst->CpuBase);
+    if (dst->CpuBase && q->Device->PvrCtx) {
+        q->Device->PvrBridge.SyncCpu(q->Device->PvrCtx, dst->CpuBase, 1u);
     }
 }
 

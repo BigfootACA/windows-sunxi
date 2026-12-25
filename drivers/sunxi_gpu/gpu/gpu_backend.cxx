@@ -320,7 +320,8 @@ ULONG g_SunxiGpuFwLogType = 0u;
 ULONG g_SunxiGpuFwApmLatencyMs = 0u;   /* Parameters\FwApmLatencyMs: idle time before the firmware powers the GPU down (0 = at once) */
 ULONG g_SunxiGpuFwCachePolicy = 1u;     /* Parameters\FwCachePolicy, see gpu_fw_boot.cxx */
 ULONG g_SunxiGpuFwCtxSwitch = 1u;       /* Parameters\FwCtxSwitch: 0=off, 1=GEOM|FRAG|CDM+FAST, or custom mask */
-ULONG g_SunxiGpuFwHcsDeadlineMs = 0u;   /* Parameters\FwHcsDeadlineMs: Hard Context Switch deadline ms (0=off) */
+ULONG g_SunxiGpuWaitBoost = 1u;         /* Parameters\WaitBoost: 0=off, 1=on, see WaitBoostPriority */
+ULONG g_SunxiGpuFwHcsDeadlineMs = 0u; /* Parameters\FwHcsDeadlineMs: Hard Context Switch deadline ms (0=off) */
 ULONG g_SunxiGpuRuntimePm = 1u;         /* Parameters\GpuRuntimePm: 0=off, 1=PoFx F0/F1 + D3 power-gating */
 ULONG g_SunxiGpuIdleSuspendMs = 2000u;  /* Parameters\GpuIdleSuspendMs: idle ms before dropping PoFx active */
 ULONG g_SunxiGpuKickWaitExecuted = 0u; /* Parameters\KickWaitExecuted: 1 = a job kick waits until the firmware ran it (old behaviour) */
@@ -735,6 +736,7 @@ VOID SunxiGpuBackendStop(SUNXI_GPU_BACKEND *gpu)
     }
     SunxiGpuBackendRevokePowerLease(gpu);
     FreeCcbRings(gpu);
+    SunxiGpuSubmitFreeUserFencePage(&gpu->Submit);
     SunxiGpuMemDestroy(&gpu->Mem);
     if (gpu->RegBase) {
         MmUnmapIoSpace(gpu->RegBase, gpu->RegLength);

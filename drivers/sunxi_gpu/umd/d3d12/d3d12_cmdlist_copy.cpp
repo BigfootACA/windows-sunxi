@@ -99,29 +99,36 @@ VOID APIENTRY ClResourceCopy(D3D12DDI_HCOMMANDLIST hCl, D3D12DDI_HRESOURCE hDst,
     auto *dst = static_cast<GpuUmdResource *>(hDst.pDrvPrivate);
     auto *src = static_cast<GpuUmdResource *>(hSrc.pDrvPrivate);
     if (!cl || !dst || !src) return;
-    auto *opPtr = AllocRecordedOp(cl);
-    if (!opPtr) return;
-    auto &op = *opPtr;
-    if (dst->Type == D3D12DDI_RT_TEXTURE2D && src->Type == D3D12DDI_RT_TEXTURE2D &&
-        dst->Width == src->Width && dst->Height == src->Height &&
-        dst->MipLevels <= 1u && src->MipLevels <= 1u &&
-        dst->DepthOrArraySize <= 1u && src->DepthOrArraySize <= 1u &&
-        dst->SampleCount <= 1u && src->SampleCount <= 1u &&
-        dst->Format != DXGI_FORMAT_NV12 && dst->Format != DXGI_FORMAT_P010) {
-        op.Kind = GpuUmdRecordedOp::OpCopyTex2D;
-        op.Dst = dst;
-        op.Src = src;
-        op.Width = dst->Width;
-        op.Height = dst->Height;
-        op.Depth = 1u;
-        op.SrcPitch = src->RowPitch;
-        op.DstPitch = dst->RowPitch;
+    if (dst->Type == D3D12DDI_RT_BUFFER || src->Type == D3D12DDI_RT_BUFFER) {
+        auto *op = AllocRecordedOp(cl);
+        if (!op) return;
+        op->Kind = GpuUmdRecordedOp::OpCopyBuffer;
+        op->Dst = dst;
+        op->Src = src;
+        op->SizeBytes = (dst->LogicalBytes < src->LogicalBytes) ? dst->LogicalBytes : src->LogicalBytes;
         return;
     }
-    op.Kind = GpuUmdRecordedOp::OpCopyBuffer;
-    op.Dst = dst;
-    op.Src = src;
-    op.SizeBytes = MinSize(static_cast<size_t>(dst->LogicalBytes), static_cast<size_t>(src->LogicalBytes));
+    const bool planar = src->Format == DXGI_FORMAT_NV12 || src->Format == DXGI_FORMAT_P010;
+    const UINT mips = src->MipLevels ? src->MipLevels : 1u;
+    const UINT layers = (src->Type == D3D12DDI_RT_TEXTURE3D || !src->DepthOrArraySize) ? 1u : src->DepthOrArraySize;
+    for (UINT s = 0u; s < mips * layers * (planar ? 2u : 1u); ++s) {
+        auto *op = AllocRecordedOp(cl);
+        if (!op) return;
+        const GpuSubresLayout sl = CalcResourceSubresLayout(src, s), dl = CalcResourceSubresLayout(dst, s);
+        op->Kind = GpuUmdRecordedOp::OpCopyTex2D;
+        op->Dst = dst;
+        op->Src = src;
+        op->DstSubres = op->SrcSubres = s;
+        op->DstOffset = dl.Offset;
+        op->SrcOffset = sl.Offset;
+        op->DstPitch = dl.RowPitch;
+        op->SrcPitch = sl.RowPitch;
+        op->DstSlicePitch = static_cast<UINT>(dl.SlicePitch);
+        op->SrcSlicePitch = static_cast<UINT>(sl.SlicePitch);
+        op->Width = sl.Width;
+        op->Height = sl.Height;
+        op->Depth = sl.Depth;
+    }
 }
 
 VOID APIENTRY ClCopyTiles(
@@ -174,7 +181,7 @@ VOID APIENTRY ClCopyBufferRegion(
 }
 
 VOID APIENTRY ClResolveSubres(
-    D3D12DDI_HCOMMANDLIST hCl, D3D12DDI_HRESOURCE hDst, UINT, D3D12DDI_HRESOURCE hSrc, UINT, DXGI_FORMAT fmt)
+    D3D12DDI_HCOMMANDLIST hCl, D3D12DDI_HRESOURCE hDst, UINT dstSub, D3D12DDI_HRESOURCE hSrc, UINT srcSub, DXGI_FORMAT fmt)
 {
     auto *cl = static_cast<GpuUmdCommandList *>(hCl.pDrvPrivate);
     auto *dst = static_cast<GpuUmdResource *>(hDst.pDrvPrivate);
@@ -182,19 +189,22 @@ VOID APIENTRY ClResolveSubres(
     if (!cl || !dst || !src) return;
     auto *op = AllocRecordedOp(cl);
     if (!op) return;
-    op->Kind = (src->SampleCount > 1u) ? GpuUmdRecordedOp::OpResolveMsaa : GpuUmdRecordedOp::OpCopyTex2D;
+    op->Kind = GpuUmdRecordedOp::OpResolveMsaa;
     op->Dst = dst;
     op->Src = src;
     op->ClearFmt = fmt;
-    op->Width = (src->Width < dst->Width) ? src->Width : dst->Width;
-    op->Height = (src->Height < dst->Height) ? src->Height : dst->Height;
+    op->DstSubres = dstSub;
+    op->SrcSubres = srcSub;
+    const GpuSubresLayout sl = CalcResourceSubresLayout(src, srcSub), dl = CalcResourceSubresLayout(dst, dstSub);
+    op->Width = (sl.Width < dl.Width) ? sl.Width : dl.Width;
+    op->Height = (sl.Height < dl.Height) ? sl.Height : dl.Height;
     op->SrcPitch = src->RowPitch;
     op->DstPitch = dst->RowPitch;
 }
 
 VOID APIENTRY ClResolveSubresRegion(
-    D3D12DDI_HCOMMANDLIST hCl, D3D12DDI_HRESOURCE hDst, UINT, UINT dstX, UINT dstY,
-    D3D12DDI_HRESOURCE hSrc, UINT, D3D12DDI_RECT *pSrcRect, DXGI_FORMAT fmt, D3D12DDI_RESOLVE_MODE)
+    D3D12DDI_HCOMMANDLIST hCl, D3D12DDI_HRESOURCE hDst, UINT dstSub, UINT dstX, UINT dstY,
+    D3D12DDI_HRESOURCE hSrc, UINT srcSub, D3D12DDI_RECT *pSrcRect, DXGI_FORMAT fmt, D3D12DDI_RESOLVE_MODE)
 {
     auto *cl = static_cast<GpuUmdCommandList *>(hCl.pDrvPrivate);
     auto *dst = static_cast<GpuUmdResource *>(hDst.pDrvPrivate);
@@ -202,10 +212,12 @@ VOID APIENTRY ClResolveSubresRegion(
     if (!cl || !dst || !src) return;
     auto *op = AllocRecordedOp(cl);
     if (!op) return;
-    op->Kind = (src->SampleCount > 1u) ? GpuUmdRecordedOp::OpResolveMsaa : GpuUmdRecordedOp::OpCopyTex2D;
+    op->Kind = GpuUmdRecordedOp::OpResolveMsaa;
     op->Dst = dst;
     op->Src = src;
     op->ClearFmt = fmt;
+    op->DstSubres = dstSub;
+    op->SrcSubres = srcSub;
     op->DstX = dstX;
     op->DstY = dstY;
     if (pSrcRect && pSrcRect->right > pSrcRect->left && pSrcRect->bottom > pSrcRect->top) {
@@ -214,11 +226,28 @@ VOID APIENTRY ClResolveSubresRegion(
         op->Width = static_cast<UINT>(pSrcRect->right - pSrcRect->left);
         op->Height = static_cast<UINT>(pSrcRect->bottom - pSrcRect->top);
     } else {
-        op->Width = (src->Width < dst->Width) ? src->Width : dst->Width;
-        op->Height = (src->Height < dst->Height) ? src->Height : dst->Height;
+        const GpuSubresLayout sl = CalcResourceSubresLayout(src, srcSub), dl = CalcResourceSubresLayout(dst, dstSub);
+        op->Width = (sl.Width < dl.Width) ? sl.Width : dl.Width;
+        op->Height = (sl.Height < dl.Height) ? sl.Height : dl.Height;
     }
     op->SrcPitch = src->RowPitch;
     op->DstPitch = dst->RowPitch;
+}
+
+/* What a bundle did not set itself it inherits from the list that executes it. */
+static void InheritRootArgs(GpuUmdRootArgState *args, const GpuUmdRootArgState *from)
+{
+    for (UINT i = 0u; i < kMaxRootParams; ++i) {
+        if (args[i].Kind == GpuUmdRootArgState::ArgNone) {
+            args[i] = from[i];
+        } else if (args[i].Kind == GpuUmdRootArgState::ArgConstants && from[i].Kind == GpuUmdRootArgState::ArgConstants) {
+            for (UINT d = 0u; d < kMaxRootConstDwords; ++d) {
+                if (!(args[i].SetConsts >> d & 1ULL)) args[i].Consts[d] = from[i].Consts[d];
+            }
+            args[i].SetConsts |= from[i].SetConsts;
+            if (from[i].NumConsts > args[i].NumConsts) args[i].NumConsts = from[i].NumConsts;
+        }
+    }
 }
 
 VOID APIENTRY ClExecuteBundle(D3D12DDI_HCOMMANDLIST hCl, D3D12DDI_HCOMMANDLIST hBundle)
@@ -227,29 +256,54 @@ VOID APIENTRY ClExecuteBundle(D3D12DDI_HCOMMANDLIST hCl, D3D12DDI_HCOMMANDLIST h
     auto *bundle = static_cast<GpuUmdCommandList *>(hBundle.pDrvPrivate);
     if (!cl || !bundle) return;
     for (UINT i = 0u; i < bundle->OpCount; ++i) {
+        const GpuUmdRecordedOp &from = bundle->Ops[i];
         auto *op = AllocRecordedOp(cl);
         if (!op) return;
-        *op = bundle->Ops[i];
-        /* Bundles inherit direct command list OM/RS state (RTVs, DSV, viewport, scissor, blend factor, stencil ref). */
-        if (op->Kind == GpuUmdRecordedOp::OpDraw || op->Kind == GpuUmdRecordedOp::OpExecuteIndirect) {
-            op->NumRtvs = cl->NumRtvs;
-            for (UINT r = 0u; r < cl->NumRtvs && r < SUNXI_D12_MAX_RTVS; ++r) {
-                op->Rtvs[r] = cl->Rtvs[r];
-                op->RtvFmts[r] = cl->RtvFmts[r];
+        *op = from;
+        op->Rects = nullptr; /* owned by the bundle */
+        const bool dispatch = from.Kind == GpuUmdRecordedOp::OpDispatch ||
+                              (from.Kind == GpuUmdRecordedOp::OpExecuteIndirect && from.IndirectDispatch);
+        if (dispatch) {
+            if (!op->RootSig) op->RootSig = cl->ComputeRootSig;
+            InheritRootArgs(op->RootArgs, cl->ComputeArgs);
+        } else if (from.Kind == GpuUmdRecordedOp::OpDraw || from.Kind == GpuUmdRecordedOp::OpExecuteIndirect) {
+            /* All the state of the list, but what bundles set themselves. */
+            SnapshotGraphics(op, cl);
+            op->Pso = from.Pso;
+            op->Topology = from.Topology;
+            op->StripCut = from.StripCut;
+            if (from.RootSig) op->RootSig = from.RootSig;
+            memcpy(op->RootArgs, from.RootArgs, sizeof(op->RootArgs));
+            InheritRootArgs(op->RootArgs, cl->GraphicsArgs);
+            if (from.NumVbs) {
+                op->NumVbs = from.NumVbs;
+                memcpy(op->Vbs, from.Vbs, sizeof(op->Vbs));
             }
-            op->Dst = (cl->NumRtvs > 0u) ? cl->Rtvs[0] : nullptr;
-            op->Dsv = cl->Dsv;
-            op->DsvFmt = cl->DsvFmt;
-            memcpy(op->BlendFactor, cl->BlendFactor, sizeof(op->BlendFactor));
-            op->StencilRef = cl->StencilRef;
-            op->Viewport = cl->Viewport;
-            op->HasViewport = cl->HasViewport;
-            op->Scissor = cl->Scissor;
-            op->HasScissor = cl->HasScissor;
+            if (from.HasIb) {
+                op->HasIb = true;
+                op->Ib = from.Ib;
+            }
         }
     }
-    /* Per D3D12 spec, PSO set in bundle persists on the direct command list after ExecuteBundle. */
+    /* What it set stays set. */
     if (bundle->CurPso) cl->CurPso = bundle->CurPso;
+    if (bundle->GraphicsRootSig) cl->GraphicsRootSig = bundle->GraphicsRootSig;
+    if (bundle->ComputeRootSig) cl->ComputeRootSig = bundle->ComputeRootSig;
+    GpuUmdRootArgState args[kMaxRootParams];
+    memcpy(args, bundle->GraphicsArgs, sizeof(args));
+    InheritRootArgs(args, cl->GraphicsArgs);
+    memcpy(cl->GraphicsArgs, args, sizeof(args));
+    memcpy(args, bundle->ComputeArgs, sizeof(args));
+    InheritRootArgs(args, cl->ComputeArgs);
+    memcpy(cl->ComputeArgs, args, sizeof(args));
+    if (bundle->NumVbs) {
+        cl->NumVbs = bundle->NumVbs;
+        memcpy(cl->Vbs, bundle->Vbs, sizeof(cl->Vbs));
+    }
+    if (bundle->HasIb) {
+        cl->HasIb = true;
+        cl->Ib = bundle->Ib;
+    }
 }
 
 VOID APIENTRY ClExecuteIndirect(
@@ -270,51 +324,25 @@ VOID APIENTRY ClExecuteIndirect(
     op->SrcOffset = argPlace.BaseAddress.UMD.Offset;
     op->CountBuf = cntBuf;
     op->CountOffset = countPlace.BaseAddress.UMD.Offset;
-    op->Pso = cl->CurPso;
-    bool isDispatch = false;
     for (UINT a = 0u; a < sig->NumArgs; ++a) {
-        if (sig->Args[a].Type == D3D12DDI_INDIRECT_ARGUMENT_TYPE_DISPATCH) {
-            isDispatch = true;
-            break;
-        }
+        if (sig->Args[a].Type == D3D12DDI_INDIRECT_ARGUMENT_TYPE_DISPATCH) op->IndirectDispatch = true;
     }
-    if (isDispatch) {
-        op->RootSig = cl->ComputeRootSig ? cl->ComputeRootSig : (cl->CurPso ? cl->CurPso->RootSig : nullptr);
+    SnapshotGraphics(op, cl);
+    if (op->IndirectDispatch) {
+        op->RootSig = cl->ComputeRootSig;
         memcpy(op->RootArgs, cl->ComputeArgs, sizeof(op->RootArgs));
-    } else {
-        op->RootSig = cl->GraphicsRootSig ? cl->GraphicsRootSig : (cl->CurPso ? cl->CurPso->RootSig : nullptr);
-        memcpy(op->RootArgs, cl->GraphicsArgs, sizeof(op->RootArgs));
     }
-    op->NumRtvs = cl->NumRtvs;
-    for (UINT i = 0u; i < cl->NumRtvs && i < SUNXI_D12_MAX_RTVS; ++i) {
-        op->Rtvs[i] = cl->Rtvs[i];
-        op->RtvFmts[i] = cl->RtvFmts[i];
-        op->RtvMipSlices[i] = cl->RtvMipSlices[i];
-        op->RtvArraySlices[i] = cl->RtvArraySlices[i];
-    }
-    op->Dst = (cl->NumRtvs > 0u) ? cl->Rtvs[0] : nullptr;
-    op->Dsv = cl->Dsv;
-    op->DsvFmt = cl->DsvFmt;
-    op->DsvMipSlice = cl->DsvMipSlice;
-    op->DsvArraySlice = cl->DsvArraySlice;
-    memcpy(op->BlendFactor, cl->BlendFactor, sizeof(op->BlendFactor));
-    op->StencilRef = cl->StencilRef;
-    op->HasDynDepthBias = cl->HasDynDepthBias;
-    op->DynDepthBias = cl->DynDepthBias;
-    op->DynDepthBiasClamp = cl->DynDepthBiasClamp;
-    op->DynSlopeScaledDepthBias = cl->DynSlopeScaledDepthBias;
-    op->Topology = cl->Topology;
-    op->NumVbs = cl->NumVbs;
-    memcpy(op->Vbs, cl->Vbs, sizeof(op->Vbs));
-    op->Ib = cl->Ib;
-    op->HasIb = cl->HasIb;
-    op->Viewport = cl->Viewport;
-    op->HasViewport = cl->HasViewport;
-    op->Scissor = cl->Scissor;
-    op->HasScissor = cl->HasScissor;
 }
 
-VOID APIENTRY ClResourceBarrier(D3D12DDI_HCOMMANDLIST, UINT, CONST D3D12DDIARG_RESOURCE_BARRIER_0022 *) {}
+VOID APIENTRY ClResourceBarrier(D3D12DDI_HCOMMANDLIST hCl, UINT num, CONST D3D12DDIARG_RESOURCE_BARRIER_0022 *)
+{
+    auto *cl = static_cast<GpuUmdCommandList *>(hCl.pDrvPrivate);
+    if (!cl || !num) return;
+    /* One is enough: it makes everything written so far visible. */
+    if (cl->OpCount && cl->Ops[cl->OpCount - 1u].Kind == GpuUmdRecordedOp::OpBarrier) return;
+    auto *op = AllocRecordedOp(cl);
+    if (op) op->Kind = GpuUmdRecordedOp::OpBarrier;
+}
 VOID APIENTRY ClBlt(D3D12DDI_HCOMMANDLIST, CONST D3D12DDIARG_BLT *) {}
 
 VOID APIENTRY ClPresent(
@@ -329,6 +357,7 @@ VOID APIENTRY ClPresent(
         pContexts->BroadcastContextCount = 0u;
     }
     if (!pArgs || !pPresent) return;
+    SettleQueue(q);
     GpuUmdResource *src = (pArgs->SurfacesToPresent > 0u && pArgs->phSurfacesToPresent)
         ? static_cast<GpuUmdResource *>(pArgs->phSurfacesToPresent[0].hSurface.pDrvPrivate) : nullptr;
     GpuUmdResource *dst = static_cast<GpuUmdResource *>(pArgs->hDstResource.pDrvPrivate);

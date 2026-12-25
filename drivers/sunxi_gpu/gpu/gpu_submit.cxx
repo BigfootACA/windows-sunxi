@@ -43,6 +43,13 @@ static VOID ShareAccount(SUNXI_GPU_BACKEND *gpu, ULONGLONG cur, ULONGLONG done)
     /* QPC ticks: KeQueryInterruptTimePrecise faults on this board (GPU 233/234 bugchecked 0x3B in it). */
     LARGE_INTEGER freq;
     const LONGLONG now = KeQueryPerformanceCounter(&freq).QuadPart;
+    struct {
+        ULONGLONG Seq;
+        LONGLONG Busy, Since;
+        ULONG Pid, Dm, Hwrt;
+    } ev[8];
+    ULONG nEv = 0u;
+    const bool trace = TraceLoggingProviderEnabled(SunxiTrace, 0, 0) != FALSE;
     KIRQL irql;
     KeAcquireSpinLock(&m->ShareLock, &irql);
     if (!m->ShareWindowStart) m->ShareWindowStart = now;
@@ -61,6 +68,15 @@ static VOID ShareAccount(SUNXI_GPU_BACKEND *gpu, ULONGLONG cur, ULONGLONG done)
         const UCHAR dm = m->FenceSlotDm[slot] < 6u ? m->FenceSlotDm[slot] : 0u;
         m->ShareByDm[dm]++;
         m->ShareBusyByDm[dm] += busy;
+        if (trace && nEv < ARRAYSIZE(ev)) {
+            ev[nEv].Seq = s;
+            ev[nEv].Pid = HandleToULong(pid);
+            ev[nEv].Dm = m->FenceSlotDm[slot];
+            ev[nEv].Hwrt = m->FenceSlotHwrt[slot];
+            ev[nEv].Busy = busy;
+            ev[nEv].Since = now - m->FenceSlotSubmitAt[slot];
+            ++nEv;
+        }
     }
     bool log = freq.QuadPart && now - m->ShareWindowStart >= 2 * freq.QuadPart;   /* 2 s */
     decltype(m->Share) snap;
@@ -77,6 +93,14 @@ static VOID ShareAccount(SUNXI_GPU_BACKEND *gpu, ULONGLONG cur, ULONGLONG done)
         m->ShareWindowStart = now;
     }
     KeReleaseSpinLock(&m->ShareLock, irql);
+    /* One event per job for a timeline: how long it ran (as charged above) and how long ago it was submitted. */
+    for (ULONG i = 0; i < nEv && freq.QuadPart; ++i) {
+        TraceLoggingWrite(SunxiTrace, "GpuDone",
+            TraceLoggingUInt64(ev[i].Seq, "Fence"), TraceLoggingUInt32(ev[i].Pid, "Pid"), TraceLoggingUInt32(ev[i].Dm, "Dm"),
+            TraceLoggingUInt32(ev[i].Hwrt, "Hwrt"),
+            TraceLoggingUInt32(static_cast<ULONG>(ev[i].Busy * 1000000 / freq.QuadPart), "BusyUs"),
+            TraceLoggingUInt32(static_cast<ULONG>(ev[i].Since * 1000000 / freq.QuadPart), "SinceSubmitUs"));
+    }
     if (log && window > 0) {
         /* Jobs by kind, with their mean charged time in us (render = combined geom+frag). */
         SunxiGpuLog("SUNXI_KMD: GPU jobs by kind over the window: render %lu (%lld us), frag %lu (%lld us), "
@@ -140,23 +164,15 @@ ULONGLONG AdvanceCompletedFence(SUNXI_GPU_BACKEND *gpu)
             break;
         }
     }
-    return done;
-}
-
-static bool IsFenceAlreadySignaled(SUNXI_GPU_BACKEND *gpu, ULONGLONG fenceSeq)
-{
-    if (fenceSeq == 0ULL) return true;
-    const ULONGLONG done = AdvanceCompletedFence(gpu);
-    if (fenceSeq <= done) return true;
-
-    const auto *m = &gpu->Submit;
-    if (!m->FencePage.Cpu) return false;
-    const ULONG slot = static_cast<ULONG>(fenceSeq & (kSunxiGpuFenceSlotCount - 1u));
-    ULONG v;
-    if (ReadFenceSlot(m, slot, fenceSeq, &v)) {
-        return v == PVR_SYNC_STATE_SIGNALED || v == PVR_SYNC_STATE_ERRORED;
+    if (auto *uf = reinterpret_cast<SUNXI_GPU_USER_FENCE_PAGE *>(
+            InterlockedCompareExchangePointer(reinterpret_cast<PVOID volatile *>(&m->UserFencePage), nullptr, nullptr))) {
+        const ULONGLONG prevUf = static_cast<ULONGLONG>(
+            ReadAcquire64(reinterpret_cast<volatile const LONG64 *>(&uf->completed_seq)));
+        if (done > prevUf) {
+            WriteRelease64(reinterpret_cast<volatile LONG64 *>(&uf->completed_seq), static_cast<LONG64>(done));
+        }
     }
-    return false;
+    return done;
 }
 
 struct FENCE_WAITER {
@@ -261,22 +277,33 @@ NTSTATUS SunxiGpuSubmitFlushMmu(SUNXI_GPU_BACKEND *gpu, bool wait)
     if (!gpu || !gpu->Submit.Initialized) return STATUS_INVALID_PARAMETER;
     if (!IsFwReady(gpu)) return STATUS_SUCCESS;
 
+    /* Lock-free fast-path: if no flush is pending AND none is currently in flight,
+     * no submitter can overtake an active KCCB_CMD_MMUCACHE (serialize-mmu-flush.patch). */
+    if (ReadAcquire(&gpu->Submit.PendingMmuFlushFlags) == 0 &&
+        ReadAcquire(&gpu->Submit.MmuFlushInFlight) == 0) {
+        return STATUS_SUCCESS;
+    }
+
     /*
      * expej serialize-mmu-flush.patch:
      * Hold MmuFlushLock from reading PendingMmuFlushFlags until KCCB_CMD_MMUCACHE
      * completes so no concurrent submitter can overtake an in-flight TLB flush.
      */
     KeWaitForSingleObject(&gpu->Submit.MmuFlushLock, Executive, KernelMode, FALSE, nullptr);
+    InterlockedExchange(&gpu->Submit.MmuFlushInFlight, 1);
 
     const ULONG flags = static_cast<ULONG>(
         InterlockedExchange(&gpu->Submit.PendingMmuFlushFlags, 0));
     if (flags == 0u) {
+        InterlockedExchange(&gpu->Submit.MmuFlushInFlight, 0);
         KeReleaseMutex(&gpu->Submit.MmuFlushLock, FALSE);
         return STATUS_SUCCESS;
     }
 
     PVR_FWIF_KCCB_CMD cmd = {};
     if (!PvrFwKccbBuildMmuCache(&cmd, sizeof(cmd), flags, gpu->FwRt.MmuCacheSync.FwAddr, 0u)) {
+        InterlockedOr(&gpu->Submit.PendingMmuFlushFlags, static_cast<LONG>(flags));
+        InterlockedExchange(&gpu->Submit.MmuFlushInFlight, 0);
         KeReleaseMutex(&gpu->Submit.MmuFlushLock, FALSE);
         return STATUS_INTERNAL_ERROR;
     }
@@ -293,6 +320,7 @@ NTSTATUS SunxiGpuSubmitFlushMmu(SUNXI_GPU_BACKEND *gpu, bool wait)
         InterlockedOr(&gpu->Submit.PendingMmuFlushFlags, static_cast<LONG>(flags));
     }
 
+    InterlockedExchange(&gpu->Submit.MmuFlushInFlight, 0);
     KeReleaseMutex(&gpu->Submit.MmuFlushLock, FALSE);
 
     const auto *kctrl = reinterpret_cast<volatile const PVR_CCB_CTRL *>(gpu->FwRt.KccbCtrl.Cpu);
@@ -320,6 +348,91 @@ NTSTATUS SunxiGpuSubmitFlushMmu(SUNXI_GPU_BACKEND *gpu, bool wait)
         TraceLoggingHexUInt32(mmuSyncVal, "MmuSyncVal"),
         TraceLoggingNTStatus(s, "Status"));
     return s;
+}
+
+/*
+ * Wait boost. A program that renders, reads the result back and shows it
+ * through another device keeps the CPU waiting for the new frame while the GPU
+ * still shows the last one. The two have nothing to do with each other, but
+ * contexts of one priority are served in order of submission (AIO Graphics
+ * Test, 1920x1080 full screen: 6.4 of the 10.5 ms waited were the last
+ * frame's). So a context whose newest job held up the CPU, three times in a
+ * row with unrelated jobs of its process ahead of it, gets the firmware's high
+ * priority, and so do the contexts whose jobs it needs; half a second without
+ * such a wait takes it back. Without jobs of the same process in front there
+ * is no boost, so nobody else's work is pushed back for nothing.
+ * m->Lock held.
+ */
+constexpr ULONG kPrioHigh = 2u;
+constexpr ULONG kBoostHits = 3u;
+constexpr ULONGLONG kBoostHold100ns = 500ull * 10000ull;
+
+static ULONG WaitBoostPriority(SUNXI_GPU_SUBMIT_MGR *m, SUNXI_GPU_FW_CTX_OBJ *ctx, ULONGLONG waitFence,
+                               const uint64_t *extraWaits, ULONG extraWaitCount)
+{
+    if (!g_SunxiGpuWaitBoost || !g_SunxiGpuFwCtxSwitch || ctx->Priority >= kPrioHigh) return ctx->Priority;
+    const ULONGLONG now = KeQueryInterruptTime();
+    if (ctx->LastFence && ctx->LastBehind &&
+        ReadAcquire64(&m->FenceSlotWaited[ctx->LastFence & (kSunxiGpuFenceSlotCount - 1u)]) ==
+            static_cast<LONG64>(ctx->LastFence)) {
+        if (ctx->BoostHits < kBoostHits) ++ctx->BoostHits;
+        ctx->BoostTime = now;
+    } else if (now - ctx->BoostTime > kBoostHold100ns) {
+        ctx->BoostHits = 0u;
+    }
+    if (ctx->BoostHits < kBoostHits) return ctx->Priority;
+    /* What this job needs is as urgent as the job itself. */
+    for (ULONG i = 0u; i <= extraWaitCount; ++i) {
+        const ULONGLONG f = i < extraWaitCount ? extraWaits[i] : waitFence;
+        const ULONG slot = static_cast<ULONG>(f & (kSunxiGpuFenceSlotCount - 1u));
+        if (!f || FenceGeneration(m, slot) != f || m->FenceSlotCtx[slot] == ctx->CtxHandle) continue;
+        SUNXI_GPU_FW_CTX_OBJ *dep = FindCtx(m, m->FenceSlotCtx[slot]);
+        if (dep && dep->OwnerPid == ctx->OwnerPid) {
+            dep->BoostHits = kBoostHits;
+            dep->BoostTime = now;
+        }
+    }
+    return kPrioHigh;
+}
+
+/* Are jobs of the process in flight that a new job (newFence) of ctx does not depend on? m->Lock held. */
+static bool UnrelatedJobsAhead(SUNXI_GPU_BACKEND *gpu, const SUNXI_GPU_FW_CTX_OBJ *ctx, HANDLE pid,
+                               ULONGLONG waitFence, const uint64_t *extraWaits, ULONG extraWaitCount,
+                               ULONGLONG newFence)
+{
+    auto *m = &gpu->Submit;
+    ULONGLONG f = static_cast<ULONGLONG>(ReadAcquire64(&gpu->CompletedFenceSeq)) + 1ULL;
+    if (f < newFence && newFence - f > 64ULL) f = newFence - 64ULL;
+    for (; f < newFence; ++f) {
+        const ULONG slot = static_cast<ULONG>(f & (kSunxiGpuFenceSlotCount - 1u));
+        if (FenceGeneration(m, slot) != f || m->FenceSlotPid[slot] != pid ||
+            m->FenceSlotCtx[slot] == ctx->CtxHandle || *FenceSlotPtr(m, slot) != PVR_SYNC_STATE_ACTIVE) {
+            continue;
+        }
+        bool needed = false;
+        for (ULONG i = 0u; i <= extraWaitCount && !needed; ++i) {
+            const ULONGLONG w = i < extraWaitCount ? extraWaits[i] : waitFence;
+            const ULONG ws = static_cast<ULONG>(w & (kSunxiGpuFenceSlotCount - 1u));
+            needed = w && FenceGeneration(m, ws) == w && m->FenceSlotCtx[ws] == m->FenceSlotCtx[slot];
+        }
+        if (!needed) return true;
+    }
+    return false;
+}
+
+/* The queue runs at priority prio from its next command on. m->Lock held; room for 64 bytes was checked. */
+static VOID QueuePriority(const SUNXI_GPU_FW_CTX_OBJ *ctx, SUNXI_GPU_FW_QUEUE *q, ULONG prio, ULONG jobRef)
+{
+    if (q->Prio == prio) return;
+    const LONG value = static_cast<LONG>(prio);
+    if (!PvrCccbAppendCmd(&q->Writer, PVR_CCCB_CMD_PRIORITY, 0u, jobRef, &value, sizeof(value))) return;
+    TraceLoggingWrite(SunxiTrace, "GpuWaitBoost",
+        TraceLoggingUInt32(ctx->CtxHandle, "CtxHandle"),
+        TraceLoggingUInt32(HandleToULong(ctx->OwnerPid), "Pid"),
+        TraceLoggingUInt32(q->Dm, "Dm"),
+        TraceLoggingUInt32(q->Prio, "Old"),
+        TraceLoggingUInt32(prio, "New"));
+    q->Prio = prio;
 }
 
 NTSTATUS SunxiGpuSubmitJob(
@@ -357,7 +470,8 @@ NTSTATUS SunxiGpuSubmitJobForPid(
     if (!IsFwReady(gpu)) return STATUS_DEVICE_NOT_READY;
     /* One FENCE command for wait_fence and the wait list (header and UFOs). */
     const ULONG waitListBytes = extraWaitCount ? 48u + 8u * (extraWaitCount + 1u) : 0u;
-    const LONGLONG tEntry = KeQueryPerformanceCounter(nullptr).QuadPart;
+    const bool traceSub = (TraceLoggingProviderEnabled(SunxiTrace, 0, 0) != FALSE);
+    const LONGLONG tEntry = traceSub ? KeQueryPerformanceCounter(nullptr).QuadPart : 0;
 
     /* Ensure FW fence UFO page is allocated. */
     if (!gpu->Submit.FencePage.Cpu) {
@@ -371,12 +485,13 @@ NTSTATUS SunxiGpuSubmitJobForPid(
      * does not wait. */
     NTSTATUS fs = SunxiGpuSubmitFlushMmu(gpu);
     if (!NT_SUCCESS(fs)) return fs;
-    const LONGLONG tFlushed = KeQueryPerformanceCounter(nullptr).QuadPart;
+    const LONGLONG tFlushed = traceSub ? KeQueryPerformanceCounter(nullptr).QuadPart : 0;
     LONGLONG tLocked = 0;
 
     auto *m = &gpu->Submit;
     const bool combined = ((req->flags & SUNXI_GPU_SUBMIT_FLAG_COMBINED_GEOM_FRAG) != 0u);
     const bool waitOnFrag = combined && ((req->flags & SUNXI_GPU_SUBMIT_FLAG_WAIT_ON_FRAG) != 0u);
+    const bool wantGeomFence = combined && ((req->flags & SUNXI_GPU_SUBMIT_FLAG_GEOM_FENCE) != 0u);
     /* BATCH (validated by the escape): cmdBytes holds commands of req->frag_bytes each. */
     const ULONG batchCmdBytes = ((req->flags & SUNXI_GPU_SUBMIT_FLAG_BATCH) != 0u && !combined) ? req->frag_bytes : 0u;
     const ULONG batchHeaderBytes = batchCmdBytes ? (cmdBytes / batchCmdBytes) * 48u : 0u;
@@ -390,7 +505,8 @@ NTSTATUS SunxiGpuSubmitJobForPid(
     SUNXI_GPU_FW_HWRT_OBJ *hwrtObj = nullptr;
     ULONG hwrtIdx = 0u;
     LONG resetGen = 0;
-    const ULONGLONG busyStart = KeQueryInterruptTime();
+    ULONGLONG busyStart = 0ULL;
+    ULONGLONG curDone = 0ULL;
 
     /*
      * This loop is left holding Submit.Lock with room for the job, or by a
@@ -449,8 +565,9 @@ NTSTATUS SunxiGpuSubmitJobForPid(
                 KeReleaseMutex(&m->Lock, FALSE);
                 return STATUS_INVALID_PARAMETER;
             }
-            const ULONG geomNeed = cmdBytes + 200u + (waitOnFrag ? 0u : waitListBytes);
-            const ULONG fragNeed = fragBytes + 200u + (waitOnFrag ? waitListBytes + 32u : 0u);
+            /* 64 of it for a PRIORITY command (QueuePriority). */
+            const ULONG geomNeed = cmdBytes + 264u + (waitOnFrag ? 0u : waitListBytes);
+            const ULONG fragNeed = fragBytes + 264u + (waitOnFrag ? waitListBytes + 32u : 0u);
             if (!PvrCccbCmdSeqFits(&ctx->Primary.Writer, geomNeed) ||
                 !PvrCccbCmdSeqFits(&ctx->Secondary.Writer, fragNeed)) {
                 busyWhy = "client CCB full";
@@ -462,30 +579,37 @@ NTSTATUS SunxiGpuSubmitJobForPid(
                 KeReleaseMutex(&m->Lock, FALSE);
                 return STATUS_INVALID_PARAMETER;
             }
-            if (!PvrCccbCmdSeqFits(&singleQ->Writer, cmdBytes + 160u + waitListBytes + batchHeaderBytes)) {
+            if (!PvrCccbCmdSeqFits(&singleQ->Writer, cmdBytes + 224u + waitListBytes + batchHeaderBytes)) {
                 busyWhy = "client CCB full";
             }
         }
 
-        /* Ensure the next per-job one-shot UFO slot is free (never clobber an in-flight job). */
+        /* Ensure the next per-job one-shot UFO slot(s) are free (never clobber an in-flight job). */
         if (!busyWhy) {
             const ULONGLONG candFence =
                 static_cast<ULONGLONG>(ReadAcquire64(&gpu->NextFenceSeq)) + 1ULL;
-            const ULONG candSlot = static_cast<ULONG>(candFence & (kSunxiGpuFenceSlotCount - 1u));
-            (void)AdvanceCompletedFence(gpu);
-            if (m->FenceSlotSeq[candSlot] != 0ULL && *FenceSlotPtr(m, candSlot) != PVR_SYNC_STATE_SIGNALED &&
-                *FenceSlotPtr(m, candSlot) != PVR_SYNC_STATE_ERRORED) {
-                busyWhy = "checkpoint slot in flight";
+            const ULONG needSlots = wantGeomFence ? 2u : 1u;
+            curDone = AdvanceCompletedFence(gpu);
+            for (ULONG k = 0u; k < needSlots; ++k) {
+                const ULONGLONG cf = candFence + k;
+                const ULONG candSlot = static_cast<ULONG>(cf & (kSunxiGpuFenceSlotCount - 1u));
+                if (m->FenceSlotSeq[candSlot] != 0ULL && *FenceSlotPtr(m, candSlot) != PVR_SYNC_STATE_SIGNALED &&
+                    *FenceSlotPtr(m, candSlot) != PVR_SYNC_STATE_ERRORED) {
+                    busyWhy = "checkpoint slot in flight";
+                    break;
+                }
             }
         }
 
         if (!busyWhy) {
-            tLocked = KeQueryPerformanceCounter(nullptr).QuadPart;
+            if (traceSub) tLocked = KeQueryPerformanceCounter(nullptr).QuadPart;
             break; /* Submit.Lock held */
         }
 
         KeReleaseMutex(&m->Lock, FALSE);
-        const ULONGLONG waited = (KeQueryInterruptTime() - busyStart) / 10000ULL;
+        const ULONGLONG nowInt = KeQueryInterruptTime();
+        if (busyStart == 0ULL) busyStart = nowInt;
+        const ULONGLONG waited = (nowInt - busyStart) / 10000ULL;
         if (waited >= kSubmitBusyWaitMs || !IsFwReady(gpu)) {
             SunxiGpuLog("SUNXI_KMD: SubmitJob BUSY (%s) ctx=%lu after %llu ms, fence next=%lld done=%lld\n",
                         busyWhy, req->ctx_handle, waited,
@@ -497,7 +621,7 @@ NTSTATUS SunxiGpuSubmitJobForPid(
 
     /* Check if wait_fence is still in-flight; only emit HW FENCE against its dedicated one-shot slot. */
     ULONG waitUfoFw = 0u;
-    if (req->wait_fence != 0ULL && !IsFenceAlreadySignaled(gpu, req->wait_fence)) {
+    if (req->wait_fence != 0ULL && !FenceDone(m, curDone, req->wait_fence)) {
         const ULONG wslot = static_cast<ULONG>(req->wait_fence & (kSunxiGpuFenceSlotCount - 1u));
         if (FenceGeneration(m, wslot) == req->wait_fence) {
             waitUfoFw = FenceSlotFwAddr(m, wslot);
@@ -516,7 +640,7 @@ NTSTATUS SunxiGpuSubmitJobForPid(
         if (waitUfoFw != 0u) waitUfos[waitUfoCount++] = waitUfoFw;
         for (ULONG i = 0u; i < extraWaitCount; ++i) {
             const ULONGLONG f = extraWaits[i];
-            if (f == 0ULL || f == req->wait_fence || IsFenceAlreadySignaled(gpu, f)) continue;
+            if (f == 0ULL || f == req->wait_fence || FenceDone(m, curDone, f)) continue;
             const ULONG fslot = static_cast<ULONG>(f & (kSunxiGpuFenceSlotCount - 1u));
             if (FenceGeneration(m, fslot) != f) continue;
             const ULONG ufo = FenceSlotFwAddr(m, fslot);
@@ -542,7 +666,7 @@ NTSTATUS SunxiGpuSubmitJobForPid(
     ULONGLONG rtWaitFence = 0ULL;
     if (combined && hwrtObj) {
         const ULONGLONG prev = hwrtObj->LastJobFence[hwrtIdx];
-        if (prev != 0ULL && (waitOnFrag || prev != req->wait_fence) && !IsFenceAlreadySignaled(gpu, prev)) {
+        if (prev != 0ULL && (waitOnFrag || prev != req->wait_fence) && !FenceDone(m, curDone, prev)) {
             const ULONG pslot = static_cast<ULONG>(prev & (kSunxiGpuFenceSlotCount - 1u));
             if (FenceGeneration(m, pslot) == prev) {
                 rtWaitUfoFw = FenceSlotFwAddr(m, pslot);
@@ -552,25 +676,52 @@ NTSTATUS SunxiGpuSubmitJobForPid(
     }
 
     const ULONG jobRef = m->NextJobRef++;
+    const LONGLONG submitNow = KeQueryPerformanceCounter(nullptr).QuadPart;
+    const HANDLE submitPid = PsGetCurrentProcessId();
+    ULONGLONG geomFence = 0ULL;
+    ULONG geomSlot = 0u;
+    ULONG geomUfoFw = 0u;
+    if (wantGeomFence) {
+        geomFence = static_cast<ULONGLONG>(InterlockedIncrement64(&gpu->NextFenceSeq));
+        geomSlot = static_cast<ULONG>(geomFence & (kSunxiGpuFenceSlotCount - 1u));
+        geomUfoFw = FenceSlotFwAddr(m, geomSlot);
+        *FenceSlotPtr(m, geomSlot) = PVR_SYNC_STATE_ACTIVE;
+        m->FenceSlotCtx[geomSlot] = req->ctx_handle;
+        m->FenceSlotHwrt[geomSlot] = req->hwrt_handle;
+        m->FenceSlotSubmitAt[geomSlot] = submitNow;
+        m->FenceSlotDm[geomSlot] = static_cast<UCHAR>(SunxiGpuDmGeom);
+        m->FenceSlotPid[geomSlot] = submitPid;
+        PublishFenceSlot(m, geomSlot, geomFence);
+    }
     const ULONGLONG sigFence = static_cast<ULONGLONG>(InterlockedIncrement64(&gpu->NextFenceSeq));
     const ULONG sigSlot = static_cast<ULONG>(sigFence & (kSunxiGpuFenceSlotCount - 1u));
     const ULONG jobUfoFw = FenceSlotFwAddr(m, sigSlot);
     *FenceSlotPtr(m, sigSlot) = PVR_SYNC_STATE_ACTIVE;
     m->FenceSlotCtx[sigSlot] = req->ctx_handle;
     m->FenceSlotHwrt[sigSlot] = req->hwrt_handle;
-    m->FenceSlotSubmitAt[sigSlot] = KeQueryPerformanceCounter(nullptr).QuadPart;
-    m->FenceSlotDm[sigSlot] = static_cast<UCHAR>(req->dm < 6u ? req->dm : 0u);
-    m->FenceSlotPid[sigSlot] = PsGetCurrentProcessId();
+    m->FenceSlotSubmitAt[sigSlot] = submitNow;
+    m->FenceSlotDm[sigSlot] = static_cast<UCHAR>(wantGeomFence ? SunxiGpuDmFrag : (req->dm < 6u ? req->dm : 0u));
+    m->FenceSlotPid[sigSlot] = submitPid;
     PublishFenceSlot(m, sigSlot, sigFence);
+
+    const ULONG prio = WaitBoostPriority(m, ctx, req->wait_fence, extraWaits, extraWaitCount);
+    ctx->LastFence = sigFence;
+    ctx->LastBehind = UnrelatedJobsAhead(gpu, ctx, submitPid, req->wait_fence, extraWaits, extraWaitCount,
+                                         wantGeomFence ? geomFence : sigFence);
 
     PVR_FWIF_KCCB_CMD kcmd = {};
     NTSTATUS s = STATUS_SUCCESS;
 
     if (combined) {
-        const ULONG gfSlot = (m->GeomToFragSeq++) % kSunxiGpuGfSlotCount;
-        const ULONG gfUfoFw = GfSlotFwAddr(m, gfSlot);
-        *GfSlotPtr(m, gfSlot) = PVR_SYNC_STATE_ACTIVE;
-        KeMemoryBarrier();
+        QueuePriority(ctx, &ctx->Primary, prio, jobRef);
+        QueuePriority(ctx, &ctx->Secondary, prio, jobRef);
+        ULONG gfUfoFw = geomUfoFw;
+        if (!wantGeomFence) {
+            const ULONG gfSlot = (m->GeomToFragSeq++) % kSunxiGpuGfSlotCount;
+            gfUfoFw = GfSlotFwAddr(m, gfSlot);
+            *GfSlotPtr(m, gfSlot) = PVR_SYNC_STATE_ACTIVE;
+            KeMemoryBarrier();
+        }
 
         if (!waitOnFrag) {
             if (waitUfoFw != 0u) {
@@ -637,6 +788,7 @@ NTSTATUS SunxiGpuSubmitJobForPid(
             ctx->CtxObj.FwAddr + ctx->Secondary.CtxOffset, fragWoff, ctx->Secondary.Writer.wrap_mask,
             hwrtCleanupFw, fragPrOnly);
     } else {
+        QueuePriority(ctx, singleQ, prio, jobRef);
         if (waitUfoFw != 0u) {
             (void)PvrCccbAppendFence(&singleQ->Writer, waitUfoFw, PVR_SYNC_STATE_SIGNALED, fragPrOnly);
         }
@@ -674,15 +826,15 @@ NTSTATUS SunxiGpuSubmitJobForPid(
             ctx->CtxObj.FwAddr + singleQ->CtxOffset, woff, singleQ->Writer.wrap_mask, kickCleanup);
     }
 
-    const LONGLONG tBuilt = KeQueryPerformanceCounter(nullptr).QuadPart;
+    const LONGLONG tBuilt = traceSub ? KeQueryPerformanceCounter(nullptr).QuadPart : 0;
     KeReleaseMutex(&m->Lock, FALSE);
 
     ULONG kslot = 0u, rtn = 0u;
     /* Time spent waiting for the kick lock and for the firmware to take the kick (ETW). */
-    LARGE_INTEGER qpf;
-    const LONGLONG tLock = KeQueryPerformanceCounter(&qpf).QuadPart;
+    LARGE_INTEGER qpf = {};
+    const LONGLONG tLock = traceSub ? KeQueryPerformanceCounter(&qpf).QuadPart : 0;
     KeWaitForSingleObject(&gpu->SubmitLock, Executive, KernelMode, FALSE, nullptr);
-    const LONGLONG tKick = KeQueryPerformanceCounter(nullptr).QuadPart;
+    const LONGLONG tKick = traceSub ? KeQueryPerformanceCounter(nullptr).QuadPart : 0;
     if (InterlockedCompareExchange(&m->ResetGen, 0, 0) != resetGen) {
         /*
          * A hard reset ran between building the commands and this kick: the
@@ -709,22 +861,27 @@ NTSTATUS SunxiGpuSubmitJobForPid(
          * still waits for room in SunxiGpuFwSendKccbCmd.
          */
         g_SunxiGpuKickWaitExecuted ? SunxiKccbWaitExecuted : SunxiKccbWaitNone, &kslot, &rtn);
-    const LONGLONG tDone = KeQueryPerformanceCounter(nullptr).QuadPart;
+    const LONGLONG tDone = traceSub ? KeQueryPerformanceCounter(nullptr).QuadPart : 0;
     KeReleaseMutex(&gpu->SubmitLock, FALSE);
-    InterlockedIncrement64(&m->StatSubN);
-    InterlockedAdd64(&m->StatSubBytes, static_cast<LONG64>(cmdBytes) + fragBytes);
-    InterlockedAdd64(&m->StatSubFlushQpc, tFlushed - tEntry);
-    InterlockedAdd64(&m->StatSubLockQpc, tLocked - tFlushed);
-    InterlockedAdd64(&m->StatSubBuildQpc, tBuilt - tLocked);
-    InterlockedAdd64(&m->StatSubKickQpc, tDone - tBuilt);
-    InterlockedAdd64(&m->StatSubTotalQpc, KeQueryPerformanceCounter(nullptr).QuadPart - tEntry);
-    const ULONG lockUs = static_cast<ULONG>(((tKick - tLock) * 1000000LL) / qpf.QuadPart);
-    const ULONG kickUs = static_cast<ULONG>(((tDone - tKick) * 1000000LL) / qpf.QuadPart);
+    if (traceSub) {
+        InterlockedIncrement64(&m->StatSubN);
+        InterlockedAdd64(&m->StatSubBytes, static_cast<LONG64>(cmdBytes) + fragBytes);
+        InterlockedAdd64(&m->StatSubFlushQpc, tFlushed - tEntry);
+        InterlockedAdd64(&m->StatSubLockQpc, tLocked - tFlushed);
+        InterlockedAdd64(&m->StatSubBuildQpc, tBuilt - tLocked);
+        InterlockedAdd64(&m->StatSubKickQpc, tDone - tBuilt);
+        InterlockedAdd64(&m->StatSubTotalQpc, KeQueryPerformanceCounter(nullptr).QuadPart - tEntry);
+    }
+    const ULONG lockUs = (traceSub && qpf.QuadPart) ? static_cast<ULONG>(((tKick - tLock) * 1000000LL) / qpf.QuadPart) : 0u;
+    const ULONG kickUs = (traceSub && qpf.QuadPart) ? static_cast<ULONG>(((tDone - tKick) * 1000000LL) / qpf.QuadPart) : 0u;
 
     if (NT_SUCCESS(s)) {
         *outSignalFence = sigFence;
     } else {
         /* Never stall CompletedFenceSeq if the KCCB kick itself failed. */
+        if (wantGeomFence) {
+            *FenceSlotPtr(m, geomSlot) = PVR_SYNC_STATE_SIGNALED;
+        }
         *FenceSlotPtr(m, sigSlot) = PVR_SYNC_STATE_SIGNALED;
         KeMemoryBarrier();
         SunxiGpuSubmitWakeFenceWaiters(gpu, false);
@@ -784,6 +941,24 @@ VOID SunxiGpuSubmitWakeFenceWaiters(SUNXI_GPU_BACKEND *gpu, bool all)
     auto *m = &gpu->Submit;
     const ULONGLONG done = AdvanceCompletedFence(gpu);
 
+    /* Publish out-of-order signaled checkpoint slots (e.g. GEOM_FENCE completing
+     * while an earlier FRAG is still running) into the read-only user fence page
+     * so userspace spins/queries complete with 0 syscalls. */
+    if (auto *uf = reinterpret_cast<SUNXI_GPU_USER_FENCE_PAGE *>(
+            InterlockedCompareExchangePointer(reinterpret_cast<PVOID volatile *>(&m->UserFencePage), nullptr, nullptr))) {
+        const ULONGLONG lastSub = static_cast<ULONGLONG>(ReadAcquire64(&gpu->NextFenceSeq));
+        const ULONGLONG scanEnd = (lastSub > done + 16ULL) ? (done + 16ULL) : lastSub;
+        for (ULONGLONG seq = done + 1ULL; seq <= scanEnd; ++seq) {
+            const ULONG slot = static_cast<ULONG>(seq & (kSunxiGpuFenceSlotCount - 1u));
+            ULONG v;
+            if (ReadFenceSlot(m, slot, seq, &v) &&
+                (v == PVR_SYNC_STATE_SIGNALED || v == PVR_SYNC_STATE_ERRORED)) {
+                WriteRelease64(reinterpret_cast<volatile LONG64 *>(&uf->signaled_seq[slot]),
+                               static_cast<LONG64>(seq));
+            }
+        }
+    }
+
     KIRQL irql;
     KeAcquireSpinLock(&m->FenceWaitLock, &irql);
     for (LIST_ENTRY *e = m->FenceWaiters.Flink; e != &m->FenceWaiters; e = e->Flink) {
@@ -793,6 +968,135 @@ VOID SunxiGpuSubmitWakeFenceWaiters(SUNXI_GPU_BACKEND *gpu, bool all)
         }
     }
     KeReleaseSpinLock(&m->FenceWaitLock, irql);
+}
+
+static NTSTATUS EnsureUserFencePageLocked(SUNXI_GPU_BACKEND *gpu)
+{
+    auto *m = &gpu->Submit;
+    if (m->UserFencePage && m->UserFenceSection) return STATUS_SUCCESS;
+
+    constexpr SIZE_T kMapBytes = 2u * PAGE_SIZE;
+    static_assert(sizeof(SUNXI_GPU_USER_FENCE_PAGE) <= kMapBytes, "User fence page exceeds 8 KiB");
+
+    LARGE_INTEGER maxSize = {};
+    maxSize.QuadPart = static_cast<LONGLONG>(kMapBytes);
+    OBJECT_ATTRIBUTES oa;
+    InitializeObjectAttributes(&oa, nullptr, OBJ_KERNEL_HANDLE, nullptr, nullptr);
+
+    HANDLE sec = nullptr;
+    NTSTATUS s = ZwCreateSection(&sec, SECTION_ALL_ACCESS, &oa, &maxSize, PAGE_READWRITE, SEC_COMMIT, nullptr);
+    if (!NT_SUCCESS(s)) return s;
+
+    PVOID secObj = nullptr;
+    s = ObReferenceObjectByHandle(sec, SECTION_ALL_ACCESS, nullptr, KernelMode, &secObj, nullptr);
+    if (!NT_SUCCESS(s)) {
+        ZwClose(sec);
+        return s;
+    }
+
+    PVOID sysVa = nullptr;
+    SIZE_T viewSize = kMapBytes;
+    s = MmMapViewInSystemSpace(secObj, &sysVa, &viewSize);
+    if (!NT_SUCCESS(s) || !sysVa || viewSize < kMapBytes) {
+        if (sysVa) (void)MmUnmapViewInSystemSpace(sysVa);
+        ObDereferenceObject(secObj);
+        ZwClose(sec);
+        return NT_SUCCESS(s) ? STATUS_INSUFFICIENT_RESOURCES : s;
+    }
+
+    PMDL mdl = IoAllocateMdl(sysVa, static_cast<ULONG>(kMapBytes), FALSE, FALSE, nullptr);
+    if (!mdl) {
+        (void)MmUnmapViewInSystemSpace(sysVa);
+        ObDereferenceObject(secObj);
+        ZwClose(sec);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    bool locked = false;
+    __try {
+        MmProbeAndLockPages(mdl, KernelMode, IoModifyAccess);
+        locked = true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        s = GetExceptionCode();
+    }
+    if (!locked) {
+        IoFreeMdl(mdl);
+        (void)MmUnmapViewInSystemSpace(sysVa);
+        ObDereferenceObject(secObj);
+        ZwClose(sec);
+        return s;
+    }
+
+    auto *uf = static_cast<SUNXI_GPU_USER_FENCE_PAGE *>(
+        MmGetSystemAddressForMdlSafe(mdl, NormalPagePriority | MdlMappingNoExecute));
+    if (!uf) {
+        MmUnlockPages(mdl);
+        IoFreeMdl(mdl);
+        (void)MmUnmapViewInSystemSpace(sysVa);
+        ObDereferenceObject(secObj);
+        ZwClose(sec);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    RtlZeroMemory(uf, kMapBytes);
+    uf->magic = SUNXI_GPU_USER_FENCE_MAGIC;
+    uf->slot_count = kSunxiGpuFenceSlotCount;
+    uf->completed_seq = static_cast<ULONGLONG>(ReadAcquire64(&gpu->CompletedFenceSeq));
+    KeMemoryBarrier();
+
+    m->UserFenceSection = sec;
+    m->UserFenceSectionObj = secObj;
+    m->UserFenceSysVa = sysVa;
+    m->UserFenceMdl = mdl;
+    InterlockedExchangePointer(reinterpret_cast<PVOID volatile *>(&m->UserFencePage), uf);
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS SunxiGpuSubmitMapUserFencePage(SUNXI_GPU_BACKEND *gpu, ULONGLONG *outUserVa, ULONG *outBytes)
+{
+    if (!gpu || !gpu->Submit.Initialized || !outUserVa || !outBytes) return STATUS_INVALID_PARAMETER;
+    auto *m = &gpu->Submit;
+
+    KeWaitForSingleObject(&m->Lock, Executive, KernelMode, FALSE, nullptr);
+    NTSTATUS s = EnsureUserFencePageLocked(gpu);
+    HANDLE sec = NT_SUCCESS(s) ? m->UserFenceSection : nullptr;
+    KeReleaseMutex(&m->Lock, FALSE);
+    if (!NT_SUCCESS(s) || !sec) return NT_SUCCESS(s) ? STATUS_INSUFFICIENT_RESOURCES : s;
+
+    PVOID userVa = nullptr;
+    SIZE_T viewSize = 2u * PAGE_SIZE;
+    s = ZwMapViewOfSection(sec, ZwCurrentProcess(), &userVa, 0u, 0u, nullptr, &viewSize,
+                           ViewUnmap, 0u, PAGE_READONLY);
+    if (!NT_SUCCESS(s) || !userVa) {
+        return NT_SUCCESS(s) ? STATUS_INSUFFICIENT_RESOURCES : s;
+    }
+    *outUserVa = reinterpret_cast<ULONGLONG>(userVa);
+    *outBytes = static_cast<ULONG>(viewSize);
+    return STATUS_SUCCESS;
+}
+
+VOID SunxiGpuSubmitFreeUserFencePage(SUNXI_GPU_SUBMIT_MGR *mgr)
+{
+    if (!mgr) return;
+    InterlockedExchangePointer(reinterpret_cast<PVOID volatile *>(&mgr->UserFencePage), nullptr);
+    KeMemoryBarrier();
+    if (mgr->UserFenceMdl) {
+        MmUnlockPages(mgr->UserFenceMdl);
+        IoFreeMdl(mgr->UserFenceMdl);
+        mgr->UserFenceMdl = nullptr;
+    }
+    if (mgr->UserFenceSysVa) {
+        (void)MmUnmapViewInSystemSpace(mgr->UserFenceSysVa);
+        mgr->UserFenceSysVa = nullptr;
+    }
+    if (mgr->UserFenceSectionObj) {
+        ObDereferenceObject(mgr->UserFenceSectionObj);
+        mgr->UserFenceSectionObj = nullptr;
+    }
+    if (mgr->UserFenceSection) {
+        ZwClose(mgr->UserFenceSection);
+        mgr->UserFenceSection = nullptr;
+    }
 }
 
 VOID SunxiGpuSubmitWaitFence(
@@ -853,6 +1157,10 @@ VOID SunxiGpuSubmitWaitFence(
             YieldProcessor();
         }
     }
+
+    /* This job holds up the CPU: see WaitBoostPriority. */
+    InterlockedExchange64(&m->FenceSlotWaited[fenceSeq & (kSunxiGpuFenceSlotCount - 1u)],
+                          static_cast<LONG64>(fenceSeq));
 
     FENCE_WAITER w;
     w.Seq = fenceSeq;

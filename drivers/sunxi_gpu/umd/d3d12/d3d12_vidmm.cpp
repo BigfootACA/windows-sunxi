@@ -35,28 +35,46 @@ bool LoadPvrBridge(PvrD12Bridge &b)
         return false;
     }
     b.Module = mod;
-    b.CreateContext  = reinterpret_cast<PFN_SunxiPvrD12CreateContext>(GetProcAddress(mod, "SunxiPvrD12CreateContext"));
-    b.DestroyContext = reinterpret_cast<PFN_SunxiPvrD12DestroyContext>(GetProcAddress(mod, "SunxiPvrD12DestroyContext"));
-    b.CompileShader  = reinterpret_cast<PFN_SunxiPvrD12CompileShader>(GetProcAddress(mod, "SunxiPvrD12CompileShader"));
-    b.DestroyShader  = reinterpret_cast<PFN_SunxiPvrD12DestroyShader>(GetProcAddress(mod, "SunxiPvrD12DestroyShader"));
-    b.Dispatch       = reinterpret_cast<PFN_SunxiPvrD12Dispatch>(GetProcAddress(mod, "SunxiPvrD12Dispatch"));
-    b.Draw           = reinterpret_cast<PFN_SunxiPvrD12Draw>(GetProcAddress(mod, "SunxiPvrD12Draw"));
-    b.SyncCpu        = reinterpret_cast<PFN_SunxiPvrD12SyncCpu>(GetProcAddress(mod, "SunxiPvrD12SyncCpu"));
-    b.EvictPtr       = reinterpret_cast<PFN_SunxiPvrD12EvictPtr>(GetProcAddress(mod, "SunxiPvrD12EvictPtr"));
-    b.InvalidateTex  = reinterpret_cast<PFN_SunxiPvrD12InvalidateTex>(GetProcAddress(mod, "SunxiPvrD12InvalidateTex"));
-    b.CopyTex        = reinterpret_cast<PFN_SunxiPvrD12CopyTex>(GetProcAddress(mod, "SunxiPvrD12CopyTex"));
-    b.ShareExport    = reinterpret_cast<PFN_SunxiPvrD12ShareExport>(GetProcAddress(mod, "SunxiPvrD12ShareExport"));
-    b.ShareImport    = reinterpret_cast<PFN_SunxiPvrD12ShareImport>(GetProcAddress(mod, "SunxiPvrD12ShareImport"));
-    b.Present        = reinterpret_cast<PFN_SunxiPvrD12Present>(GetProcAddress(mod, "SunxiPvrD12Present"));
-    b.CacheControl   = reinterpret_cast<PFN_SunxiPvrD12CacheControl>(GetProcAddress(mod, "SunxiPvrD12CacheControl"));
-    b.CacheStats     = reinterpret_cast<PFN_SunxiPvrD12CacheStats>(GetProcAddress(mod, "SunxiPvrD12CacheStats"));
-    b.VideoDecodeCreate  = reinterpret_cast<PFN_SunxiPvrD12VideoDecodeCreate>(GetProcAddress(mod, "SunxiPvrD12VideoDecodeCreate"));
-    b.VideoDecodeDestroy = reinterpret_cast<PFN_SunxiPvrD12VideoDecodeDestroy>(GetProcAddress(mod, "SunxiPvrD12VideoDecodeDestroy"));
-    b.VideoDecodeFrame   = reinterpret_cast<PFN_SunxiPvrD12VideoDecodeFrame>(GetProcAddress(mod, "SunxiPvrD12VideoDecodeFrame"));
-    b.CopyBuf            = reinterpret_cast<PFN_SunxiPvrD12CopyBuf>(GetProcAddress(mod, "SunxiPvrD12CopyBuf"));
-    if (!b.CreateContext || !b.DestroyContext || !b.CompileShader ||
-        !b.DestroyShader || !b.Dispatch || !b.Draw) {
-        TraceFmt(L"sunxi_gpu_d3d12: sunxi_gpu_umd.dll missing SunxiPvrD12* exports");
+    bool complete = true;
+#define LOAD(member, name) do { \
+        b.member = reinterpret_cast<PFN_##name>(reinterpret_cast<void *>(GetProcAddress(mod, #name))); \
+        complete = complete && b.member; \
+    } while (0)
+    LOAD(CreateContext, SunxiPvrD12CreateContext);
+    LOAD(DestroyContext, SunxiPvrD12DestroyContext);
+    LOAD(CompileShader, SunxiD12CompileShader);
+    LOAD(DestroyShader, SunxiPvrD12DestroyShader);
+    LOAD(ShaderUsed, SunxiD12ShaderUsed);
+    LOAD(VertexStreamOut, SunxiD12VertexStreamOut);
+    LOAD(Dispatch, SunxiD12Dispatch);
+    LOAD(Draw, SunxiD12Draw);
+    LOAD(ClearRtv, SunxiD12ClearRtv);
+    LOAD(ClearDsv, SunxiD12ClearDsv);
+    LOAD(ClearUav, SunxiD12ClearUav);
+    LOAD(CopyBuffer, SunxiD12CopyBuffer);
+    LOAD(CopyTexture, SunxiD12CopyTexture);
+    LOAD(Resolve, SunxiD12Resolve);
+    LOAD(QueryCreate, SunxiD12QueryCreate);
+    LOAD(QueryDestroy, SunxiD12QueryDestroy);
+    LOAD(QueryBegin, SunxiD12QueryBegin);
+    LOAD(QueryEnd, SunxiD12QueryEnd);
+    LOAD(QueryResult, SunxiD12QueryResult);
+    LOAD(Barrier, SunxiD12Barrier);
+    LOAD(EndExecute, SunxiD12EndExecute);
+    LOAD(SyncCpu, SunxiPvrD12SyncCpu);
+    LOAD(Evict, SunxiD12Evict);
+    LOAD(InvalidateTex, SunxiPvrD12InvalidateTex);
+    LOAD(ShareExport, SunxiPvrD12ShareExport);
+    LOAD(ShareImport, SunxiPvrD12ShareImport);
+    LOAD(Present, SunxiPvrD12Present);
+    LOAD(CacheControl, SunxiPvrD12CacheControl);
+    LOAD(CacheStats, SunxiPvrD12CacheStats);
+    LOAD(VideoDecodeCreate, SunxiPvrD12VideoDecodeCreate);
+    LOAD(VideoDecodeDestroy, SunxiPvrD12VideoDecodeDestroy);
+    LOAD(VideoDecodeFrame, SunxiPvrD12VideoDecodeFrame);
+#undef LOAD
+    if (!complete) {
+        TraceFmt(L"sunxi_gpu_d3d12: %ls is not of the same version", kUmdDllName);
         FreeLibrary(mod);
         memset(&b, 0, sizeof(b));
         return false;
@@ -307,34 +325,89 @@ void UnregisterVidMmResource(GpuUmdDevice *dev, GpuUmdResource *r)
     ReleaseSRWLockExclusive(&dev->ResLock);
 }
 
+/* The resource at a GPU address: the smallest that contains it, a buffer rather than its heap. */
+static bool FindGpuVa(GpuUmdDevice *dev, D3D12DDI_GPU_VIRTUAL_ADDRESS va, GpuUmdResource *out, UINT64 *offset)
+{
+    if (!dev || !va) return false;
+    const GpuUmdResource *best = nullptr;
+    AcquireSRWLockShared(&dev->ResLock);
+    for (const GpuUmdResource *r = dev->ResHead; r; r = r->ListNext) {
+        const UINT64 bytes = r->LogicalBytes ? r->LogicalBytes : r->AllocBytes;
+        if (r->CpuBase && va >= r->GpuVa && va < r->GpuVa + bytes &&
+            (!best || bytes < (best->LogicalBytes ? best->LogicalBytes : best->AllocBytes))) best = r;
+    }
+    if (best) {
+        *out = *best;
+        *offset = va - best->GpuVa;
+    }
+    ReleaseSRWLockShared(&dev->ResLock);
+    return best != nullptr;
+}
+
 bool ResolveGpuVa(GpuUmdDevice *dev, D3D12DDI_GPU_VIRTUAL_ADDRESS va,
                   void **outCpu, UINT64 *outAvailBytes)
 {
-    if (!dev || !va) return false;
-    bool found = false;
-    AcquireSRWLockShared(&dev->ResLock);
-    for (GpuUmdResource *r = dev->ResHead; r; r = r->ListNext) {
-        if (va >= r->GpuVa && va < r->GpuVa + r->AllocBytes && r->CpuBase) {
-            const UINT64 off = va - r->GpuVa;
-            if (outCpu) *outCpu = static_cast<BYTE *>(r->CpuBase) + off;
-            if (outAvailBytes) {
-                const UINT64 lim = r->LogicalBytes ? r->LogicalBytes : r->AllocBytes;
-                *outAvailBytes = (off < lim) ? (lim - off) : (r->AllocBytes - off);
-            }
-            found = true;
-            break;
-        }
-    }
-    ReleaseSRWLockShared(&dev->ResLock);
-    return found;
+    GpuUmdResource r;
+    UINT64 off = 0u;
+    if (!FindGpuVa(dev, va, &r, &off)) return false;
+    if (outCpu) *outCpu = static_cast<BYTE *>(r.CpuBase) + off;
+    if (outAvailBytes) *outAvailBytes = (r.LogicalBytes ? r.LogicalBytes : r.AllocBytes) - off;
+    return true;
+}
+
+/* ---------- Memory as the bridge wants it ---------- */
+
+UINT32 MemoryKind(const GpuUmdResource *r)
+{
+    return r->IsUploadHeap ? SUNXI_D12_MEM_UPLOAD : r->IsReadbackHeap ? SUNXI_D12_MEM_READBACK : SUNXI_D12_MEM_DEFAULT;
+}
+
+/* bytes from offset on in a buffer; cut at its end */
+SunxiD12BufView BufferRange(const GpuUmdResource *r, UINT64 offset, UINT64 bytes)
+{
+    SunxiD12BufView v = {};
+    if (!r || !r->CpuBase || !r->HeapBase) return v;
+    const UINT64 total = r->LogicalBytes ? r->LogicalBytes : r->AllocBytes;
+    if (offset >= total) return v;
+    v.base = r->HeapBase;
+    v.base_bytes = r->HeapBytes;
+    v.offset = static_cast<UINT64>(static_cast<BYTE *>(r->CpuBase) - r->HeapBase) + offset;
+    v.bytes = (bytes < total - offset) ? bytes : (total - offset);
+    v.kind = MemoryKind(r);
+    return v;
+}
+
+SunxiD12BufView BufferAt(GpuUmdDevice *dev, D3D12DDI_GPU_VIRTUAL_ADDRESS va, UINT64 bytes)
+{
+    GpuUmdResource r;
+    UINT64 off = 0u;
+    return FindGpuVa(dev, va, &r, &off) ? BufferRange(&r, off, bytes) : SunxiD12BufView{};
+}
+
+SunxiD12Tex TextureOf(const GpuUmdResource *r)
+{
+    SunxiD12Tex t = {};
+    if (!r || !r->CpuBase || r->Type == D3D12DDI_RT_BUFFER) return t;
+    t.key = r->CpuBase;
+    t.type = (r->Type == D3D12DDI_RT_TEXTURE1D) ? 1u : (r->Type == D3D12DDI_RT_TEXTURE3D) ? 3u : 2u;
+    t.width = r->Width ? r->Width : 1u;
+    t.height = (t.type == 1u || !r->Height) ? 1u : r->Height;
+    t.depth_or_array = r->DepthOrArraySize ? r->DepthOrArraySize : 1u;
+    t.mips = r->MipLevels ? r->MipLevels : 1u;
+    t.samples = r->SampleCount > 1u ? r->SampleCount : 1u;
+    t.dxgi_format = static_cast<UINT32>(r->Format);
+    t.flags = r->TexFlags;
+    t.row_pitch = r->RowPitch;
+    t.alloc_bytes = r->AllocBytes;
+    return t;
 }
 
 void FreeVidMmResource(GpuUmdResource *r)
 {
     if (!r || !r->Device) return;
     GpuUmdDevice *dev = r->Device;
-    if (r->CpuBase && dev->PvrCtx && dev->PvrBridge.EvictPtr) {
-        dev->PvrBridge.EvictPtr(dev->PvrCtx, r->CpuBase);
+    if (r->CpuBase && dev->PvrCtx) {
+        dev->PvrBridge.Evict(dev->PvrCtx, r->CpuBase, r->AllocBytes, nullptr);
     }
     if (!r->KmtAlloc) {
         if (r->OpenedShadowCpu && r->CpuBase) {
@@ -508,6 +581,7 @@ void ReleaseQueue(GpuUmdCommandQueue *q)
 {
     if (!q || !q->Device) return;
     GpuUmdDevice *dev = q->Device;
+    DestroyQueueWorker(q);
     if (q->KmtContext) {
         D3DDDICB_DESTROYCONTEXT d = {};
         d.hContext = q->KmtContext;

@@ -51,13 +51,6 @@ static bool Is10BitDecodeProfile(const GUID &g)
            (memcmp(&g, &kSunxiD3d12DecodeProfiles[5], sizeof(GUID)) == 0);
 }
 
-static bool IsSupportedVideoProcessFormat(DXGI_FORMAT fmt)
-{
-    return fmt == DXGI_FORMAT_NV12 || fmt == DXGI_FORMAT_P010 ||
-           fmt == DXGI_FORMAT_B8G8R8A8_UNORM || fmt == DXGI_FORMAT_R8G8B8A8_UNORM ||
-           fmt == DXGI_FORMAT_B8G8R8X8_UNORM || fmt == DXGI_FORMAT_R10G10B10A2_UNORM;
-}
-
 static HRESULT APIENTRY DdiVideoGetCapsImpl(D3D12DDI_HDEVICE, CONST D3D12DDIARG_VIDEO_GETCAPS_0020 *pArgs)
 {
     if (!pArgs || !pArgs->pData) return E_INVALIDARG;
@@ -188,8 +181,8 @@ static HRESULT APIENTRY DdiVideoGetCapsImpl(D3D12DDI_HDEVICE, CONST D3D12DDIARG_
     case D3D12DDICAPS_TYPE_VIDEO_0020_PROCESS_SUPPORT: {
         if (pArgs->DataSize < sizeof(D3D12DDI_VIDEO_PROCESS_SUPPORT_DATA_0032)) return E_INVALIDARG;
         auto *d = static_cast<D3D12DDI_VIDEO_PROCESS_SUPPORT_DATA_0032 *>(pArgs->pData);
-        const bool ok = IsSupportedVideoProcessFormat(d->InputSample.Format.Format) &&
-                        IsSupportedVideoProcessFormat(d->OutputFormat.Format);
+        const bool ok = IsVideoProcessSupported(d->InputSample.Format.Format, d->InputSample.Format.ColorSpace,
+                                                d->OutputFormat.Format, d->OutputFormat.ColorSpace);
         d->SupportFlags = ok ? D3D12DDI_VIDEO_PROCESS_SUPPORT_FLAG_0022_SUPPORTED
                              : D3D12DDI_VIDEO_PROCESS_SUPPORT_FLAG_0022_NONE;
         d->ScaleSupport.OutputSizeRange = { 4096u, 2304u, 16u, 16u };
@@ -320,29 +313,6 @@ HRESULT APIENTRY DdiCreateVideoDecoderHeap(D3D12DDI_HDEVICE, CONST D3D12DDIARG_C
 }
 VOID APIENTRY DdiDestroyVideoDecoderHeap(D3D12DDI_HDEVICE, D3D12DDI_HVIDEODECODERHEAP_0032) {}
 
-SIZE_T APIENTRY DdiCalcVideoProcessorSize0043(D3D12DDI_HDEVICE, CONST D3D12DDIARG_CREATE_VIDEO_PROCESSOR_0043 *) { return sizeof(GpuUmdVideoProcessor); }
-HRESULT APIENTRY DdiCreateVideoProcessor0043(D3D12DDI_HDEVICE, CONST D3D12DDIARG_CREATE_VIDEO_PROCESSOR_0043 *pArgs, D3D12DDI_HVIDEOPROCESSOR_0020 hVp)
-{
-    auto *vp = static_cast<GpuUmdVideoProcessor *>(hVp.pDrvPrivate);
-    if (!vp || !pArgs) return E_INVALIDARG;
-    memset(vp, 0, sizeof(*vp));
-    vp->NodeMask = pArgs->NodeMask ? pArgs->NodeMask : 1u;
-    vp->OutputFormat = pArgs->OutputStream.Format;
-    vp->OutputColorSpace = pArgs->OutputStream.ColorSpace;
-    return S_OK;
-}
-
-SIZE_T APIENTRY DdiCalcVideoProcessorSize(D3D12DDI_HDEVICE, CONST D3D12DDIARG_CREATE_VIDEO_PROCESSOR_0032 *) { return sizeof(GpuUmdVideoProcessor); }
-HRESULT APIENTRY DdiCreateVideoProcessor(D3D12DDI_HDEVICE, CONST D3D12DDIARG_CREATE_VIDEO_PROCESSOR_0032 *pArgs, D3D12DDI_HVIDEOPROCESSOR_0020 hVp)
-{
-    auto *vp = static_cast<GpuUmdVideoProcessor *>(hVp.pDrvPrivate);
-    if (!vp || !pArgs) return E_INVALIDARG;
-    memset(vp, 0, sizeof(*vp));
-    vp->NodeMask = pArgs->NodeMask ? pArgs->NodeMask : 1u;
-    vp->OutputFormat = pArgs->OutputStream.Format;
-    vp->OutputColorSpace = pArgs->OutputStream.ColorSpace;
-    return S_OK;
-}
 SIZE_T APIENTRY DdiCalcVideoDecoderSize0072(D3D12DDI_HDEVICE, CONST D3D12DDIARG_CREATE_VIDEO_DECODER_0072 *) { return sizeof(GpuUmdVideoDecoder); }
 HRESULT APIENTRY DdiCreateVideoDecoder0072(D3D12DDI_HDEVICE hDev, CONST D3D12DDIARG_CREATE_VIDEO_DECODER_0072 *pArgs, D3D12DDI_HVIDEODECODER_0020 hDec)
 {
@@ -364,17 +334,6 @@ HRESULT APIENTRY DdiCreateVideoDecoderHeap0072(D3D12DDI_HDEVICE, CONST D3D12DDIA
     vh->Format = pArgs->Format;
     return S_OK;
 }
-SIZE_T APIENTRY DdiCalcVideoProcessorSize0072(D3D12DDI_HDEVICE, CONST D3D12DDIARG_CREATE_VIDEO_PROCESSOR_0072 *) { return sizeof(GpuUmdVideoProcessor); }
-HRESULT APIENTRY DdiCreateVideoProcessor0072(D3D12DDI_HDEVICE, CONST D3D12DDIARG_CREATE_VIDEO_PROCESSOR_0072 *pArgs, D3D12DDI_HVIDEOPROCESSOR_0020 hVp)
-{
-    auto *vp = static_cast<GpuUmdVideoProcessor *>(hVp.pDrvPrivate);
-    if (!vp || !pArgs) return E_INVALIDARG;
-    memset(vp, 0, sizeof(*vp));
-    vp->NodeMask = pArgs->NodeMask ? pArgs->NodeMask : 1u;
-    vp->OutputFormat = pArgs->OutputStream.Format;
-    vp->OutputColorSpace = pArgs->OutputStream.ColorSpace;
-    return S_OK;
-}
 SIZE_T APIENTRY DdiCalcVidMeSize0060(D3D12DDI_HDEVICE, CONST D3D12DDIARG_CREATE_VIDEO_MOTION_ESTIMATOR_0060 *) { return sizeof(GpuUmdDummyObj); }
 HRESULT APIENTRY DdiCreateVidMe0060(D3D12DDI_HDEVICE, CONST D3D12DDIARG_CREATE_VIDEO_MOTION_ESTIMATOR_0060 *, D3D12DDI_HVIDEOMOTIONESTIMATOR_0053) { return DXGI_ERROR_UNSUPPORTED; }
 VOID APIENTRY DdiDestroyVidMe0053(D3D12DDI_HDEVICE, D3D12DDI_HVIDEOMOTIONESTIMATOR_0053) {}
@@ -389,7 +348,6 @@ HRESULT APIENTRY ClInitVidExtCmd0063(D3D12DDI_HCOMMANDLIST, D3D12DDI_HVIDEOEXTEN
 HRESULT APIENTRY ClExecVidExtCmd0063(D3D12DDI_HCOMMANDLIST, D3D12DDI_HVIDEOEXTENSIONCOMMAND_0063, CONST void *, SIZE_T) { return DXGI_ERROR_UNSUPPORTED; }
 VOID APIENTRY ClEstMotion0053(D3D12DDI_HCOMMANDLIST, D3D12DDI_HVIDEOMOTIONESTIMATOR_0053, CONST D3D12DDI_VIDEO_MOTION_ESTIMATOR_OUTPUT_0053 *, CONST D3D12DDI_VIDEO_MOTION_ESTIMATOR_INPUT_0053 *) {}
 VOID APIENTRY ClResolveMvh0060(D3D12DDI_HCOMMANDLIST, CONST D3D12DDI_RESOLVE_VIDEO_MOTION_VECTOR_HEAP_OUTPUT_0060 *, CONST D3D12DDI_RESOLVE_VIDEO_MOTION_VECTOR_HEAP_INPUT_0053 *) {}
-VOID APIENTRY DdiDestroyVideoProcessor(D3D12DDI_HDEVICE, D3D12DDI_HVIDEOPROCESSOR_0020) {}
 
 static UINT64 MakeVideoResKey(GpuUmdResource *res, UINT subres)
 {
@@ -405,6 +363,15 @@ void ExecuteVideoDecodeOp(GpuUmdDevice *dev, const GpuUmdRecordedOp &op)
     GpuUmdVideoDecoder *vd = p->Decoder;
     GpuUmdResource *dst = p->OutTex;
     vd->DecodeCount++;
+
+    /* Tells the bridge about the CPU memory of a resource; written: it is newer than the GPU's now. */
+    const auto sync = [dev](GpuUmdResource *r, bool written) {
+        if (!dev || !dev->PvrCtx || !r || !r->CpuBase) return;
+        EnterCriticalSection(&dev->ExecLock);
+        dev->PvrBridge.SyncCpu(dev->PvrCtx, r->CpuBase, written ? 1u : 0u);
+        LeaveCriticalSection(&dev->ExecLock);
+    };
+    sync(p->BitstreamBuf, false);
 
     bool decodedOk = false;
     if (dev && dev->PvrCtx && dev->PvrBridge.VideoDecodeCreate &&
@@ -463,11 +430,7 @@ void ExecuteVideoDecodeOp(GpuUmdDevice *dev, const GpuUmdRecordedOp &op)
                 const int drc = dev->PvrBridge.VideoDecodeFrame(dev->PvrCtx, vd->PvrDec, &dd);
                 if (drc == 0) {
                     decodedOk = true;
-                    if (dev->PvrBridge.InvalidateTex) {
-                        EnterCriticalSection(&dev->ExecLock);
-                        dev->PvrBridge.InvalidateTex(dev->PvrCtx, dst->CpuBase);
-                        LeaveCriticalSection(&dev->ExecLock);
-                    }
+                    sync(dst, true);
                     TraceFmt(L"sunxi_gpu_d3d12: Cedar VE decode OK codec=%u %ux%u slice=%u bs=%llu",
                              vd->Codec, dst->Width, dst->Height, slice,
                              static_cast<unsigned long long>(p->BitstreamSize));
@@ -490,6 +453,7 @@ void ExecuteVideoDecodeOp(GpuUmdDevice *dev, const GpuUmdRecordedOp &op)
             auto *base = static_cast<BYTE *>(dst->CpuBase);
             memset(base, 16, yBytes);
             memset(base + yBytes, 128, uvBytes);
+            sync(dst, true);
         }
     }
 }
@@ -591,90 +555,6 @@ VOID APIENTRY ClVideoDecodeFrame0041_1(
 {
     if (!pOut) return;
     RecordVideoDecodeFrame(hCl, hDec, pOut->hDrvOutputTexture2D, pOut->OutputSubresource, pIn);
-}
-
-static inline BYTE ClampByteInt(int v) { return static_cast<BYTE>(v < 0 ? 0 : (v > 255 ? 255 : v)); }
-
-static VOID ClVideoProcessFrameCore(
-    D3D12DDI_HVIDEOPROCESSOR_0020 hVp,
-    D3D12DDI_HRESOURCE hDst,
-    D3D12DDI_HRESOURCE hSrc)
-{
-    auto *vp = static_cast<GpuUmdVideoProcessor *>(hVp.pDrvPrivate);
-    if (vp) vp->ProcessCount++;
-    TraceFmt(L"sunxi_gpu_d3d12: ClVideoProcessFrameCore vp=%p src=%p dst=%p", vp, hSrc.pDrvPrivate, hDst.pDrvPrivate);
-    auto *dst = static_cast<GpuUmdResource *>(hDst.pDrvPrivate);
-    auto *src = static_cast<GpuUmdResource *>(hSrc.pDrvPrivate);
-    if (!dst || !src || !dst->CpuBase || !src->CpuBase) return;
-    if (src->Format == DXGI_FORMAT_NV12 &&
-        (dst->Format == DXGI_FORMAT_B8G8R8A8_UNORM || dst->Format == DXGI_FORMAT_R8G8B8A8_UNORM)) {
-        const UINT sw = src->Width, sh = src->Height;
-        const UINT dw = dst->Width, dh = dst->Height;
-        if (!sw || !sh || !dw || !dh) return;
-        const UINT spitch = (sw + 255u) & ~255u;
-        const UINT dpitch = (dw * 4u + 255u) & ~255u;
-        const auto *sY = static_cast<const BYTE *>(src->CpuBase);
-        const auto *sUV = sY + static_cast<SIZE_T>(spitch) * sh;
-        auto *dPx = static_cast<BYTE *>(dst->CpuBase);
-        const bool isBgra = (dst->Format == DXGI_FORMAT_B8G8R8A8_UNORM);
-        const bool bt709 = (vp && vp->OutputColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
-        for (UINT y = 0u; y < dh; ++y) {
-            const UINT sy = (y * sh) / dh;
-            BYTE *row = dPx + static_cast<SIZE_T>(y) * dpitch;
-            for (UINT x = 0u; x < dw; ++x) {
-                const UINT sx = (x * sw) / dw;
-                const int Y = static_cast<int>(sY[static_cast<SIZE_T>(sy) * spitch + sx]) - 16;
-                const int U = static_cast<int>(sUV[static_cast<SIZE_T>(sy / 2u) * spitch + (sx & ~1u)]) - 128;
-                const int V = static_cast<int>(sUV[static_cast<SIZE_T>(sy / 2u) * spitch + (sx & ~1u) + 1u]) - 128;
-                const int c = 298 * Y;
-                int r, g, b;
-                if (bt709) {
-                    r = (c + 459 * V + 128) >> 8;
-                    g = (c - 55 * U - 136 * V + 128) >> 8;
-                    b = (c + 541 * U + 128) >> 8;
-                } else {
-                    r = (c + 409 * V + 128) >> 8;
-                    g = (c - 100 * U - 208 * V + 128) >> 8;
-                    b = (c + 516 * U + 128) >> 8;
-                }
-                if (isBgra) {
-                    row[x * 4u + 0u] = ClampByteInt(b);
-                    row[x * 4u + 1u] = ClampByteInt(g);
-                    row[x * 4u + 2u] = ClampByteInt(r);
-                    row[x * 4u + 3u] = 255u;
-                } else {
-                    row[x * 4u + 0u] = ClampByteInt(r);
-                    row[x * 4u + 1u] = ClampByteInt(g);
-                    row[x * 4u + 2u] = ClampByteInt(b);
-                    row[x * 4u + 3u] = 255u;
-                }
-            }
-        }
-    }
-}
-
-VOID APIENTRY ClVideoProcessFrame(
-    D3D12DDI_HCOMMANDLIST hCl,
-    D3D12DDI_HVIDEOPROCESSOR_0020 hVp,
-    const D3D12DDIARG_VIDEO_PROCESS_OUTPUT_STREAM_ARGUMENTS_0032 *pOut,
-    const D3D12DDIARG_VIDEO_PROCESS_INPUT_STREAM_ARGUMENTS_0032 *pIn,
-    UINT numStreams)
-{
-    (void)hCl;
-    if (!pOut || !pIn || numStreams == 0u) return;
-    ClVideoProcessFrameCore(hVp, pOut->OutputStream[0].hDrvTexture2D, pIn[0].InputStream[0].hDrvInputTexture);
-}
-
-VOID APIENTRY ClVideoProcessFrame0043(
-    D3D12DDI_HCOMMANDLIST hCl,
-    D3D12DDI_HVIDEOPROCESSOR_0020 hVp,
-    const D3D12DDIARG_VIDEO_PROCESS_OUTPUT_STREAM_ARGUMENTS_0032 *pOut,
-    const D3D12DDIARG_VIDEO_PROCESS_INPUT_STREAM_ARGUMENTS_0043 *pIn,
-    UINT numStreams)
-{
-    (void)hCl;
-    if (!pOut || !pIn || numStreams == 0u) return;
-    ClVideoProcessFrameCore(hVp, pOut->OutputStream[0].hDrvTexture2D, pIn[0].InputStream[0].hDrvInputTexture);
 }
 
 VOID APIENTRY ClResetVideo(D3D12DDI_HCOMMANDLIST hCl, CONST D3D12DDIARG_RESETCOMMANDLIST *)

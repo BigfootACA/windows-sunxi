@@ -64,7 +64,7 @@ int main(int argc, char **argv)
     const int flushEvery = argc > 3 ? atoi(argv[3]) : 0;
     const bool release = argc > 4 && strcmp(argv[4], "release") == 0;
 
-    IDXGIAdapter *adapter = warp ? nullptr : findAdapter(L"Allwinner");
+    IDXGIAdapter *adapter = warp ? nullptr : findAdapter(L"PowerVR");
     if (!warp && !adapter) adapter = findAdapter(L"PowerVR");
     if (!warp && !adapter) { printf("no sunxi adapter\n"); return 1; }
 

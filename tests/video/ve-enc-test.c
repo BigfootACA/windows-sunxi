@@ -294,7 +294,8 @@ int main(int argc, char **argv)
         }
         else if (!strcmp(argv[i], "-fps") && i + 1 < argc) fps = Number(argv[++i]);
         else if (!strcmp(argv[i], "-gop") && i + 1 < argc) gop = Number(argv[++i]);
-        else if (!strcmp(argv[i], "-high")) flags = SUNXI_VE_ENC_NV12_HIGH_PROFILE;
+        else if (!strcmp(argv[i], "-high")) flags |= SUNXI_VE_ENC_NV12_HIGH_PROFILE;
+        else if (!strcmp(argv[i], "-scan")) flags |= SUNXI_VE_ENC_SCAN_RESERVE;
         else if (!strcmp(argv[i], "-p") && i + 1 < argc) {
             i++;
             if (strcmp(argv[i], "gradient") && strcmp(argv[i], "bars")) return 2;
@@ -310,7 +311,7 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "-n")) queryOnly = 1;
         else if (!strcmp(argv[i], "-o") && i + 1 < argc) outPath = argv[++i];
         else {
-            fprintf(stderr, "usage: ve-enc-test [-hevc] [-w W] [-h H] [-q QP] [-c] [-i file.nv12 [-stride bytes] [-high] [-gop N] [-buffered|-pair] [-kbps N [-fps N]] | -p bars|gradient] [-d] [-s] [-n] [-o out.h264]\n"
+            fprintf(stderr, "usage: ve-enc-test [-hevc] [-w W] [-h H] [-q QP] [-c] [-i file.nv12 [-stride bytes] [-high] [-gop N] [-scan] [-buffered|-pair] [-kbps N [-fps N]] | -p bars|gradient] [-d] [-s] [-n] [-o out.h264]\n"
                             "  -jpeg -q 1..100 [-p bars|gradient | -i file.nv12 [-buffered|-pair]] -o output.mjpg\n"
                             "  -test-map checks mapped I/O on the device\n"
                             "  -d dump the registers, -s SPS + PPS only (no picture), -n query (and -d) only\n");
@@ -326,6 +327,10 @@ int main(int argc, char **argv)
             in.Flags = 0;
             flags = SUNXI_VE_ENC_JPEG;
         }
+    }
+    if (inputPath && (in.Flags & SUNXI_VE_ENC_TEST_HEVC)) {
+        in.Flags &= ~SUNXI_VE_ENC_TEST_HEVC;
+        flags |= SUNXI_VE_ENC_HEVC;
     }
     if (!outPath) outPath = jpeg ? (inputPath ? "ve-enc.mjpg" : "ve-enc.jpg") : "ve-enc.h264";
     HANDLE h = OpenEnc();

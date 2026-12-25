@@ -77,6 +77,7 @@ VOID APIENTRY DdiCreateElemLayout(
         }
         dst.dxgi_format = static_cast<UINT32>(src.Format);
         dst.input_register = src.InputRegister;
+        dst.per_instance = (src.InputSlotClass == D3D12DDI_INPUT_CLASSIFICIATION_PER_INSTANCE_DATA) ? 1u : 0u;
         dst.instance_step_rate = (src.InputSlotClass == D3D12DDI_INPUT_CLASSIFICIATION_PER_INSTANCE_DATA)
             ? src.InstanceDataStepRate : 0u;
     }
@@ -93,33 +94,22 @@ VOID APIENTRY DdiCreateBlend(
     auto *bs = static_cast<GpuUmdBlendState *>(hBlend.pDrvPrivate);
     if (!bs) return;
     memset(bs, 0, sizeof(*bs));
-    bs->WriteMask = 0xFu;
-    for (UINT i = 0u; i < SUNXI_D12_MAX_RTVS; ++i) bs->Rts[i].write_mask = 0xFu;
-    if (pDesc) {
-        bs->AlphaToCoverageEnable = pDesc->AlphaToCoverageEnable ? 1u : 0u;
-        bs->IndependentBlendEnable = pDesc->IndependentBlendEnable ? 1u : 0u;
-        const auto &rt0 = pDesc->RenderTarget[0];
-        bs->LogicOpEnable = rt0.LogicOpEnable ? 1u : 0u;
-        bs->LogicOp = static_cast<UINT32>(rt0.LogicOp);
-        bs->BlendEnable = rt0.BlendEnable ? 1u : 0u;
-        bs->SrcBlend = static_cast<UINT32>(rt0.SrcBlend);
-        bs->DstBlend = static_cast<UINT32>(rt0.DestBlend);
-        bs->BlendOp = static_cast<UINT32>(rt0.BlendOp);
-        bs->SrcBlendAlpha = static_cast<UINT32>(rt0.SrcBlendAlpha);
-        bs->DstBlendAlpha = static_cast<UINT32>(rt0.DestBlendAlpha);
-        bs->BlendOpAlpha = static_cast<UINT32>(rt0.BlendOpAlpha);
-        bs->WriteMask = rt0.RenderTargetWriteMask ? static_cast<UINT32>(rt0.RenderTargetWriteMask) : 0xFu;
-        for (UINT i = 0u; i < SUNXI_D12_MAX_RTVS; ++i) {
-            const auto &rt = pDesc->IndependentBlendEnable ? pDesc->RenderTarget[i] : pDesc->RenderTarget[0];
-            bs->Rts[i].blend_enable = rt.BlendEnable ? 1u : 0u;
-            bs->Rts[i].src_blend = static_cast<UINT32>(rt.SrcBlend);
-            bs->Rts[i].dst_blend = static_cast<UINT32>(rt.DestBlend);
-            bs->Rts[i].blend_op = static_cast<UINT32>(rt.BlendOp);
-            bs->Rts[i].src_blend_alpha = static_cast<UINT32>(rt.SrcBlendAlpha);
-            bs->Rts[i].dst_blend_alpha = static_cast<UINT32>(rt.DestBlendAlpha);
-            bs->Rts[i].blend_op_alpha = static_cast<UINT32>(rt.BlendOpAlpha);
-            bs->Rts[i].write_mask = rt.RenderTargetWriteMask ? static_cast<UINT32>(rt.RenderTargetWriteMask) : 0xFu;
-        }
+    for (auto &rt : bs->Rts) rt.write_mask = 0xFu;
+    if (!pDesc) return;
+    bs->AlphaToCoverageEnable = pDesc->AlphaToCoverageEnable ? 1u : 0u;
+    bs->IndependentBlendEnable = pDesc->IndependentBlendEnable ? 1u : 0u;
+    bs->LogicOpEnable = pDesc->RenderTarget[0].LogicOpEnable ? 1u : 0u;
+    bs->LogicOp = static_cast<UINT32>(pDesc->RenderTarget[0].LogicOp);
+    for (UINT i = 0u; i < SUNXI_D12_MAX_RTVS; ++i) {
+        const auto &rt = pDesc->RenderTarget[pDesc->IndependentBlendEnable ? i : 0u];
+        bs->Rts[i].blend_enable = rt.BlendEnable ? 1u : 0u;
+        bs->Rts[i].src_blend = static_cast<UINT32>(rt.SrcBlend);
+        bs->Rts[i].dst_blend = static_cast<UINT32>(rt.DestBlend);
+        bs->Rts[i].blend_op = static_cast<UINT32>(rt.BlendOp);
+        bs->Rts[i].src_blend_alpha = static_cast<UINT32>(rt.SrcBlendAlpha);
+        bs->Rts[i].dst_blend_alpha = static_cast<UINT32>(rt.DestBlendAlpha);
+        bs->Rts[i].blend_op_alpha = static_cast<UINT32>(rt.BlendOpAlpha);
+        bs->Rts[i].write_mask = static_cast<UINT32>(rt.RenderTargetWriteMask) & 0xFu; /* 0: writes nothing */
     }
 }
 VOID APIENTRY DdiDestroyBlend(D3D12DDI_HDEVICE, D3D12DDI_HBLENDSTATE) {}
@@ -199,7 +189,7 @@ VOID APIENTRY DdiCreateRast(
         rs->FillMode = static_cast<UINT32>(pDesc->FillMode);
         rs->CullMode = static_cast<UINT32>(pDesc->CullMode);
         rs->FrontCcw = pDesc->FrontCounterClockwise ? 1u : 0u;
-        rs->DepthBias = pDesc->DepthBias;
+        rs->DepthBias = static_cast<FLOAT>(pDesc->DepthBias);
         rs->DepthBiasClamp = pDesc->DepthBiasClamp;
         rs->SlopeScaledDepthBias = pDesc->SlopeScaledDepthBias;
         rs->DepthClipDisable = pDesc->DepthClipEnable ? 0u : 1u;
@@ -220,7 +210,7 @@ VOID APIENTRY DdiCreateRast0099(
         rs->FillMode = static_cast<UINT32>(pDesc->FillMode);
         rs->CullMode = static_cast<UINT32>(pDesc->CullMode);
         rs->FrontCcw = pDesc->FrontCounterClockwise ? 1u : 0u;
-        rs->DepthBias = static_cast<INT32>(pDesc->DepthBias);
+        rs->DepthBias = pDesc->DepthBias;
         rs->DepthBiasClamp = pDesc->DepthBiasClamp;
         rs->SlopeScaledDepthBias = pDesc->SlopeScaledDepthBias;
         rs->DepthClipDisable = pDesc->DepthClipEnable ? 0u : 1u;
@@ -233,7 +223,8 @@ SIZE_T APIENTRY DdiCalcShaderSize(D3D12DDI_HDEVICE, CONST D3D12DDIARG_CREATE_SHA
     return sizeof(GpuUmdShader);
 }
 static VOID CreateStageShader(
-    D3D12DDI_HDEVICE hDev, UINT32 stage, CONST D3D12DDIARG_CREATE_SHADER_0026 *pArgs, D3D12DDI_HSHADER hSh)
+    D3D12DDI_HDEVICE hDev, UINT32 stage, CONST D3D12DDIARG_CREATE_SHADER_0026 *pArgs, D3D12DDI_HSHADER hSh,
+    const SunxiD12SoDesc *so = nullptr)
 {
     auto *dev = static_cast<GpuUmdDevice *>(hDev.pDrvPrivate);
     auto *sh = static_cast<GpuUmdShader *>(hSh.pDrvPrivate);
@@ -312,7 +303,7 @@ static VOID CreateStageShader(
         dev->PvrCtx, stage, code, codeBytes,
         numIn ? ins : nullptr, numIn,
         numOut ? outs : nullptr, numOut,
-        &sh->PvrShader, err, sizeof(err));
+        so, &sh->PvrShader, err, sizeof(err));
     if (rc != 0) {
         TraceFmt(L"sunxi_gpu_d3d12: CompileShader stage=%u bytes=%u rc=%d err=%hs", stage, codeBytes, rc, err);
     } else {
@@ -350,8 +341,32 @@ VOID APIENTRY DdiCreateStubShader(D3D12DDI_HDEVICE, CONST D3D12DDIARG_CREATE_SHA
 SIZE_T APIENTRY DdiCalcGsSoSize(D3D12DDI_HDEVICE, CONST D3D12DDIARG_CREATE_GEOMETRY_SHADER_WITH_STREAM_OUTPUT_0026 *) { return sizeof(GpuUmdShader); }
 VOID   APIENTRY DdiCreateGsSo(D3D12DDI_HDEVICE hDev, CONST D3D12DDIARG_CREATE_GEOMETRY_SHADER_WITH_STREAM_OUTPUT_0026 *pArgs, D3D12DDI_HSHADER hSh)
 {
-    if (pArgs) CreateStageShader(hDev, SUNXI_D12_STAGE_GS, &pArgs->CreateShader, hSh);
-    else if (hSh.pDrvPrivate) memset(hSh.pDrvPrivate, 0, sizeof(GpuUmdShader));
+    if (!pArgs) {
+        if (hSh.pDrvPrivate) memset(hSh.pDrvPrivate, 0, sizeof(GpuUmdShader));
+        return;
+    }
+    SunxiD12SoEntry entries[128] = {};
+    SunxiD12SoDesc so = {};
+    so.entries = entries;
+    so.num_entries = (pArgs->NumEntries < _countof(entries)) ? pArgs->NumEntries : static_cast<UINT>(_countof(entries));
+    for (UINT i = 0u; i < so.num_entries; ++i) {
+        const auto &e = pArgs->pOutputStreamDecl[i];
+        entries[i] = { e.Stream, e.OutputSlot, e.RegisterIndex, e.RegisterMask };
+    }
+    so.num_strides = (pArgs->NumStrides < SUNXI_D12_MAX_SO) ? pArgs->NumStrides : SUNXI_D12_MAX_SO;
+    for (UINT i = 0u; i < so.num_strides; ++i) so.strides[i] = pArgs->BufferStridesInBytes[i];
+    so.rasterized_stream = pArgs->RasterizedStream;
+    CreateStageShader(hDev, SUNXI_D12_STAGE_GS, &pArgs->CreateShader, hSh, &so);
+    auto *sh = static_cast<GpuUmdShader *>(hSh.pDrvPrivate);
+    if (sh && !pArgs->CreateShader.pShaderCode) {
+        /* No code: the pipeline streams what its vertex (or domain) shader puts out. */
+        sh->SoEntries = static_cast<SunxiD12SoEntry *>(malloc(sizeof(SunxiD12SoEntry) * (so.num_entries + 1u)));
+        if (sh->SoEntries) {
+            memcpy(sh->SoEntries, entries, sizeof(SunxiD12SoEntry) * so.num_entries);
+            sh->So = so;
+            sh->So.entries = sh->SoEntries;
+        }
+    }
 }
 VOID APIENTRY DdiDestroyShader(D3D12DDI_HDEVICE, D3D12DDI_HSHADER hSh)
 {
@@ -359,6 +374,10 @@ VOID APIENTRY DdiDestroyShader(D3D12DDI_HDEVICE, D3D12DDI_HSHADER hSh)
     if (sh && sh->PvrShader && sh->Device && sh->Device->PvrCtx && sh->Device->PvrBridge.DestroyShader) {
         sh->Device->PvrBridge.DestroyShader(sh->Device->PvrCtx, sh->PvrShader);
         sh->PvrShader = nullptr;
+    }
+    if (sh) {
+        free(sh->SoEntries);
+        sh->SoEntries = nullptr;
     }
 }
 
@@ -388,6 +407,10 @@ static HRESULT DdiCreatePsoImpl(CONST CreatePsoT *pArgs, D3D12DDI_HPIPELINESTATE
         pso->Hs = static_cast<GpuUmdShader *>(pArgs->hHullShader.pDrvPrivate);
         pso->DsSh = static_cast<GpuUmdShader *>(pArgs->hDomainShader.pDrvPrivate);
         pso->RootSig = static_cast<GpuUmdRootSig *>(pArgs->hRootSignature.pDrvPrivate);
+        if (pso->Gs && pso->Gs->SoEntries && !pso->Gs->PvrShader && pso->Vs && pso->Vs->PvrShader) {
+            GpuUmdDevice *dev = pso->Gs->Device;
+            dev->PvrBridge.VertexStreamOut(dev->PvrCtx, pso->Vs->PvrShader, &pso->Gs->So, &pso->Gs->PvrShader);
+        }
         pso->ElemLayout = static_cast<GpuUmdElemLayout *>(pArgs->hElementLayout.pDrvPrivate);
         pso->Blend = static_cast<GpuUmdBlendState *>(pArgs->hBlendState.pDrvPrivate);
         pso->Ds = static_cast<GpuUmdDsState *>(pArgs->hDepthStencilState.pDrvPrivate);
@@ -396,6 +419,9 @@ static HRESULT DdiCreatePsoImpl(CONST CreatePsoT *pArgs, D3D12DDI_HPIPELINESTATE
         for (UINT i = 0u; i < pso->NumRtvs; ++i) pso->RtvFormats[i] = pArgs->RTVFormats[i];
         pso->DsvFormat = pArgs->DSVFormat;
         pso->SampleCount = (pArgs->SampleDesc.Count > 1u) ? pArgs->SampleDesc.Count : 1u;
+        pso->SampleMask = pArgs->SampleMask;
+        pso->StripCut = (pArgs->IBStripCutValue == D3D12DDI_INDEX_BUFFER_STRIP_CUT_VALUE_0xFFFF) ? 0xFFFFu
+            : (pArgs->IBStripCutValue == D3D12DDI_INDEX_BUFFER_STRIP_CUT_VALUE_0xFFFFFFFF) ? 0xFFFFFFFFu : 0u;
     }
     return S_OK;
 }
@@ -441,6 +467,7 @@ static HRESULT DdiCreateRootSigImpl(CONST RootSigT *src, D3D12DDI_HROOTSIGNATURE
         const auto &sp = src->pRootParameters[i];
         auto &dp = rs->Params[i];
         dp.Type = sp.ParameterType;
+        dp.Visibility = static_cast<UINT32>(sp.ShaderVisibility);
         if (sp.ParameterType == D3D12DDI_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS) {
             dp.ShaderReg = sp.Constants.ShaderRegister;
             dp.RegSpace = sp.Constants.RegisterSpace;
@@ -472,13 +499,15 @@ static HRESULT DdiCreateRootSigImpl(CONST RootSigT *src, D3D12DDI_HROOTSIGNATURE
         }
     }
     if (src->pStaticSamplers && src->NumStaticSamplers > 0u) {
-        const UINT ns = (src->NumStaticSamplers < SUNXI_D12_MAX_TEX_SRVS)
-            ? src->NumStaticSamplers : SUNXI_D12_MAX_TEX_SRVS;
+        const UINT ns = (src->NumStaticSamplers < SUNXI_D12_MAX_STATIC_SAMPLERS)
+            ? src->NumStaticSamplers : SUNXI_D12_MAX_STATIC_SAMPLERS;
         rs->NumStaticSamplers = ns;
         for (UINT s = 0u; s < ns; ++s) {
             const auto &ss = src->pStaticSamplers[s];
             auto &ds = rs->StaticSamplers[s];
             ds.slot = ss.ShaderRegister;
+            rs->StaticSpace[s] = ss.RegisterSpace;
+            rs->StaticVisibility[s] = static_cast<UINT32>(ss.ShaderVisibility);
             ds.filter = static_cast<UINT32>(ss.Filter);
             ds.addr_u = static_cast<UINT32>(ss.AddressU);
             ds.addr_v = static_cast<UINT32>(ss.AddressV);

@@ -62,6 +62,8 @@ CROSS
 out_dir="$root/out/umd-arm64"
 mkdir -p "$out_dir"
 
+arm64_cpu_flags="-march=armv8.2-a+lse+crypto+crc+dotprod+rcpc -mtune=cortex-a76"
+
 # 1. D3D9/10/11 + WGL (sunxi_gpu_umd.dll + sunxi_gpu_wgl.dll)
 work_umd="$root/out/mesa-arm64"
 mkdir -p "$work_umd"
@@ -80,7 +82,7 @@ meson setup "${reconf[@]}" "$work_umd/build" "$mesa" \
     -Dgallium-wgl-dll-name=sunxi_gpu_wgl \
     -Dmesa-clc=system -Dprecomp-compiler=system \
     -Dd3d10umd-dxbc-spirv="$dxbc_spirv" \
-    "-Dc_args=-I$wdk" "-Dcpp_args=-I$wdk"
+    "-Dc_args=-I$wdk $arm64_cpu_flags" "-Dcpp_args=-I$wdk $arm64_cpu_flags"
 ninja -j"$jobs" -C "$work_umd/build" \
     src/gallium/targets/d3d10umd/sunxi_gpu_umd.dll \
     src/gallium/targets/wgl/sunxi_gpu_wgl.dll
@@ -101,7 +103,7 @@ meson setup "${reconf_vk[@]}" "$work_vk/build" "$mesa" \
     -Dmesa-clc=system -Dprecomp-compiler=system \
     -Dshader-cache=disabled -Dzlib=disabled -Dzstd=disabled \
     -Dglx=disabled -Degl=disabled -Dgles1=disabled -Dgles2=disabled \
-    "-Dc_args=-I$wdk" "-Dcpp_args=-I$wdk"
+    "-Dc_args=-I$wdk $arm64_cpu_flags" "-Dcpp_args=-I$wdk $arm64_cpu_flags"
 ninja -j"$jobs" -C "$work_vk/build" src/imagination/vulkan/vulkan_powervr_mesa.dll
 cp "$work_vk/build/src/imagination/vulkan/vulkan_powervr_mesa.dll" "$out_dir/vulkan_powervr_mesa.dll"
 cat > "$out_dir/powervr_icd.aarch64.json" <<'JSON'

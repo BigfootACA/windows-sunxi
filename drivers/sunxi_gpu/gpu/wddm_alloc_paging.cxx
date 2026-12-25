@@ -24,6 +24,7 @@ NTSTATUS APIENTRY WddmCreateContext(HANDLE hDevice, DXGKARG_CREATECONTEXT *p)
     ctx->NodeOrdinal = p->NodeOrdinal;
     ctx->EngineAffinity = p->EngineAffinity;
     ctx->Flags = p->Flags.Value;
+    if (p->Flags.GdiContext) dev->Gdi = true;
 
     bool isVidSch = false;
     if (p->Flags.VirtualAddressing && p->pPrivateDriverData &&
@@ -41,7 +42,9 @@ NTSTATUS APIENTRY WddmCreateContext(HANDLE hDevice, DXGKARG_CREATECONTEXT *p)
     p->hContext = ctx;
     p->ContextInfo.DmaBufferSize = kWddmDmaBufBytes;
     p->ContextInfo.DmaBufferSegmentSet = (1u << (apSeg - 1u));
-    p->ContextInfo.DmaBufferPrivateDataSize = isVidSch ? 4096u : (p->Flags.VirtualAddressing ? 0u : 64u);
+    /* GDI contexts: WddmRenderGdi hands its batch over in the private data. */
+    p->ContextInfo.DmaBufferPrivateDataSize =
+        isVidSch ? 4096u : (p->Flags.VirtualAddressing && !p->Flags.GdiContext ? 0u : 64u);
     p->ContextInfo.AllocationListSize = 64u;
     p->ContextInfo.PatchLocationListSize = 64u;
     if (GpuMmuActive() && p->Flags.VirtualAddressing) {
@@ -234,6 +237,13 @@ NTSTATUS APIENTRY WddmCreateAllocation(HANDLE hAdapter, DXGKARG_CREATEALLOCATION
         info.SupportedWriteSegmentSet = segBit;
         info.EvictionSegmentSet = 0u;
         info.Flags.CpuVisible = 1u;
+        /*
+         * With GPU virtual addressing VidMm leaves an aperture allocation in
+         * system memory (segment 0, no MAP_APERTURE_SEGMENT) unless it is said
+         * to be read by physical address. A primary is: the display engine, or
+         * the copy into the carve-out, needs its pages at the flip.
+         */
+        if (isPrimary && GpuMmuActive()) info.FlagsWddm2.AccessedPhysically = 1u;
         /* Cached needs a CacheCoherent aperture segment: see g_SunxiApertureCached. */
         if (alloc->Flags & SUNXI_WDDM_ALLOC_MESA_BO) {
             info.Flags.Cached = (alloc->Flags & SUNXI_WDDM_ALLOC_CACHED) ? 1u : 0u;
@@ -367,6 +377,8 @@ NTSTATUS APIENTRY WddmOpenAllocation(HANDLE hDevice, const DXGKARG_OPENALLOCATIO
         if (auto *opened = AsValidWddmAlloc(allocPtr)) {
             if (!(opened->Flags & SUNXI_WDDM_ALLOC_MESA_BO)) {
                 ShareAclAdd(opened->ShareToken, PsGetCurrentProcessId());   /* may import its BO */
+                /* IDXGISurface1::GetDC: from now on GDI may draw into the surface. */
+                if (dev->Gdi && !(opened->Flags & SUNXI_WDDM_ALLOC_GDI)) ShareNoteGdiOpen(opened->ShareToken);
                 /* Pre-bind shared swapchain buffers at PASSIVE_LEVEL so MPO3 Layer >= 1
                  * never misses ScanoutLookup at DIRQL on backbuffers 1..N. */
                 if (opened->ShareToken && !opened->ScanoutKey && MpoActive()) {
@@ -477,7 +489,8 @@ NTSTATUS APIENTRY WddmBuildPagingBuffer(HANDLE hAdapter, DXGKARG_BUILDPAGINGBUFF
                     static_cast<ULONGLONG>(p->MapApertureSegment.OffsetInPages) << 12, p->MapApertureSegment.pMdl);
             }
         }
-        SunxiGpuSubmitMarkMmuDirty(&a->Gpu, PVR_MMU_CACHE_FLAG_ALL);
+        /* PowerVR page tables are only touched above by ZcRetargetGpuDst(), which
+         * calls SunxiGpuSubmitMarkMmuDirty() whenever an actual GPU mapping changed. */
         return STATUS_SUCCESS;
 
     case DXGK_OPERATION_TRANSFER: {
@@ -546,7 +559,8 @@ NTSTATUS APIENTRY WddmBuildPagingBuffer(HANDLE hAdapter, DXGKARG_BUILDPAGINGBUFF
 
     case DXGK_OPERATION_FLUSH_TLB:
         KeMemoryBarrier();
-        SunxiGpuSubmitMarkMmuDirty(&a->Gpu, PVR_MMU_CACHE_FLAG_ALL);
+        /* PowerVR HW never walks WDDM's RootPageTable; WddmUpdatePageTable() already
+         * marks GPU MMU dirty whenever a Mesa VidMm BO retargets PowerVR PTEs. */
         return STATUS_SUCCESS;
 
     case DXGK_OPERATION_VIRTUAL_TRANSFER:

@@ -57,8 +57,8 @@ int main(int argc, char **argv)
     const bool withLoad = argc > 2 && !std::strcmp(argv[2], "load");
     // f16: the source is R16G16B16A16_FLOAT (DWM's scRGB backdrops) instead of RGBA8
     const bool f16 = argc > 2 && !std::strcmp(argv[2], "f16");
-    IDXGIAdapter *adapter = warp ? nullptr : findAdapter(L"Allwinner");
-    if (!warp && !adapter) { std::printf("FAIL no Allwinner adapter\n"); return 1; }
+    IDXGIAdapter *adapter = warp ? nullptr : findAdapter(L"PowerVR");
+    if (!warp && !adapter) { std::printf("FAIL no PowerVR adapter\n"); return 1; }
     const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0};
     ID3D11Device *dev = nullptr;
     ID3D11DeviceContext *ctx = nullptr;

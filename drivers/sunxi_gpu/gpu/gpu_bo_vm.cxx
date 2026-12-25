@@ -3,9 +3,23 @@
 
 namespace sunxi_gpu_bo {
 
-static bool KernelAllocMmuPage(void *, PVR_MMU_PAGE *outPage)
+/*
+ * Table pages. The contiguous allocator walks physical memory for every
+ * call, even for one page, and a process that maps a new surface per frame
+ * needs several table pages per frame (WebGL drawing video frames in Edge:
+ * a quarter of the page-search samples in the kernel, 1.0.0.737). So an address
+ * space keeps the pages it gives up for its own next mapping. They never go
+ * to another address space: a translation the GPU still has cached can then
+ * only lead to memory of the same process. Memory manager lock held.
+ */
+static bool KernelAllocMmuPage(void *ctx, PVR_MMU_PAGE *outPage)
 {
     if (!outPage) return false;
+    auto *vm = static_cast<SUNXI_GPU_VM *>(ctx);
+    if (vm->NumSparePt != 0u) {
+        *outPage = vm->SparePt[--vm->NumSparePt];
+        return true;                            /* pvr_mmu.c clears it */
+    }
     PHYSICAL_ADDRESS low = {}, high = {}, boundary = {};
     high.QuadPart = 0xFFFFFFFFFLL; /* 36-bit physical bus limit (A733 36.56.104.183) */
     PVOID mem = MmAllocateContiguousMemorySpecifyCache(
@@ -24,11 +38,22 @@ static bool KernelAllocMmuPage(void *, PVR_MMU_PAGE *outPage)
     return true;
 }
 
-static void KernelFreeMmuPage(void *, const PVR_MMU_PAGE *page)
+static void KernelFreeMmuPage(void *ctx, const PVR_MMU_PAGE *page)
 {
-    if (page && page->cpu_ptr) {
-        MmFreeContiguousMemory(page->cpu_ptr);
+    if (!page || !page->cpu_ptr) return;
+    auto *vm = static_cast<SUNXI_GPU_VM *>(ctx);
+    if (vm->NumSparePt < SUNXI_GPU_VM_SPARE_PTS) {
+        vm->SparePt[vm->NumSparePt++] = *page;
+        return;
     }
+    MmFreeContiguousMemory(page->cpu_ptr);
+}
+
+/* Ends the address space's tables, the spare pages included. */
+VOID VmMmuDestroyLocked(SUNXI_GPU_VM *vm)
+{
+    PvrMmuDestroy(&vm->Mmu);
+    while (vm->NumSparePt != 0u) MmFreeContiguousMemory(vm->SparePt[--vm->NumSparePt].cpu_ptr);
 }
 
 static void KernelFlushMmuPage(void *, const PVR_MMU_PAGE *)
@@ -46,7 +71,7 @@ static void KernelFreeMeta(void *, void *ptr)
     if (ptr) ExFreePoolWithTag(ptr, kGpuPoolTag);
 }
 
-static PVR_MMU_ALLOCATOR MakeKernelMmuAllocator()
+static PVR_MMU_ALLOCATOR MakeKernelMmuAllocator(SUNXI_GPU_VM *vm)
 {
     PVR_MMU_ALLOCATOR a = {};
     a.alloc_page = KernelAllocMmuPage;
@@ -54,7 +79,7 @@ static PVR_MMU_ALLOCATOR MakeKernelMmuAllocator()
     a.flush_page = KernelFlushMmuPage;
     a.alloc_meta = KernelAllocMeta;
     a.free_meta = KernelFreeMeta;
-    a.ctx = nullptr;
+    a.ctx = vm;
     return a;
 }
 
@@ -405,6 +430,7 @@ VOID SunxiGpuMemOrphanUnload()
         g_ForeignDummy = nullptr;
     }
     if (g_IommuFile) {
+        SunxiGpuIommuDisplayRelease();
         ObDereferenceObject(g_IommuFile);
         g_IommuFile = nullptr;
         RtlZeroMemory(&g_Iommu, sizeof(g_Iommu));
@@ -601,7 +627,7 @@ NTSTATUS SunxiGpuVmCreate(SUNXI_GPU_MEM_MGR *mgr, ULONG *outHandle, ULONGLONG *o
     MemGuard guard(mgr);
     for (ULONG i = 0; i < SUNXI_GPU_MAX_VMS; ++i) {
         if (!mgr->Vms[i].InUse) {
-            PVR_MMU_ALLOCATOR alloc = MakeKernelMmuAllocator();
+            PVR_MMU_ALLOCATOR alloc = MakeKernelMmuAllocator(&mgr->Vms[i]);
             if (!PvrMmuInit(&mgr->Vms[i].Mmu, &alloc)) return STATUS_INSUFFICIENT_RESOURCES;
             mgr->Vms[i].InUse = true;
             mgr->Vms[i].Handle = mgr->NextHandle++;
@@ -621,7 +647,7 @@ NTSTATUS SunxiGpuVmDestroy(SUNXI_GPU_MEM_MGR *mgr, ULONG handle)
     SUNXI_GPU_VM *vm = FindVmLocked(mgr, handle);
     if (!vm) return STATUS_NOT_FOUND;
     if (!OwnedByCaller(vm->OwnerPid, "address space", handle)) return STATUS_ACCESS_DENIED;
-    PvrMmuDestroy(&vm->Mmu);
+    VmMmuDestroyLocked(vm);
     vm->InUse = false;
     vm->Handle = 0u;
     return STATUS_SUCCESS;

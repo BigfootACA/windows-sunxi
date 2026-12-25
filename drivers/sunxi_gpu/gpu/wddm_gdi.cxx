@@ -27,6 +27,7 @@ constexpr ULONG kGdiAllocs = 4u;            /* Dst, Src, Gamma, Alpha */
 struct GdiOp {
     DXGK_RENDERKM_COMMAND Cmd;              /* as given (pSubRects unused: Rects) */
     WddmAllocation *A[kGdiAllocs];
+    ULONG Off[kGdiAllocs];                  /* where the rows start in the first page (EXISTINGSYSMEM under GpuMmu) */
     ULONG RectCount;
     ULONG Bytes;                            /* to the next GdiOp */
     RECT Rects[1];
@@ -37,6 +38,7 @@ struct GdiBatch {
     ULONG Count;
     SIZE_T Bytes;
     LONGLONG BuiltAt;
+    UINT64 DstBits;                         /* GdiTokenBit of the surfaces written */
     ULONGLONG Data[1];                      /* GdiOps */
 };
 
@@ -53,12 +55,18 @@ struct GdiSurf {
     bool Flush;      /* the GPU may read it: clean the lines written */
 };
 
-bool GdiSurfMap(Adapter *a, WddmAllocation *alloc, GdiSurf *s, ULONG pitch = 0u)
+bool GdiSurfMap(Adapter *a, WddmAllocation *alloc, GdiSurf *s, ULONG off, ULONG pitch = 0u)
 {
     RtlZeroMemory(s, sizeof(*s));
     if (!alloc || !alloc->Width || !alloc->Height) return false;
     SIZE_T bytes = 0u;
     UCHAR *va = ResolveAllocPtr(a, alloc, alloc->SegmentId, static_cast<ULONGLONG>(alloc->SegmentAddr.QuadPart), &bytes);
+    if (off && va && !alloc->ApertureMdl && alloc->PteMdl) {
+        const SIZE_T len = MmGetMdlByteCount(alloc->PteMdl);
+        if (len <= off) return false;
+        va += off;
+        bytes = min(alloc->SizeBytes, len - off);
+    }
     if (!va || !bytes) return false;
     s->Bpp = GdiBytesPerPixel(alloc->Format);
     s->Pitch = pitch ? pitch : (alloc->Pitch ? alloc->Pitch : alloc->Width * s->Bpp);
@@ -348,22 +356,22 @@ VOID GdiRunBatch(Adapter *a, GdiBatch *b)
     for (ULONG k = 0; k < b->Count && cur + FIELD_OFFSET(GdiOp, Rects) <= end; ++k) {
         const auto *op = reinterpret_cast<const GdiOp *>(cur);
         cur += op->Bytes;
-        GdiSurf d, s, g;
+        GdiSurf d = {}, s = {}, g = {};
         bool ok = false;
         const auto &cmd = op->Cmd;
         switch (cmd.OpCode) {
         case DXGK_GDIOP_BITBLT:
-            ok = GdiSurfMap(a, op->A[0], &d) && GdiSurfMap(a, op->A[1], &s) &&
+            ok = GdiSurfMap(a, op->A[0], &d, op->Off[0]) && GdiSurfMap(a, op->A[1], &s, op->Off[1]) &&
                  GdiBitBlt(d, s, op->A[0] == op->A[1], cmd.Command.BitBlt, op->Rects, op->RectCount);
             InterlockedIncrement64(&g_GdiStat[4]);
             break;
         case DXGK_GDIOP_COLORFILL:
-            ok = GdiSurfMap(a, op->A[0], &d) && GdiColorFill(d, cmd.Command.ColorFill, op->Rects, op->RectCount);
+            ok = GdiSurfMap(a, op->A[0], &d, op->Off[0]) && GdiColorFill(d, cmd.Command.ColorFill, op->Rects, op->RectCount);
             InterlockedIncrement64(&g_GdiStat[5]);
             break;
         case DXGK_GDIOP_ALPHABLEND: {
             const auto &c = cmd.Command.AlphaBlend;
-            ok = GdiSurfMap(a, op->A[0], &d) && GdiSurfMap(a, op->A[1], &s) &&
+            ok = GdiSurfMap(a, op->A[0], &d, op->Off[0]) && GdiSurfMap(a, op->A[1], &s, op->Off[1]) &&
                  GdiStretch(d, s, GdiStretchKind::Alpha, c.SrcRect, c.DstRect, op->Rects, op->RectCount,
                             c.SourceConstantAlpha, c.SourceHasAlpha != FALSE, 0u, false);
             InterlockedIncrement64(&g_GdiStat[6]);
@@ -371,14 +379,14 @@ VOID GdiRunBatch(Adapter *a, GdiBatch *b)
         }
         case DXGK_GDIOP_STRETCHBLT: {
             const auto &c = cmd.Command.StretchBlt;
-            ok = GdiSurfMap(a, op->A[0], &d) && GdiSurfMap(a, op->A[1], &s) &&
+            ok = GdiSurfMap(a, op->A[0], &d, op->Off[0]) && GdiSurfMap(a, op->A[1], &s, op->Off[1]) &&
                  GdiStretch(d, s, GdiStretchKind::Copy, c.SrcRect, c.DstRect, op->Rects, op->RectCount, 255u, false, 0u, false);
             InterlockedIncrement64(&g_GdiStat[6]);
             break;
         }
         case DXGK_GDIOP_TRANSPARENTBLT: {
             const auto &c = cmd.Command.TransparentBlt;
-            ok = GdiSurfMap(a, op->A[0], &d) && GdiSurfMap(a, op->A[1], &s) &&
+            ok = GdiSurfMap(a, op->A[0], &d, op->Off[0]) && GdiSurfMap(a, op->A[1], &s, op->Off[1]) &&
                  GdiStretch(d, s, GdiStretchKind::Key, c.SrcRect, c.DstRect, op->Rects, op->RectCount, 255u, false,
                             c.Color, c.Flags.HonorAlpha != 0u);
             InterlockedIncrement64(&g_GdiStat[6]);
@@ -386,8 +394,8 @@ VOID GdiRunBatch(Adapter *a, GdiBatch *b)
         }
         case DXGK_GDIOP_CLEARTYPEBLEND: {
             const auto &c = cmd.Command.ClearTypeBlend;
-            const bool haveGamma = op->A[2] && GdiSurfMap(a, op->A[2], &g);
-            ok = GdiSurfMap(a, op->A[0], &d) && GdiSurfMap(a, op->A[3], &s, c.AlphaSurfPitch) &&
+            const bool haveGamma = op->A[2] && GdiSurfMap(a, op->A[2], &g, op->Off[2]);
+            ok = GdiSurfMap(a, op->A[0], &d, op->Off[0]) && GdiSurfMap(a, op->A[3], &s, op->Off[3], c.AlphaSurfPitch) &&
                  GdiClearType(d, s, haveGamma ? &g : nullptr, c, op->Rects, op->RectCount);
             InterlockedIncrement64(&g_GdiStat[7]);
             break;
@@ -395,6 +403,27 @@ VOID GdiRunBatch(Adapter *a, GdiBatch *b)
         default:
             ok = true;   /* DXGK_GDIOP_ESCAPE and unknown: ignored */
             break;
+        }
+        /* Every command, when an ETW session listens: what went where, and the middle pixel on both sides after it. */
+        if (TraceLoggingProviderEnabled(SunxiTrace, 0, 0)) {
+            const RECT &r0 = op->Rects[0], &sr = cmd.Command.BitBlt.SrcRect;   /* SrcRect comes first in every command with a source */
+            const bool haveSrc = op->A[1] != nullptr;
+            const LONG mx = (r0.left + r0.right) / 2, my = (r0.top + r0.bottom) / 2;
+            const LONG nx = (sr.left + sr.right) / 2, ny = (sr.top + sr.bottom) / 2;
+            const ULONG dpx = d.Va && d.Bpp == 4u && mx >= 0 && my >= 0 && mx < d.W && my < d.H
+                ? *reinterpret_cast<const ULONG *>(GdiPx(d, mx, my)) : 0xDEADu;
+            const ULONG spx = haveSrc && s.Va && s.Bpp == 4u && nx >= 0 && ny >= 0 && nx < s.W && ny < s.H
+                ? *reinterpret_cast<const ULONG *>(GdiPx(s, nx, ny)) : 0xDEADu;
+            TraceLoggingWrite(SunxiTrace, "GdiOp",
+                TraceLoggingUInt32(static_cast<ULONG>(cmd.OpCode), "Op"), TraceLoggingBoolean(ok, "Ok"),
+                TraceLoggingHexUInt64(op->A[0] ? op->A[0]->ShareToken : 0u, "Dst"),
+                TraceLoggingUInt32(op->A[0] ? op->A[0]->Width : 0u, "DstW"), TraceLoggingUInt32(op->A[0] ? op->A[0]->Height : 0u, "DstH"),
+                TraceLoggingUInt32(op->A[0] ? op->A[0]->GdiType : 0u, "DstType"),
+                TraceLoggingHexUInt64(haveSrc ? op->A[1]->ShareToken : 0u, "Src"),
+                TraceLoggingUInt32(haveSrc ? op->A[1]->Width : 0u, "SrcW"), TraceLoggingUInt32(haveSrc ? op->A[1]->Height : 0u, "SrcH"),
+                TraceLoggingUInt32(haveSrc ? op->A[1]->GdiType : 0u, "SrcType"),
+                TraceLoggingInt32(r0.left, "L"), TraceLoggingInt32(r0.top, "T"), TraceLoggingInt32(r0.right, "R"), TraceLoggingInt32(r0.bottom, "B"),
+                TraceLoggingUInt32(op->RectCount, "Rects"), TraceLoggingHexUInt32(dpx, "DstPixel"), TraceLoggingHexUInt32(spx, "SrcPixel"));
         }
         if (!ok) {
             ++failed;
@@ -475,19 +504,15 @@ bool GdiCmdInfo(const DXGK_RENDERKM_COMMAND *c, ULONG *nRects, const RECT **rect
     }
 }
 
-NTSTATUS APIENTRY WddmRenderKm(HANDLE hContext, DXGKARG_RENDER *p)
+/* The commands of a RenderKm / RenderGdi call, checked and copied: *out = the batch, nullptr when there is
+ * nothing to draw. gpuVa: the list holds GPU virtual addresses (RenderGdi). */
+static NTSTATUS GdiRecord(const VOID *command, UINT commandLength, const DXGK_ALLOCATIONLIST *list, UINT listSize,
+                          bool gpuVa, GdiBatch **outBatch, ULONG *outCount)
 {
-    DdiTimer ddiTimer(kDdiRender);
-    auto *ctx = static_cast<WddmContext *>(hContext);
-    if (!ctx || !ctx->Device || !ctx->Device->Owner || !p || !p->pCommand) return STATUS_INVALID_PARAMETER;
-    Adapter *a = ctx->Device->Owner;
-    if (!p->pDmaBufferPrivateData || p->DmaBufferPrivateDataSize < sizeof(ZcPresentPriv) || !p->pDmaBuffer ||
-        p->DmaSize < 2u * sizeof(ULONG))
-        return STATUS_INVALID_PARAMETER;
-    *static_cast<ULONG *>(p->pDmaBufferPrivateData) = 0u;
-
-    const auto *start = static_cast<const UCHAR *>(p->pCommand);
-    const auto *end = start + p->CommandLength;
+    *outBatch = nullptr;
+    *outCount = 0u;
+    const auto *start = static_cast<const UCHAR *>(command);
+    const auto *end = start + commandLength;
     const SIZE_T kHdr = FIELD_OFFSET(DXGK_RENDERKM_COMMAND, Command);
 
     /* Pass 1: check every command, size the batch. */
@@ -508,7 +533,7 @@ NTSTATUS APIENTRY WddmRenderKm(HANDLE hContext, DXGKARG_RENDER *p)
         if (c->CommandSize < kHdr + argBytes || n > kGdiMaxRects || (n && !rects)) return STATUS_INVALID_PARAMETER;
         for (ULONG i = 0; i < kGdiAllocs; ++i) {
             if (idx[i] == MAXULONG) continue;
-            if (idx[i] >= p->AllocationListSize || !AsValidWddmAlloc(p->pAllocationList[idx[i]].hDeviceSpecificAllocation))
+            if (idx[i] >= listSize || !AsValidWddmAlloc(list[idx[i]].hDeviceSpecificAllocation))
                 return STATUS_INVALID_HANDLE;
         }
         const SIZE_T opBytes = (FIELD_OFFSET(GdiOp, Rects) + static_cast<SIZE_T>(max(n, 1u)) * sizeof(RECT) + 7u) & ~static_cast<SIZE_T>(7u);
@@ -525,6 +550,7 @@ NTSTATUS APIENTRY WddmRenderKm(HANDLE hContext, DXGKARG_RENDER *p)
         b->Count = count;
         b->Bytes = total;
         b->BuiltAt = static_cast<LONGLONG>(KeQueryInterruptTime());
+        b->DstBits = 0ULL;
         auto *out = reinterpret_cast<UCHAR *>(b->Data);
         for (const UCHAR *cur = start; cur < end;) {
             const auto *c = reinterpret_cast<const DXGK_RENDERKM_COMMAND *>(cur);
@@ -538,8 +564,12 @@ NTSTATUS APIENTRY WddmRenderKm(HANDLE hContext, DXGKARG_RENDER *p)
             RtlZeroMemory(op, opBytes);
             RtlCopyMemory(&op->Cmd, c, min(static_cast<SIZE_T>(c->CommandSize), sizeof(op->Cmd)));
             for (ULONG i = 0; i < kGdiAllocs; ++i) {
-                op->A[i] = idx[i] == MAXULONG ? nullptr : AsValidWddmAlloc(p->pAllocationList[idx[i]].hDeviceSpecificAllocation);
+                if (idx[i] == MAXULONG) continue;
+                op->A[i] = AsValidWddmAlloc(list[idx[i]].hDeviceSpecificAllocation);
+                /* No aperture MDL tells where in its first page GDI's own memory starts: the address does. */
+                if (gpuVa) op->Off[i] = static_cast<ULONG>(list[idx[i]].VirtualAddress & (PAGE_SIZE - 1u));
             }
+            if (op->A[0]) b->DstBits |= GdiTokenBit(op->A[0]->ShareToken);
             if (n) {
                 RtlCopyMemory(op->Rects, rects, n * sizeof(RECT));
                 op->RectCount = n;
@@ -554,6 +584,43 @@ NTSTATUS APIENTRY WddmRenderKm(HANDLE hContext, DXGKARG_RENDER *p)
             out += opBytes;
         }
     }
+
+    *outBatch = b;
+    *outCount = count;
+    return STATUS_SUCCESS;
+}
+
+/* Hand the batch to the deferred-job worker; the job travels in the DMA buffer's private data. */
+static VOID GdiQueue(Adapter *a, GdiBatch *b, ULONG count, VOID *priv)
+{
+    if (!b) return;
+    ULONG job = 0u;
+    if (!ZcQueueGdi(a, b, b->DstBits, &job)) {
+        GdiFreeBatch(b);
+        static volatile LONG s_full;
+        if (InterlockedIncrement(&s_full) <= 8) SunxiGpuLog("SUNXI_KMD: GDI batch of %lu ops dropped: no deferred job free\n", count);
+        return;   /* the drawing is lost, the device lives on */
+    }
+    auto *zp = static_cast<ZcPresentPriv *>(priv);
+    zp->Magic = kZcPrivMagic;
+    zp->Job = job;
+}
+
+NTSTATUS APIENTRY WddmRenderKm(HANDLE hContext, DXGKARG_RENDER *p)
+{
+    DdiTimer ddiTimer(kDdiRender);
+    auto *ctx = static_cast<WddmContext *>(hContext);
+    if (!ctx || !ctx->Device || !ctx->Device->Owner || !p || !p->pCommand) return STATUS_INVALID_PARAMETER;
+    Adapter *a = ctx->Device->Owner;
+    if (!p->pDmaBufferPrivateData || p->DmaBufferPrivateDataSize < sizeof(ZcPresentPriv) || !p->pDmaBuffer ||
+        p->DmaSize < 2u * sizeof(ULONG))
+        return STATUS_INVALID_PARAMETER;
+    RtlZeroMemory(p->pDmaBufferPrivateData, sizeof(ZcPresentPriv));
+
+    GdiBatch *b = nullptr;
+    ULONG count = 0u;
+    const NTSTATUS st = GdiRecord(p->pCommand, p->CommandLength, p->pAllocationList, p->AllocationListSize, false, &b, &count);
+    if (!NT_SUCCESS(st)) return st;
 
     /* The DMA buffer: a marker, then one patch location per allocation so every
      * allocation of the list is resident when the job runs. */
@@ -578,20 +645,50 @@ NTSTATUS APIENTRY WddmRenderKm(HANDLE hContext, DXGKARG_RENDER *p)
     }
     p->pPatchLocationListOut = pl;
     p->pDmaBuffer = dma + used * sizeof(ULONG);
-    p->pCommand = const_cast<UCHAR *>(end);
+    p->pCommand = static_cast<const UCHAR *>(p->pCommand) + p->CommandLength;
 
-    if (b) {
-        ULONG job = 0u;
-        if (!ZcQueueGdi(a, b, &job)) {
-            GdiFreeBatch(b);
-            static volatile LONG s_full;
-            if (InterlockedIncrement(&s_full) <= 8) SunxiGpuLog("SUNXI_KMD: GDI batch of %lu ops dropped: no deferred job free\n", count);
-            return STATUS_SUCCESS;   /* the drawing is lost, the device lives on */
+    GdiQueue(a, b, count, p->pDmaBufferPrivateData);
+    return STATUS_SUCCESS;
+}
+
+/* The same for contexts with GPU virtual addresses: DXGKRNL keeps the list resident, nothing to patch. */
+NTSTATUS APIENTRY WddmRenderGdi(HANDLE hContext, DXGKARG_RENDERGDI *p)
+{
+    DdiTimer ddiTimer(kDdiRender);
+    auto *ctx = static_cast<WddmContext *>(hContext);
+    if (!ctx || !ctx->Device || !ctx->Device->Owner || !p || !p->pCommand) return STATUS_INVALID_PARAMETER;
+    if (!p->pDmaBufferPrivateData || p->DmaBufferPrivateDataSize < sizeof(ZcPresentPriv) || !p->pDmaBuffer ||
+        p->DmaSize < 2u * sizeof(ULONG))
+    {
+        static volatile LONG s_bad;
+        if (InterlockedIncrement(&s_bad) <= 4) {
+            SunxiGpuLog("SUNXI_KMD: RenderGdi ctx=%p flags 0x%lx refused: private data %p/%u, dma %p/%u\n", ctx, ctx->Flags,
+                        p->pDmaBufferPrivateData, p->DmaBufferPrivateDataSize, p->pDmaBuffer, p->DmaSize);
         }
-        auto *zp = static_cast<ZcPresentPriv *>(p->pDmaBufferPrivateData);
-        zp->Magic = kZcPrivMagic;
-        zp->Job = job;
+        return STATUS_INVALID_PARAMETER;
     }
+    RtlZeroMemory(p->pDmaBufferPrivateData, sizeof(ZcPresentPriv));
+
+    GdiBatch *b = nullptr;
+    ULONG count = 0u;
+    const NTSTATUS st = GdiRecord(p->pCommand, p->CommandLength, p->pAllocationList, p->AllocationListSize, true, &b, &count);
+    static volatile LONG s_log;
+    if (!NT_SUCCESS(st) || count) {
+        if (InterlockedIncrement(&s_log) <= 8) {
+            SunxiGpuLog("SUNXI_KMD: RenderGdi ctx=%p %u bytes, %lu ops, %u allocations, dma %u, st=0x%08lx\n",
+                        ctx, p->CommandLength, count, p->AllocationListSize, p->DmaSize, st);
+        }
+    }
+    if (!NT_SUCCESS(st)) return st;
+
+    auto *words = static_cast<ULONG *>(p->pDmaBuffer);
+    words[0] = kGdiDmaMagic;
+    words[1] = count;
+    p->pDmaBuffer = words + 2;
+    p->pCommand = static_cast<const UCHAR *>(p->pCommand) + p->CommandLength;
+    GdiQueue(ctx->Device->Owner, b, count, p->pDmaBufferPrivateData);
+    /* What the driver used of the private data: DXGKRNL hands exactly that much to SubmitCommandVirtual. */
+    p->pDmaBufferPrivateData = static_cast<UCHAR *>(p->pDmaBufferPrivateData) + sizeof(ZcPresentPriv);
     return STATUS_SUCCESS;
 }
 

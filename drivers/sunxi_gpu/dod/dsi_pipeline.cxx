@@ -296,18 +296,20 @@ VOID ProgramTconLcd0(SUNXI_DSI_HW *dsi, const DOD_TIMING *mode, const DSI_TIMING
     /* TCON0 CPU/DSI trigger mode (tcon0_if = 1, cpu_mode = MODE_DSI = 1) */
     SetBits32(tcon, kLcdTcon0Ctl, 24u, 2u, 1u);
     SetBits32(tcon, kLcdTcon0Ctl, 4u, 5u, 2u);
-    SetBits32(tcon, kLcdCpuCtl, 28u, 4u, 1u);
+    SetBits32(tcon, kLcdTcon0Ctl, 0u, 3u, 0u);
+    Wr32(tcon, kLcdCpuCtl, (1u << 28)); /* cpu_mode = MODE_DSI, clears BIST bit 3 */
     Wr32(tcon, kLcdCpuTri0, (mode->width - 1u) | (tp->tcon_block_space << 16));
     Wr32(tcon, kLcdCpuTri1, mode->height - 1u);
     Wr32(tcon, kLcdCpuTri2, (10u) | (tp->tcon_start_delay << 16));
-    SetBits32(tcon, kLcdCpuCtl, 2u, 1u, 1u);  /* trigger_fifo_en */
-    SetBits32(tcon, kLcdCpuCtl, 3u, 1u, 1u);  /* trigger_en */
-    SetBits32(tcon, kLcdCpuCtl, 16u, 1u, 1u); /* flush */
+    SetBits32(tcon, kLcdCpuCtl, 2u, 1u, 1u);  /* trigger_fifo_en (bit 2) */
+    SetBits32(tcon, kLcdCpuCtl, 0u, 1u, 1u);  /* trigger_en (bit 0) */
+    SetBits32(tcon, kLcdCpuCtl, 16u, 1u, 1u); /* flush (bit 16) */
 
-    Wr32(tcon, kLcdVolumeCtl, (3u << 30) | (tp->tcon_safe_period & 0xFFFu));
+    Wr32(tcon, kLcdVolumeCtl, 3u | ((tp->tcon_safe_period & 0x1FFFu) << 16));
     Wr32(tcon, kLcdIoTri, 0u);
     Wr32(tcon, kLcdDclk, (0xFu << 28) | 1u); /* dclk_en=0xF, dclk_div=1 (DISPLL) */
     SetBits32(tcon, kLcdTcon0Ctl, 31u, 1u, 1u);
+    DelayUs(100000u); /* BSP tcon_dsi_open settle delay */
 }
 
 VOID ProgramDsiController(SUNXI_DSI_HW *dsi, const DOD_TIMING *mode, const DSI_TIMING_PARAMS *tp)

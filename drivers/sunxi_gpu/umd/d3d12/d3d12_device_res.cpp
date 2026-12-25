@@ -46,6 +46,15 @@ static UINT64 CalcResourceBytes(CONST CreateResT *desc, UINT *outPitch)
     return (bytes + kGpuPageBytes - 1ULL) & ~(kGpuPageBytes - 1ULL);
 }
 
+static UINT32 TextureFlags(D3D12DDI_RESOURCE_FLAGS_0003 flags, bool shared)
+{
+    UINT32 f = shared ? SUNXI_D12_TEX_SHARED : 0u;
+    if (flags & D3D12DDI_RESOURCE_FLAG_0003_RENDER_TARGET) f |= SUNXI_D12_TEX_RENDER_TARGET;
+    if (flags & D3D12DDI_RESOURCE_FLAG_0003_DEPTH_STENCIL) f |= SUNXI_D12_TEX_DEPTH_STENCIL;
+    if (flags & D3D12DDI_RESOURCE_FLAG_0022_UNORDERED_ACCESS) f |= SUNXI_D12_TEX_UNORDERED;
+    return f;
+}
+
 /* ---------- Command Queue / Pool / List / Fence Lifecycle ---------- */
 
 SIZE_T APIENTRY DdiCalcCmdQueueSize(D3D12DDI_HDEVICE, CONST D3D12DDIARG_CREATECOMMANDQUEUE_0050 *)
@@ -160,9 +169,15 @@ void FreeRecordedOpPayloads(GpuUmdCommandList *cl)
 {
     if (!cl || !cl->Ops) return;
     for (UINT i = 0u; i < cl->OpCount; ++i) {
+        free(cl->Ops[i].Rects);
+        cl->Ops[i].Rects = nullptr;
         if (cl->Ops[i].VideoDecPayload) {
             FreeVideoDecodePayload(cl->Ops[i].VideoDecPayload);
             cl->Ops[i].VideoDecPayload = nullptr;
+        }
+        if (cl->Ops[i].VideoProcPayload) {
+            free(cl->Ops[i].VideoProcPayload);
+            cl->Ops[i].VideoProcPayload = nullptr;
         }
     }
 }
@@ -171,8 +186,7 @@ VOID APIENTRY DdiDestroyCmdList(D3D12DDI_HDEVICE, D3D12DDI_HCOMMANDLIST hCl)
 {
     auto *cl = static_cast<GpuUmdCommandList *>(hCl.pDrvPrivate);
     if (cl && cl->Ops) {
-        FreeRecordedOpPayloads(cl);
-        free(cl->Ops);
+        if (ReleaseOps(cl)) free(cl->Ops);
         cl->Ops = nullptr;
         cl->OpCap = 0u;
         cl->OpCount = 0u;
@@ -270,6 +284,13 @@ static HRESULT DdiCreateHeapAndResourceImpl(
         heap->SampleCount = sc;
         heap->DepthOrArraySize = da;
         heap->MipLevels = ml;
+        heap->HeapBase = static_cast<BYTE *>(heap->CpuBase);
+        heap->HeapBytes = heap->AllocBytes;
+        /* The interface does not tell which resources are shared or shown: those that can be. */
+        const bool shown = pCreateRes && heap->ShareToken && heap->Type == D3D12DDI_RT_TEXTURE2D && ml == 1u && da == 1u && sc == 1u &&
+            heap->Bpp == 4u && (pCreateRes->Flags & (D3D12DDI_RESOURCE_FLAG_0003_RENDER_TARGET | D3D12DDI_RESOURCE_FLAG_0003_SIMULTANEOUS_ACCESS));
+        if (!shown) heap->ShareToken = 0u;
+        heap->TexFlags = pCreateRes ? TextureFlags(pCreateRes->Flags, shown) : 0u;
         heap->IsDefaultHeap = (pCreateHeap->CPUPageProperty == D3D12DDI_CPU_PAGE_PROPERTY_NOT_AVAILABLE);
         heap->IsUploadHeap = (pCreateHeap->CPUPageProperty == D3D12DDI_CPU_PAGE_PROPERTY_WRITE_COMBINE);
         heap->IsReadbackHeap = (pCreateHeap->CPUPageProperty == D3D12DDI_CPU_PAGE_PROPERTY_WRITE_BACK);
@@ -287,10 +308,7 @@ static HRESULT DdiCreateHeapAndResourceImpl(
         }
         /* Eagerly export shared/presentable 2D textures so DWM or another process calling
          * OpenSharedHandle / OpenSharedResource1 can import the PowerVR BO zero-copy immediately. */
-        if (heap->ShareToken && heap->CpuBase && heap->Type == D3D12DDI_RT_TEXTURE2D &&
-            heap->Width && heap->Height && heap->MipLevels == 1u &&
-            heap->DepthOrArraySize == 1u && heap->SampleCount == 1u && heap->Bpp == 4u &&
-            dev->PvrCtx && dev->PvrBridge.ShareExport) {
+        if (shown && heap->CpuBase && dev->PvrCtx) {
             int erc = dev->PvrBridge.ShareExport(
                 dev->PvrCtx, heap->CpuBase, heap->ShareToken,
                 heap->Width, heap->Height, heap->RowPitch, static_cast<UINT32>(heap->Format),
@@ -344,6 +362,9 @@ static HRESULT DdiCreateHeapAndResourceImpl(
             res->Bpp = BytesPerPixel(pCreateRes->Format);
             res->SampleCount = (pCreateRes->SampleDesc.Count > 1u) ? pCreateRes->SampleDesc.Count : 1u;
             res->LogicalBytes = (pCreateRes->ResourceType == D3D12DDI_RT_BUFFER) ? pCreateRes->Width : bytes;
+            res->TexFlags = TextureFlags(pCreateRes->Flags, res->ShareToken != 0u);
+            /* The CPU memory of upload heaps is copied when it is used: know where a buffer ends. */
+            if (res->Type == D3D12DDI_RT_BUFFER && !res->IsDefaultHeap) RegisterVidMmResource(dev, res);
             TraceFmt(L"sunxi_gpu_d3d12: PlacedRes OK backing=%p off=%llu bytes=%llu type=%u fmt=%u w=%u h=%u va=0x%llx",
                      backing, static_cast<unsigned long long>(heapOffset), static_cast<unsigned long long>(bytes),
                      static_cast<UINT>(res->Type), static_cast<UINT>(res->Format),
@@ -389,6 +410,10 @@ static HRESULT DdiCreateHeapAndResourceImpl(
         res->Bpp = BytesPerPixel(pCreateRes->Format);
         res->SampleCount = sc;
         res->IsReserved = true;
+        res->IsDefaultHeap = true;
+        res->HeapBase = static_cast<BYTE *>(vmem);
+        res->HeapBytes = allocBytes;
+        res->TexFlags = TextureFlags(pCreateRes->Flags, false);
         res->TileWidth = tm.TileWidth;
         res->TileHeight = tm.TileHeight;
         res->TileDepth = tm.TileDepth;
@@ -397,6 +422,7 @@ static HRESULT DdiCreateHeapAndResourceImpl(
         res->NumPackedMips = tm.NumPackedMips;
         res->NumTilesForPackedMips = tm.NumTilesForPackedMips;
         res->TileMap = tileMap;
+        InterlockedIncrement(&dev->NumReserved);
         RegisterVidMmResource(dev, res);
         TraceFmt(L"sunxi_gpu_d3d12: ReservedRes OK res=%p type=%u fmt=%u %ux%u mips=%u tiles=%u(pack=%u/%u) bytes=%llu va=0x%llx",
                  res, static_cast<UINT>(res->Type), static_cast<UINT>(res->Format),
@@ -453,10 +479,18 @@ VOID APIENTRY DdiDestroyHeapAndResource(D3D12DDI_HDEVICE, D3D12DDI_HHEAP hHeap, 
     }
     if (hRes.pDrvPrivate) {
         auto *r = static_cast<GpuUmdResource *>(hRes.pDrvPrivate);
-        if (!hHeap.pDrvPrivate && r->CpuBase && r->Device && r->Device->PvrCtx && r->Device->PvrBridge.EvictPtr) {
-            r->Device->PvrBridge.EvictPtr(r->Device->PvrCtx, r->CpuBase);
+        if (!hHeap.pDrvPrivate && r->CpuBase && r->Device && r->Device->PvrCtx) {
+            /* A placed resource: only its own image goes, others may use the memory. */
+            if (r->Type != D3D12DDI_RT_BUFFER) {
+                const SunxiD12Tex tex = TextureOf(r);
+                r->Device->PvrBridge.Evict(r->Device->PvrCtx, r->CpuBase, 0u, &tex);
+            } else if (r->IsReserved) {
+                r->Device->PvrBridge.Evict(r->Device->PvrCtx, r->CpuBase, r->AllocBytes, nullptr);
+            }
         }
+        if (r->InResList && r->Device && !r->IsReserved) UnregisterVidMmResource(r->Device, r);
         if (r->IsReserved) {
+            if (r->Device) InterlockedDecrement(&r->Device->NumReserved);
             if (r->Device) UnregisterVidMmResource(r->Device, r);
             if (r->TileMap) HeapFree(GetProcessHeap(), 0, r->TileMap);
             if (r->CpuBase) VirtualFree(r->CpuBase, 0, MEM_RELEASE);

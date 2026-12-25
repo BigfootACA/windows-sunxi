@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /*
- * g1-multinode-test.cpp — WDDM 6-Node Engine Topology & Deep Scheduling Verification (#77)
+ * g1-multinode-test.cpp - WDDM 6-Node Engine Topology & Deep Scheduling Verification (#77)
  * Tests Nodes 0=3D, 1=Compute, 2=Copy (real TQ3D), 3=VideoDecode, 4=VideoProcessing, 5=VideoEncode,
  * HwQueuePacketCap=8, cross-node GPU Monitored Fence sync, and op 58 SunxiGpuEscNodeStats.
  * Works on both 64-bit ARM64 and 32-bit x86 (WOW64).
@@ -123,6 +123,7 @@ static LONG KmtEsc(const KmtCtx *k, uint32_t op, void *buf, uint32_t sz) {
     hdr->version = SUNXI_GPU_UAPI_VERSION;
     hdr->op = op;
     hdr->status = 0;
+    hdr->payload_bytes = sz - static_cast<uint32_t>(sizeof(*hdr));
     KMT_ESCAPE esc = {};
     esc.hAdapter = k->hAdapter;
     esc.pPrivateDriverData = buf;
@@ -135,6 +136,65 @@ static LONG KmtEsc(const KmtCtx *k, uint32_t op, void *buf, uint32_t sz) {
 static bool QueryNodeStats(const KmtCtx *k, SUNXI_GPU_ESC_NODE_STATS *ns) {
     memset(ns, 0, sizeof(*ns));
     return KmtEsc(k, SunxiGpuEscNodeStats, ns, sizeof(*ns)) == 0;
+}
+
+/* Op 58 counts VidSch submissions, not direct SUBMIT escapes. On the
+ * direct path check global fence progress AND the end-to-end pixels; these
+ * fences cannot be attributed to individual engines or processes. */
+struct NodeSample {
+    SUNXI_GPU_ESC_NODE_STATS ns;
+    SUNXI_GPU_ESC_FENCE_QUERY fence;
+    SUNXI_GPU_ESC_RESET_INFO reset;
+    uint64_t drops;
+    bool valid;
+};
+
+static NodeSample Sample(const KmtCtx *k) {
+    NodeSample s = {};
+    SUNXI_GPU_ESC_VIDSCH_STATS vs = {};
+    s.valid = QueryNodeStats(k, &s.ns) && s.ns.node_count == 6 &&
+              KmtEsc(k, SunxiGpuEscVidSchStats, &vs, sizeof(vs)) == 0 &&
+              KmtEsc(k, SunxiGpuEscFenceQuery, &s.fence, sizeof(s.fence)) == 0 &&
+              s.fence.signaled &&
+              KmtEsc(k, SunxiGpuEscResetQuery, &s.reset, sizeof(s.reset)) == 0 &&
+              !s.reset.device_lost;
+    s.drops = vs.queue_full_drops;
+    return s;
+}
+
+struct NodeDelta {
+    uint64_t cmp[3], wddm2, fences, fails, drops;
+    bool valid, direct;
+
+    bool Clean() const { return valid && !fails && !drops; }
+    const char *Path() const {
+        if (!valid) return "invalid";
+        if (direct) return fences ? "direct-inferred" : "no-submit";
+        return "VidSch";
+    }
+};
+
+static NodeDelta Measure(const NodeSample &a, const NodeSample &b, bool allowDirect) {
+    NodeDelta d = {};
+    if (!a.valid || !b.valid || b.fence.completed_seq < a.fence.completed_seq ||
+        b.reset.reset_count != a.reset.reset_count || b.reset.reset_failures != a.reset.reset_failures ||
+        b.reset.dropped_jobs != a.reset.dropped_jobs || b.drops < a.drops ||
+        b.ns.wddm_submits[2] < a.ns.wddm_submits[2]) return d;
+    bool traffic = false;
+    for (int i = 0; i < 3; ++i) {
+        if (b.ns.vidsch_sub[i] < a.ns.vidsch_sub[i] || b.ns.vidsch_cmp[i] < a.ns.vidsch_cmp[i] ||
+            b.ns.vidsch_fail[i] < a.ns.vidsch_fail[i]) return d;
+        d.cmp[i] = b.ns.vidsch_cmp[i] - a.ns.vidsch_cmp[i];
+        d.fails += b.ns.vidsch_fail[i] - a.ns.vidsch_fail[i];
+        if (d.cmp[i] || b.ns.vidsch_sub[i] != a.ns.vidsch_sub[i]) traffic = true;
+    }
+    d.wddm2 = b.ns.wddm_submits[2] - a.ns.wddm_submits[2];
+    d.fences = b.fence.completed_seq - a.fence.completed_seq;
+    d.drops = b.drops - a.drops;
+    // Partial VidSch activity must still satisfy the original per-node tests.
+    d.direct = allowDirect && !traffic;
+    d.valid = true;
+    return d;
 }
 
 static const char kCsAddHlsl[] = R"(
@@ -282,8 +342,9 @@ int main(int argc, char **argv) {
             ctx11->OMSetRenderTargets(1, nrtv, NULL);
         };
 
-        SUNXI_GPU_ESC_NODE_STATS a = {}, b = {};
-        QueryNodeStats(&kmt, &a);
+        const bool allowDirect = !(argc > 1 && strcmp(argv[1], "--require-vidsch") == 0) &&
+                                 (dq.hdr.reserved & SUNXI_GPU_DEV_CAP_SUBMIT_COMPLETED);
+        const NodeSample a = Sample(&kmt);
 
         float col[4] = { 0.25f, 0.50f, 0.75f, 1.0f }; /* ~(64, 128, 191, 255) */
         draw3dSolid(col);
@@ -316,31 +377,28 @@ int main(int argc, char **argv) {
             }
             ctx11->Unmap(stagTex.Get(), 0);
         }
-        QueryNodeStats(&kmt, &b);
-        uint64_t d0 = b.vidsch_cmp[0] - a.vidsch_cmp[0];
-        uint64_t d1 = b.vidsch_cmp[1] - a.vidsch_cmp[1];
-        uint64_t d2 = b.vidsch_cmp[2] - a.vidsch_cmp[2];
-        uint64_t w2 = b.wddm_submits[2] - a.wddm_submits[2];
-        uint64_t f012 = (b.vidsch_fail[0] - a.vidsch_fail[0]) + (b.vidsch_fail[1] - a.vidsch_fail[1]) + (b.vidsch_fail[2] - a.vidsch_fail[2]);
-
-        bool n1Ok = (d0 > 0 && d1 > 0 && f012 == 0);
-        printf("[%s] N1_Node0_3D_And_Node1_Compute    dCmp0=%llu dCmp1=%llu fail=%llu\n",
-               n1Ok ? "PASS" : "FAIL", (unsigned long long)d0, (unsigned long long)d1, (unsigned long long)f012);
+        const NodeDelta d = Measure(a, Sample(&kmt), allowDirect);
+        // Draw, copy and dispatch must advance at least three fences in direct mode.
+        const bool directChain = d.direct && d.fences >= 3 && bad == 0;
+        bool n1Ok = d.Clean() && (directChain || (d.cmp[0] && d.cmp[1]));
+        printf("[%s] N1_Node0_3D_And_Node1_Compute    path=%s dCmp0=%llu dCmp1=%llu fail=%llu drops=%llu dFence=%llu\n",
+               n1Ok ? "PASS" : "FAIL", d.Path(), (unsigned long long)d.cmp[0], (unsigned long long)d.cmp[1],
+               (unsigned long long)d.fails, (unsigned long long)d.drops, (unsigned long long)d.fences);
         if (n1Ok) pass++; else fail++;
 
-        bool n2Ok = (d2 > 0 && w2 > 0 && f012 == 0);
-        printf("[%s] N2_Node2_Copy_Real_TQ3D_VidSch   dCmp2=%llu dWddm2=%llu fail=%llu\n",
-               n2Ok ? "PASS" : "FAIL", (unsigned long long)d2, (unsigned long long)w2, (unsigned long long)f012);
+        bool n2Ok = d.Clean() && (directChain || (d.cmp[2] && d.wddm2));
+        printf("[%s] N2_Copy_Transfer                  path=%s dCmp2=%llu dWddm2=%llu fail=%llu dFence=%llu\n",
+               n2Ok ? "PASS" : "FAIL", d.Path(), (unsigned long long)d.cmp[2], (unsigned long long)d.wddm2,
+               (unsigned long long)d.fails, (unsigned long long)d.fences);
         if (n2Ok) pass++; else fail++;
 
-        bool n3Ok = (bad == 0 && d0 > 0 && d1 > 0 && d2 > 0);
-        printf("[%s] N3_CrossNode_Sync_3D_Copy_CS     px=(%u,%u,%u,%u) bad=%d/16384\n",
-               n3Ok ? "PASS" : "FAIL", px[0], px[1], px[2], px[3], bad);
+        bool n3Ok = bad == 0 && n1Ok && n2Ok;
+        printf("[%s] N3_CrossNode_Sync_3D_Copy_CS     path=%s px=(%u,%u,%u,%u) bad=%d/16384\n",
+               n3Ok ? "PASS" : "FAIL", d.Path(), px[0], px[1], px[2], px[3], bad);
         if (n3Ok) pass++; else fail++;
 
-        /* N5: High-depth 32-iteration burst exercising HwQueuePacketCap=8 across Nodes 0/1/2 */
-        SUNXI_GPU_ESC_NODE_STATS s0 = {}, s1 = {};
-        QueryNodeStats(&kmt, &s0);
+        /* N5: 32 iterations of draw, copy and compute, then a single readback. */
+        const NodeSample s0 = Sample(&kmt);
         for (int i = 0; i < 32; ++i) {
             float c[4] = { (float)((i * 7) & 255) / 255.0f, 0.5f, 0.25f, 1.0f };
             draw3dSolid(c);
@@ -362,15 +420,16 @@ int main(int argc, char **argv) {
             badEnd = (abs((int)p[0] - 64) <= 2 && abs((int)p[1] - 128) <= 2 && abs((int)p[2] - expB) <= 2) ? 0 : 1;
             ctx11->Unmap(stagTex.Get(), 0);
         }
-        QueryNodeStats(&kmt, &s1);
-        uint64_t b0 = s1.vidsch_cmp[0] - s0.vidsch_cmp[0];
-        uint64_t b1 = s1.vidsch_cmp[1] - s0.vidsch_cmp[1];
-        uint64_t b2 = s1.vidsch_cmp[2] - s0.vidsch_cmp[2];
-        uint64_t bf = (s1.vidsch_fail[0] - s0.vidsch_fail[0]) + (s1.vidsch_fail[1] - s0.vidsch_fail[1]) + (s1.vidsch_fail[2] - s0.vidsch_fail[2]);
-        bool n5Ok = (badEnd == 0 && b0 >= 32 && b1 >= 32 && b2 >= 32 && bf == 0);
-        printf("[%s] N5_Burst32_Depth8_3Nodes         dCmp=(%llu,%llu,%llu) fail=%llu endPx=(%u,%u,%u)\n",
-               n5Ok ? "PASS" : "FAIL", (unsigned long long)b0, (unsigned long long)b1, (unsigned long long)b2,
-               (unsigned long long)bf, endPx[0], endPx[1], endPx[2]);
+        const NodeDelta burst = Measure(s0, Sample(&kmt), allowDirect);
+        bool n5Ok = badEnd == 0 && burst.Clean() &&
+                    (burst.direct ? burst.fences >= 32 * 3 :
+                     burst.cmp[0] >= 32 && burst.cmp[1] >= 32 && burst.cmp[2] >= 32);
+        printf("[%s] N5_Burst32_Depth8_3Nodes         path=%s dCmp=(%llu,%llu,%llu) fail=%llu drops=%llu "
+               "dFence=%llu endPx=(%u,%u,%u)\n",
+               n5Ok ? "PASS" : "FAIL", burst.Path(), (unsigned long long)burst.cmp[0],
+               (unsigned long long)burst.cmp[1], (unsigned long long)burst.cmp[2],
+               (unsigned long long)burst.fails, (unsigned long long)burst.drops,
+               (unsigned long long)burst.fences, endPx[0], endPx[1], endPx[2]);
         if (n5Ok) pass++; else fail++;
     } else {
         printf("[FAIL] N1..N3/N5 skipped (d3d11 hr=0x%08lx)\n", (unsigned long)hr11);
@@ -380,7 +439,7 @@ int main(int argc, char **argv) {
     /* N4: D3D12 Dedicated Copy (Node 2), Video Decode (Node 3), Video Process (Node 4) & Node 5 Context Verification */
     {
         SUNXI_GPU_ESC_NODE_STATS v0 = {}, v1 = {};
-        QueryNodeStats(&kmt, &v0);
+        const bool beforeOk = QueryNodeStats(&kmt, &v0);
         ComPtr<ID3D12Device> d12;
         HRESULT hr12 = D3D12CreateDevice(adp.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&d12));
         bool q2Ok = false, q3Ok = false, q4Ok = false, ctx5Ok = false;
@@ -396,17 +455,17 @@ int main(int argc, char **argv) {
                 if (type == D3D12_COMMAND_LIST_TYPE_COPY) {
                     ComPtr<ID3D12GraphicsCommandList> gcl;
                     if (FAILED(d12->CreateCommandList(0, type, ca.Get(), NULL, IID_PPV_ARGS(&gcl)))) return false;
-                    gcl->Close();
+                    if (FAILED(gcl->Close())) return false;
                     cl = gcl;
                 } else if (type == D3D12_COMMAND_LIST_TYPE_VIDEO_DECODE) {
                     ComPtr<ID3D12VideoDecodeCommandList> vcl;
                     if (FAILED(d12->CreateCommandList(0, type, ca.Get(), NULL, IID_PPV_ARGS(&vcl)))) return false;
-                    vcl->Close();
+                    if (FAILED(vcl->Close())) return false;
                     cl = vcl;
                 } else if (type == D3D12_COMMAND_LIST_TYPE_VIDEO_PROCESS) {
                     ComPtr<ID3D12VideoProcessCommandList> vcl;
                     if (FAILED(d12->CreateCommandList(0, type, ca.Get(), NULL, IID_PPV_ARGS(&vcl)))) return false;
-                    vcl->Close();
+                    if (FAILED(vcl->Close())) return false;
                     cl = vcl;
                 } else {
                     return false;
@@ -416,11 +475,12 @@ int main(int argc, char **argv) {
                 ComPtr<ID3D12Fence> f;
                 if (FAILED(d12->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&f)))) return false;
                 HANDLE ev = CreateEventW(NULL, FALSE, FALSE, NULL);
-                f->SetEventOnCompletion(1, ev);
-                q->Signal(f.Get(), 1);
-                WaitForSingleObject(ev, 5000);
+                if (!ev) return false;
+                const bool signaled = SUCCEEDED(f->SetEventOnCompletion(1, ev)) &&
+                                      SUCCEEDED(q->Signal(f.Get(), 1)) &&
+                                      WaitForSingleObject(ev, 5000) == WAIT_OBJECT_0;
                 CloseHandle(ev);
-                return f->GetCompletedValue() >= 1;
+                return signaled && f->GetCompletedValue() == 1;
             };
             q2Ok = runEmptyQueue(D3D12_COMMAND_LIST_TYPE_COPY);
             q3Ok = runEmptyQueue(D3D12_COMMAND_LIST_TYPE_VIDEO_DECODE);
@@ -444,10 +504,12 @@ int main(int argc, char **argv) {
                 kmt.pDestroyDev(&dd);
             }
         }
-        QueryNodeStats(&kmt, &v1);
-        uint64_t dw2 = v1.wddm_submits[2] - v0.wddm_submits[2];
-        uint64_t dw3 = v1.wddm_submits[3] - v0.wddm_submits[3];
-        uint64_t dw4 = v1.wddm_submits[4] - v0.wddm_submits[4];
+        const bool statsOk = beforeOk && QueryNodeStats(&kmt, &v1);
+        auto submitted = [&](int n) -> uint64_t {
+            return statsOk && v1.wddm_submits[n] > v0.wddm_submits[n] ?
+                   v1.wddm_submits[n] - v0.wddm_submits[n] : 0;
+        };
+        uint64_t dw2 = submitted(2), dw3 = submitted(3), dw4 = submitted(4);
         bool n4Ok = q2Ok && q3Ok && q4Ok && ctx5Ok && dw2 > 0 && dw3 > 0 && dw4 > 0;
         printf("[%s] N4_D3D12_Nodes2_3_4_And_Node5Ctx  q=(%d,%d,%d) ctx5=%d dWddm=(%llu,%llu,%llu)\n",
                n4Ok ? "PASS" : "FAIL", (int)q2Ok, (int)q3Ok, (int)q4Ok, (int)ctx5Ok,

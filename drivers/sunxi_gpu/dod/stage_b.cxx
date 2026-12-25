@@ -486,6 +486,14 @@ void ProbeStageB(Adapter *a)
     a->OutputCount = 0u;
     a->SourceCount = 1u;
 
+    /*
+     * Before any early return below: StopStageB always stops both, and a
+     * stop signals events and takes a mutex. On memory that was only zeroed
+     * that is a bugcheck 0xA.
+     */
+    SunxiGpuBackendInit(&a->Gpu);
+    SunxiGpuAccelClientsInit(&a->Accel);
+
     /* Target 0 is always the firmware GOP output (HDMI on r1/r2). */
     InitOutputSlot(a, 0u, a->Firmware.GopOutput, true);
     a->OutputCount = 1u;
@@ -542,7 +550,6 @@ void ProbeStageB(Adapter *a)
      * Parameters\AccelClients = 0 turns it off. After the backend start,
      * which clears a->Gpu.
      */
-    SunxiGpuAccelClientsInit(&a->Accel);
     if (g_SunxiGpuAccelClients != 0u && g_SunxiDriverObject) {
         SunxiGpuAccelClientsStart(&a->Accel, g_SunxiDriverObject, g_SunxiGpuAccelClients);
     }

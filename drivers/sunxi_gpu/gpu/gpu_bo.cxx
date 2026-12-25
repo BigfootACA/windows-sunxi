@@ -521,7 +521,7 @@ VOID SunxiGpuMemDestroy(SUNXI_GPU_MEM_MGR *mgr)
         }
         for (ULONG i = 0; i < SUNXI_GPU_MAX_VMS; ++i) {
             if (mgr->Vms[i].InUse) {
-                PvrMmuDestroy(&mgr->Vms[i].Mmu);
+                VmMmuDestroyLocked(&mgr->Vms[i]);
                 mgr->Vms[i].InUse = false;
             }
         }
@@ -635,6 +635,12 @@ NTSTATUS SunxiGpuBoCreate(
                                  static_cast<ULONGLONG>(aligned));
         }
     } else {
+        /*
+         * Any free pages: the GPU maps 4 KiB pages one by one, so a run gains
+         * it nothing, and MM_ALLOCATE_PREFER_CONTIGUOUS makes the memory manager
+         * move pages in use to form one (a third of the page-search samples of an Edge that
+         * draws video frames with WebGL, 1.0.0.737).
+         */
         mdl = MmAllocatePagesForMdlEx(
             low, high, skip, aligned, cache, MM_ALLOCATE_FULLY_REQUIRED);
         if (!mdl) {
@@ -726,7 +732,21 @@ NTSTATUS SunxiGpuBoDestroy(SUNXI_GPU_MEM_MGR *mgr, ULONG handle)
     SUNXI_GPU_BO *bo = FindBoLocked(mgr, handle);
     if (!bo) return STATUS_NOT_FOUND;
     if (!OwnedByCaller(bo->OwnerPid, "BO", handle)) return STATUS_ACCESS_DENIED;
-    if (bo->AccelPins != 0u) return STATUS_DEVICE_BUSY; /* an engine is reading or writing its pages */
+    if (bo->AccelPins != 0u) {
+        /* VidMm takes its pages back with the allocation: no engine may still hold them. */
+        if (bo->Foreign) return STATUS_DEVICE_BUSY;
+        /*
+         * An engine works on its pages, or the display engine is bound to them
+         * (ScanoutBindExported, until the allocation goes, which is after its
+         * BO). User mode does not ask again: refusing would leak the pages.
+         * The handle ends here, the pages with the last pin.
+         */
+        DropExportsLocked(mgr, static_cast<ULONG>(bo - mgr->Bos));
+        UnmapBoUserLocked(bo);
+        bo->OwnerPid = nullptr;                 /* nobody can name it any more */
+        bo->DestroyPending = true;
+        return STATUS_SUCCESS;
+    }
     ReleaseBoLocked(mgr, bo);
     return STATUS_SUCCESS;
 }
@@ -845,7 +865,7 @@ ULONG SunxiGpuMemReapDeadPids(SUNXI_GPU_MEM_MGR *mgr)
     }
     for (ULONG i = 0; i < SUNXI_GPU_MAX_VMS; ++i) {
         if (mgr->Vms[i].InUse && IsPidDead(mgr->Vms[i].OwnerPid)) {
-            PvrMmuDestroy(&mgr->Vms[i].Mmu);
+            VmMmuDestroyLocked(&mgr->Vms[i]);
             RtlZeroMemory(&mgr->Vms[i], sizeof(mgr->Vms[i]));
             ++reaped;
         }

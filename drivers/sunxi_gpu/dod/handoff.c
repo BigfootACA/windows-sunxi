@@ -187,7 +187,7 @@ NTSTATUS DodReadHandoff(PDEVICE_OBJECT pdo, DOD_HANDOFF *result)
         if (NT_SUCCESS(SunxiProperty(d, "sunxi,dsi-mode", &arg)) && NT_SUCCESS(SunxiString(arg, &text))) {
             if (strcmp(text, "burst") == 0 || strcmp(text, "video-burst") == 0)
                 result->DsiMode = DSI_MODE_VIDEO_BURST;
-            else if (strcmp(text, "sync-pulse") == 0 || strcmp(text, "video-sync-pulse") == 0)
+            else if (strcmp(text, "non-burst") == 0 || strcmp(text, "sync-pulse") == 0 || strcmp(text, "video-sync-pulse") == 0)
                 result->DsiMode = DSI_MODE_VIDEO_SYNC_PULSE;
             else if (strcmp(text, "sync-event") == 0 || strcmp(text, "video-sync-event") == 0)
                 result->DsiMode = DSI_MODE_VIDEO_SYNC_EVENT;
@@ -197,13 +197,36 @@ NTSTATUS DodReadHandoff(PDEVICE_OBJECT pdo, DOD_HANDOFF *result)
         if (NT_SUCCESS(SunxiProperty(d, "sunxi,dsi-timing", &t)) && ReadTimingPackage(t, result->DsiTiming)) {
             result->DsiHasTiming = TRUE;
         }
-        if (NT_SUCCESS(SunxiProperty(d, "sunxi,dsi-init-seq", &arg)) &&
-            arg->Type == ACPI_METHOD_ARGUMENT_BUFFER &&
-            arg->DataLength > 0u &&
-            arg->DataLength <= DOD_MAX_DSI_INIT_SEQ_BYTES &&
-            DsiValidateInitSeq(arg->Data, arg->DataLength, NULL)) {
-            RtlCopyMemory(result->DsiInitSeq, arg->Data, arg->DataLength);
-            result->DsiInitSeqBytes = arg->DataLength;
+        if (NT_SUCCESS(SunxiProperty(d, "sunxi,dsi-init-seq", &arg))) {
+            if (arg->Type == ACPI_METHOD_ARGUMENT_PACKAGE) {
+                UCHAR seqBuf[DOD_MAX_DSI_INIT_SEQ_BYTES];
+                ULONG seqLen = 0u;
+                BOOLEAN ok = TRUE;
+                for (ULONG i = 0u; i < DOD_MAX_DSI_INIT_SEQ_BYTES; ++i) {
+                    ULONGLONG byteVal = 0;
+                    NTSTATUS elemSt = Field(arg, i, &byteVal);
+                    if (elemSt == STATUS_NO_MORE_ENTRIES) break;
+                    if (!NT_SUCCESS(elemSt) || byteVal > 0xFFULL) {
+                        ok = FALSE;
+                        break;
+                    }
+                    seqBuf[seqLen++] = (UCHAR)byteVal;
+                }
+                if (ok && seqLen > 0u) {
+                    SUNXI_ARG extra;
+                    if (SunxiElement(arg, seqLen, &extra) == STATUS_NO_MORE_ENTRIES &&
+                        DsiValidateInitSeq(seqBuf, seqLen, NULL)) {
+                        RtlCopyMemory(result->DsiInitSeq, seqBuf, seqLen);
+                        result->DsiInitSeqBytes = seqLen;
+                    }
+                }
+            } else if (arg->Type == ACPI_METHOD_ARGUMENT_BUFFER &&
+                       arg->DataLength > 0u &&
+                       arg->DataLength <= DOD_MAX_DSI_INIT_SEQ_BYTES &&
+                       DsiValidateInitSeq(arg->Data, arg->DataLength, NULL)) {
+                RtlCopyMemory(result->DsiInitSeq, arg->Data, arg->DataLength);
+                result->DsiInitSeqBytes = arg->DataLength;
+            }
         }
     }
 

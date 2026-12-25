@@ -55,5 +55,6 @@ bool IsProcessGone(PEPROCESS process);
 bool OrphanBoLocked(SUNXI_GPU_BO *bo);
 ULONGLONG ReleaseOrphans(PEPROCESS current, LONG generation, PVOID userVa);
 LONG OrphanAdvanceGeneration();
+VOID VmMmuDestroyLocked(SUNXI_GPU_VM *vm);
 
 } // namespace sunxi_gpu_bo

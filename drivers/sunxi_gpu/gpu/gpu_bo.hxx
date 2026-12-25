@@ -7,6 +7,7 @@ extern "C" {
 
 #define SUNXI_GPU_MAX_BOS   4096u
 #define SUNXI_GPU_MAX_VMS   256u
+#define SUNXI_GPU_VM_SPARE_PTS 32u /* table pages kept per address space: 64 MiB of mappings */
 #define SUNXI_GPU_MAX_CTXS  256u
 
 struct SUNXI_GPU_BO {
@@ -20,6 +21,7 @@ struct SUNXI_GPU_BO {
     PVOID UserVa;
     PEPROCESS UserProcess;
     ULONG AccelPins;           /* G2D / video engine operations running on its pages (SunxiGpuBoPinContiguous) */
+    bool DestroyPending;       /* destroyed by its owner while pinned: released by the last SunxiGpuBoUnpin */
     ULONG Iova;                /* a CONTIGUOUS BO made of scattered pages: its IOMMU address, PhysAddr = Iova */
     ULONG IovaPages;
     /*
@@ -71,6 +73,9 @@ struct SUNXI_GPU_VM {
     ULONG Handle;
     HANDLE OwnerPid;
     PVR_MMU_CONTEXT Mmu;
+    /* Table pages this address space gave up, for its next mapping (gpu_bo_vm.cxx). */
+    PVR_MMU_PAGE SparePt[SUNXI_GPU_VM_SPARE_PTS];
+    ULONG NumSparePt;
 };
 
 struct SUNXI_GPU_CTX {
@@ -160,8 +165,8 @@ NTSTATUS SunxiGpuBoCpuUnmap(
 /*
  * For the engines that take physical addresses (G2D, video engine): the
  * address and size of a SUNXI_GPU_BO_FLAG_CONTIGUOUS BO. The BO cannot be
- * destroyed until the matching SunxiGpuBoUnpin: BO_DESTROY answers
- * STATUS_DEVICE_BUSY meanwhile, and the reaping of an exited owner waits.
+ * freed until the matching SunxiGpuBoUnpin: BO_DESTROY ends the handle, the
+ * pages go with the last pin, and the reaping of an exited owner waits.
  * STATUS_INVALID_DEVICE_REQUEST for a BO that is not contiguous,
  * STATUS_ACCESS_DENIED for one another process made: like every function
  * here that takes a handle from user mode, it is to be called in the
@@ -262,6 +267,8 @@ ULONG SunxiGpuBoRetargetForeign(SUNXI_GPU_MEM_MGR *mgr, ULONGLONG token, const P
  */
 NTSTATUS SunxiGpuIommuDisplayTranslate(const ULONGLONG (*ranges)[2], ULONG count);
 NTSTATUS SunxiGpuIommuMapIdentity(ULONGLONG phys, ULONGLONG bytes);
+/* Back to bypass, at driver unload. */
+VOID SunxiGpuIommuDisplayRelease();
 bool SunxiGpuDisplayTranslating();
 
 /* Pages that are no BO (an aperture allocation) at an IOVA for one engine job; see gpu_bo.cxx. */

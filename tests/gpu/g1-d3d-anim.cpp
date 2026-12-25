@@ -102,10 +102,10 @@ int main(int argc, char **argv)
         }
     }
     const double startMs = nowMs();
-    IDXGIAdapter *adapter = warp ? nullptr : findAdapter(L"Allwinner");
+    IDXGIAdapter *adapter = warp ? nullptr : findAdapter(L"PowerVR");
     const double adapterMs = nowMs();
     if (!warp && !adapter) {
-        std::fprintf(out, "FAIL no Allwinner adapter\n");
+        std::fprintf(out, "FAIL no PowerVR adapter\n");
         std::fclose(out);
         return 1;
     }

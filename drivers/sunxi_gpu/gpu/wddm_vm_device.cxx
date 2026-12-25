@@ -68,6 +68,7 @@ VOID PteReleaseBacking(WddmAllocation *alloc)
     alloc->PtePfns = nullptr;
     alloc->PteTotalPages = 0u;
     alloc->PteValidPages = 0u;
+    alloc->PtePass = {};
     if (g_ShareInit) ExReleaseFastMutex(&g_ShareLock);
     if (oldVa && oldMdl) MmUnmapLockedPages(oldVa, oldMdl);
     if (oldMdl) IoFreeMdl(oldMdl);
@@ -138,15 +139,23 @@ NTSTATUS WddmUpdatePageTable(Adapter *a, const DXGK_BUILDPAGINGBUFFER_UPDATEPAGE
                 dst[i] = PvrMmuEncodePte4k(pagePhys, flags);
             }
         }
-        /* Capture leaf PFNs of standard/redirection allocations (ShareToken bit 63)
+        /* Capture leaf PFNs of standard/redirection allocations (ShareToken bit 63), of shared Direct3D surfaces (they
+         * get GPU addresses when GDI opens them, IDXGISurface1::GetDC: its commands run on these pages)
          * or Mesa VidMm-backed BOs (SUNXI_WDDM_ALLOC_MESA_BO) under GpuMmu. */
         WddmAllocation *stdAlloc = AsValidWddmAlloc(u->hAllocation);
-        const bool isStdAlloc = stdAlloc && ((stdAlloc->ShareToken >> 63) != 0u);
+        const bool isStdAlloc = stdAlloc && ((stdAlloc->ShareToken >> 63) != 0u ||
+            (stdAlloc->ShareToken != 0u && !(stdAlloc->Flags & (SUNXI_WDDM_ALLOC_MESA_BO | SUNXI_WDDM_ALLOC_PRIMARY))));
         const bool isMesaVidMm = stdAlloc && ((stdAlloc->Flags & SUNXI_WDDM_ALLOC_MESA_BO) != 0u);
         if ((isStdAlloc || isMesaVidMm) &&
             stdAlloc->SizeBytes > 0u && stdAlloc->SizeBytes <= (64u << 20) && g_ShareInit) {
-            const ULONG totalPages = static_cast<ULONG>((stdAlloc->SizeBytes + PAGE_SIZE - 1u) >> PAGE_SHIFT);
+            ULONG totalPages = static_cast<ULONG>((stdAlloc->SizeBytes + PAGE_SIZE - 1u) >> PAGE_SHIFT);
             const ULONG startPage = static_cast<ULONG>(u->AllocationOffsetInBytes >> PAGE_SHIFT);
+            if ((stdAlloc->Flags & SUNXI_WDDM_ALLOC_GDI) &&
+                stdAlloc->GdiType == static_cast<ULONG>(D3DKMDT_GDISURFACE_EXISTINGSYSMEM)) {
+                /* GDI's own memory need not start on a page: its rows can reach into one page more. */
+                totalPages = stdAlloc->PteTotalPages ? stdAlloc->PteTotalPages
+                                                     : max(totalPages, startPage + u->NumPageTableEntries);
+            }
             if (isStdAlloc) {
                 static volatile LONG s_stdPtLog = 0;
                 if (InterlockedIncrement(&s_stdPtLog) <= 24) {
@@ -177,7 +186,30 @@ NTSTATUS WddmUpdatePageTable(Adapter *a, const DXGK_BUILDPAGINGBUFFER_UPDATEPAGE
             }
             if (stdAlloc->PtePfns && stdAlloc->PteTotalPages == totalPages) {
                 bool dirty = false;
-                for (UINT i = 0u; i < u->NumPageTableEntries; ++i) {
+                if (isStdAlloc) {
+                    /* One list for all mappings of the surface: never mixes placements (wddm_pte_track.hxx). */
+                    auto pfnOf = [u](unsigned long i) -> PFN_NUMBER {
+                        const DXGK_PTE *src = u->pPageTableEntries + (u->Flags.Repeat ? 0u : i);
+                        return (src->Valid && !src->Zero && src->Segment == 0u)
+                            ? static_cast<PFN_NUMBER>(src->PageAddress) : 0u;
+                    };
+                    dirty = PteTrackUpdate(
+                        &stdAlloc->PtePass, stdAlloc->PtePfns, totalPages, &stdAlloc->PteValidPages, u->hProcess,
+                        static_cast<ULONGLONG>(u->FirstPteVirtualAddress) - (static_cast<ULONGLONG>(startPage) << PAGE_SHIFT),
+                        startPage, u->NumPageTableEntries, pfnOf);
+                    if (u->NumPageTableEntries && pfnOf(0u)) {
+                        stdAlloc->PteCacheCoherent = (u->pPageTableEntries[0].CacheCoherent != 0u);
+                    }
+                    TraceLoggingWrite(SunxiTrace, "StdPte",
+                        TraceLoggingHexUInt64(stdAlloc->ShareToken, "Token"), TraceLoggingPointer(u->hProcess, "Process"),
+                        TraceLoggingHexUInt64(static_cast<ULONGLONG>(u->FirstPteVirtualAddress), "Va"),
+                        TraceLoggingUInt32(startPage, "Page"), TraceLoggingUInt32(u->NumPageTableEntries, "Count"),
+                        TraceLoggingUInt32(u->Flags.Repeat, "Repeat"), TraceLoggingHexUInt64(pfnOf(0u), "Pfn"),
+                        TraceLoggingUInt32(static_cast<UINT>(u->pPageTableEntries[0].Segment), "Segment"),
+                        TraceLoggingUInt32(stdAlloc->PteValidPages, "Valid"), TraceLoggingUInt32(totalPages, "Total"),
+                        TraceLoggingBoolean(stdAlloc->PteMdl != nullptr, "Mapped"), TraceLoggingBoolean(dirty, "Lost"));
+                }
+                for (UINT i = 0u; !isStdAlloc && i < u->NumPageTableEntries; ++i) {
                     const ULONG pg = startPage + i;
                     if (pg >= totalPages) break;
                     const DXGK_PTE *src = u->pPageTableEntries + (u->Flags.Repeat ? 0u : i);
@@ -232,6 +264,8 @@ NTSTATUS WddmUpdatePageTable(Adapter *a, const DXGK_BUILDPAGINGBUFFER_UPDATEPAGE
                 if (mesaPfnSnap) ExFreePoolWithTag(mesaPfnSnap, kWddmPoolTag);
             }
             if (oldMdl) {
+                /* The GPU stops writing the old pages before DXGKRNL gets them back. */
+                ZcRetargetGpuDst(a, stdAlloc, true);
                 ZcReleaseIova(stdAlloc);
                 if (oldVa) MmUnmapLockedPages(oldVa, oldMdl);
                 IoFreeMdl(oldMdl);
@@ -264,6 +298,7 @@ NTSTATUS WddmUpdatePageTable(Adapter *a, const DXGK_BUILDPAGINGBUFFER_UPDATEPAGE
                         }
                         ExReleaseFastMutex(&g_ShareLock);
                         if (published) {
+                            ZcRetargetGpuDst(a, stdAlloc, false);   /* offered pages follow to the new ones */
                             static volatile LONG s_stdMapLog = 0;
                             if (InterlockedIncrement(&s_stdMapLog) <= 16) {
                                 SunxiGpuLog("SUNXI_KMD: StdPteBacked alloc=%p tok=0x%llx pages=%lu va=%p cc=%u\n",
@@ -275,6 +310,14 @@ NTSTATUS WddmUpdatePageTable(Adapter *a, const DXGK_BUILDPAGINGBUFFER_UPDATEPAGE
                         }
                     } else {
                         IoFreeMdl(mdl);
+                        /* Not mapped: start again with the next mapping, not with these pages. */
+                        ExAcquireFastMutex(&g_ShareLock);
+                        if (!stdAlloc->PteMdl && stdAlloc->PtePfns) {
+                            RtlZeroMemory(stdAlloc->PtePfns, stdAlloc->PteTotalPages * sizeof(PFN_NUMBER));
+                            stdAlloc->PteValidPages = 0u;
+                            stdAlloc->PtePass = {};
+                        }
+                        ExReleaseFastMutex(&g_ShareLock);
                     }
                 }
             }

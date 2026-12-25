@@ -30,7 +30,7 @@ namespace sunxi_d3d12 {
 
 inline size_t MinSize(size_t a, size_t b) { return (a < b) ? a : b; }
 
-constexpr UINT kDescriptorSizeBytes = 64u;
+constexpr UINT kDescriptorSizeBytes = 96u;
 constexpr UINT kMaxCmdListOps = 256u;
 constexpr UINT kMaxRootParams = 32u;
 constexpr UINT kMaxRootRanges = 16u;
@@ -42,18 +42,33 @@ constexpr UINT64 kMaxGpuVa = 0x00FFFFFFFFFULL;      /* 64 GiB inside 40-bit VA *
 constexpr UINT kMaxCmdSigArgs = 16u;
 constexpr UINT32 kSunxiD12EncHwMetaMagic = 0x4D455853u; /* 'SXEM' */
 
+/* The functions of sunxi_gpu_umd.dll, by the names it exports. */
 struct PvrD12Bridge {
     HMODULE                       Module;
     PFN_SunxiPvrD12CreateContext  CreateContext;
     PFN_SunxiPvrD12DestroyContext DestroyContext;
-    PFN_SunxiPvrD12CompileShader  CompileShader;
+    PFN_SunxiD12CompileShader     CompileShader;
     PFN_SunxiPvrD12DestroyShader  DestroyShader;
-    PFN_SunxiPvrD12Dispatch       Dispatch;
-    PFN_SunxiPvrD12Draw           Draw;
+    PFN_SunxiD12ShaderUsed        ShaderUsed;
+    PFN_SunxiD12VertexStreamOut   VertexStreamOut;
+    PFN_SunxiD12Dispatch          Dispatch;
+    PFN_SunxiD12Draw              Draw;
+    PFN_SunxiD12ClearRtv          ClearRtv;
+    PFN_SunxiD12ClearDsv          ClearDsv;
+    PFN_SunxiD12ClearUav          ClearUav;
+    PFN_SunxiD12CopyBuffer        CopyBuffer;
+    PFN_SunxiD12CopyTexture       CopyTexture;
+    PFN_SunxiD12Resolve           Resolve;
+    PFN_SunxiD12QueryCreate       QueryCreate;
+    PFN_SunxiD12QueryDestroy      QueryDestroy;
+    PFN_SunxiD12QueryBegin        QueryBegin;
+    PFN_SunxiD12QueryEnd          QueryEnd;
+    PFN_SunxiD12QueryResult       QueryResult;
+    PFN_SunxiD12Barrier           Barrier;
+    PFN_SunxiD12EndExecute        EndExecute;
     PFN_SunxiPvrD12SyncCpu        SyncCpu;
-    PFN_SunxiPvrD12EvictPtr       EvictPtr;
+    PFN_SunxiD12Evict             Evict;
     PFN_SunxiPvrD12InvalidateTex  InvalidateTex;
-    PFN_SunxiPvrD12CopyTex        CopyTex;
     PFN_SunxiPvrD12ShareExport    ShareExport;
     PFN_SunxiPvrD12ShareImport    ShareImport;
     PFN_SunxiPvrD12Present        Present;
@@ -62,7 +77,6 @@ struct PvrD12Bridge {
     PFN_SunxiPvrD12VideoDecodeCreate  VideoDecodeCreate;
     PFN_SunxiPvrD12VideoDecodeDestroy VideoDecodeDestroy;
     PFN_SunxiPvrD12VideoDecodeFrame   VideoDecodeFrame;
-    PFN_SunxiPvrD12CopyBuf            CopyBuf;
 };
 
 struct GpuSubresLayout {
@@ -142,11 +156,42 @@ struct GpuUmdVideoDecoderHeap {
     DXGI_FORMAT                    Format;
 };
 
+constexpr UINT SUNXI_D12_VPROC_MAX_STREAMS = 2u;
+
 struct GpuUmdVideoProcessor {
     UINT                           NodeMask;
     DXGI_FORMAT                    OutputFormat;
     DXGI_COLOR_SPACE_TYPE          OutputColorSpace;
+    UINT                           AlphaFill;       /* D3D12DDI_VIDEO_PROCESS_ALPHA_FILL_MODE_0020 */
+    UINT                           AlphaFillStream;
+    FLOAT                          Background[4];
+    DXGI_COLOR_SPACE_TYPE          InputColorSpace[SUNXI_D12_VPROC_MAX_STREAMS];
+    D3D12DDI_VIDEO_FIELD_TYPE_0020 FieldType[SUNXI_D12_VPROC_MAX_STREAMS];
     UINT                           ProcessCount;
+};
+
+struct GpuUmdVideoProcessStream {
+    GpuUmdResource                *Res;
+    UINT                           Subres;
+    RECT                           Src;
+    RECT                           Dst;
+    UINT                           Orientation;     /* D3D12DDI_VIDEO_PROCESS_ORIENTATION_0020 */
+    bool                           AlphaEnable;
+    FLOAT                          Alpha;
+    DXGI_COLOR_SPACE_TYPE          ColourSpace;
+    UINT                           Field;           /* 0: whole frame, 1: top, 2: bottom */
+};
+
+struct GpuUmdVideoProcessPayload {
+    GpuUmdResource                *Out;
+    UINT                           OutSubres;
+    RECT                           Target;
+    DXGI_COLOR_SPACE_TYPE          OutColourSpace;
+    UINT                           AlphaFill;
+    UINT                           AlphaFillStream;
+    FLOAT                          Background[4];
+    UINT                           NumStreams;
+    GpuUmdVideoProcessStream       Streams[SUNXI_D12_VPROC_MAX_STREAMS];
 };
 
 struct GpuUmdVideoEncoder {
@@ -195,6 +240,8 @@ struct GpuUmdDevice {
     SRWLOCK                        HeapLock;
     GpuUmdDescriptorHeap          *HeapHead;
     CRITICAL_SECTION               ExecLock;
+    volatile LONG                  NumReserved;     /* reserved resources */
+    SunxiD12Binding               *Bindings;       /* scratch of the thread that holds ExecLock */
 };
 
 struct GpuUmdTileMapping {
@@ -205,6 +252,9 @@ struct GpuUmdTileMapping {
 struct GpuUmdResource {
     GpuUmdDevice                  *Device;
     void                          *CpuBase;
+    BYTE                          *HeapBase;       /* CpuBase of the allocation it lies in */
+    UINT64                         HeapBytes;
+    UINT32                         TexFlags;       /* SUNXI_D12_TEX_* */
     UINT64                         AllocBytes;
     UINT64                         LogicalBytes;
     D3D12DDI_GPU_VIRTUAL_ADDRESS   GpuVa;
@@ -241,6 +291,7 @@ struct GpuUmdResource {
     UINT                           NumPackedMips;
     UINT                           NumTilesForPackedMips;
     GpuUmdTileMapping             *TileMap;
+    bool                           TilesWritten;    /* by the lists that run */
 };
 
 struct GpuUmdDescriptorHeap {
@@ -279,6 +330,9 @@ struct GpuUmdDescriptor {
             UINT16                 FirstArraySlice;
             UINT16                 ArraySize;       /* 0 or 0xFFFF = all remaining */
             FLOAT                  MinLodClamp;
+            UINT32                 Swizzle;         /* Shader4ComponentMapping */
+            GpuUmdResource        *CounterRes;
+            UINT64                 CounterOffset;
         };
         struct {
             UINT32                 Filter;
@@ -294,13 +348,15 @@ struct GpuUmdDescriptor {
         } Samp;
     };
 };
-static_assert(sizeof(GpuUmdDescriptor) <= kDescriptorSizeBytes, "GpuUmdDescriptor must fit in 64B slot");
+static_assert(sizeof(GpuUmdDescriptor) <= kDescriptorSizeBytes, "GpuUmdDescriptor must fit in its slot");
 
 struct GpuUmdShader {
     GpuUmdDevice                  *Device;
     UINT32                         Stage;
     void                          *PvrShader;
     UINT64                         CodeHash;
+    SunxiD12SoDesc                 So;            /* stream output without code: of the vertex shader */
+    SunxiD12SoEntry               *SoEntries;
 };
 
 struct GpuUmdElemLayout {
@@ -313,14 +369,6 @@ struct GpuUmdBlendState {
     UINT32                         IndependentBlendEnable;
     UINT32                         LogicOpEnable;
     UINT32                         LogicOp;
-    UINT32                         BlendEnable;
-    UINT32                         SrcBlend;
-    UINT32                         DstBlend;
-    UINT32                         BlendOp;
-    UINT32                         SrcBlendAlpha;
-    UINT32                         DstBlendAlpha;
-    UINT32                         BlendOpAlpha;
-    UINT32                         WriteMask;
     SunxiPvrD12RtBlendDesc         Rts[SUNXI_D12_MAX_RTVS];
 };
 
@@ -341,7 +389,7 @@ struct GpuUmdRastState {
     UINT32                         FillMode;
     UINT32                         CullMode;
     UINT32                         FrontCcw;
-    INT32                          DepthBias;
+    FLOAT                          DepthBias;
     FLOAT                          DepthBiasClamp;
     FLOAT                          SlopeScaledDepthBias;
     UINT32                         DepthClipDisable;
@@ -361,6 +409,7 @@ struct GpuUmdRootParam {
     UINT32                         ShaderReg;
     UINT32                         RegSpace;
     UINT32                         Num32BitValues;
+    UINT32                         Visibility;      /* D3D12DDI_SHADER_VISIBILITY */
     UINT32                         DescFlags;
     UINT32                         NumRanges;
     GpuUmdRootRange                Ranges[kMaxRootRanges];
@@ -371,7 +420,9 @@ struct GpuUmdRootSig {
     UINT32                         NumParams;
     GpuUmdRootParam                Params[kMaxRootParams];
     UINT32                         NumStaticSamplers;
-    SunxiPvrD12SamplerBinding      StaticSamplers[SUNXI_D12_MAX_TEX_SRVS];
+    SunxiPvrD12SamplerBinding      StaticSamplers[SUNXI_D12_MAX_STATIC_SAMPLERS];
+    UINT32                         StaticVisibility[SUNXI_D12_MAX_STATIC_SAMPLERS];
+    UINT32                         StaticSpace[SUNXI_D12_MAX_STATIC_SAMPLERS];
 };
 
 struct GpuUmdPso {
@@ -390,6 +441,8 @@ struct GpuUmdPso {
     DXGI_FORMAT                    RtvFormats[8];
     DXGI_FORMAT                    DsvFormat;
     UINT32                         SampleCount;
+    UINT32                         SampleMask;
+    UINT32                         StripCut;        /* 0, 0xffff or 0xffffffff */
 };
 
 struct GpuUmdRootArgState {
@@ -401,6 +454,7 @@ struct GpuUmdRootArgState {
     } Kind;
     UINT64                         PtrOrVa;
     UINT32                         NumConsts;
+    UINT64                         SetConsts;       /* bit n: dword n was set (a bundle inherits the rest) */
     UINT32                         Consts[kMaxRootConstDwords];
 };
 
@@ -414,6 +468,7 @@ struct GpuUmdQueryHeap {
     D3D12DDI_QUERY_HEAP_TYPE       Type;
     UINT                           Count;
     UINT64                        *Values;
+    void                         **Queries;         /* GPU queries of occlusion and stream output */
     D3D12DDI_QUERY_DATA_PIPELINE_STATISTICS *PipeStats;
 };
 
@@ -440,7 +495,7 @@ struct GpuUmdRecordedOp {
         OpDispatch,
         OpDraw,
         OpExecuteIndirect,
-        OpEnhancedBarrier,
+        OpBarrier,
         OpBeginQuery,
         OpEndQuery,
         OpResolveQuery,
@@ -448,6 +503,7 @@ struct GpuUmdRecordedOp {
         OpVideoEncode,
         OpVideoResolveEncMeta,
         OpVideoDecode,
+        OpVideoProcess,
     } Kind;
     GpuUmdResource                *Dst;
     GpuUmdResource                *Src;
@@ -471,6 +527,10 @@ struct GpuUmdRecordedOp {
     UINT32                         ClearDim;
     UINT32                         ClearMipSlice;
     UINT32                         ClearArraySlice;
+    UINT32                         ClearArraySize;
+    SunxiD12Rect                  *Rects;           /* of a clear; owned */
+    UINT32                         NumRects;
+    GpuUmdDescriptor               ClearView;       /* of an unordered access view */
     FLOAT                          ClearDepth;
     UINT8                          ClearStencil;
     UINT32                         ClearFlags;
@@ -479,6 +539,7 @@ struct GpuUmdRecordedOp {
 
     /* Snapshot for OpExecuteIndirect / Queries / Predication */
     GpuUmdCommandSignature        *CmdSig;
+    bool                           IndirectDispatch;
     UINT                           MaxIndirectCount;
     GpuUmdResource                *CountBuf;
     UINT64                         CountOffset;
@@ -494,25 +555,31 @@ struct GpuUmdRecordedOp {
     GpuUmdRootArgState             RootArgs[kMaxRootParams];
     UINT32                         Gx, Gy, Gz;
     UINT32                         Topology;
+    UINT32                         StripCut;
     UINT32                         NumVbs;
     D3D12DDI_VERTEX_BUFFER_VIEW    Vbs[SUNXI_D12_MAX_VBS];
     D3D12DDI_INDEX_BUFFER_VIEW     Ib;
     bool                           HasIb;
-    D3D12DDI_VIEWPORT              Viewport;
-    bool                           HasViewport;
-    D3D12DDI_RECT                  Scissor;
-    bool                           HasScissor;
+    UINT32                         NumViewports;
+    SunxiD12Viewport               Viewports[SUNXI_D12_MAX_VIEWPORTS];
+    UINT32                         NumScissors;
+    SunxiD12Rect                   Scissors[SUNXI_D12_MAX_VIEWPORTS];
+    UINT32                         NumSo;
+    D3D12DDI_STREAM_OUTPUT_BUFFER_VIEW So[SUNXI_D12_MAX_SO];
     UINT32                         NumRtvs;
     GpuUmdResource                *Rtvs[SUNXI_D12_MAX_RTVS];
     DXGI_FORMAT                    RtvFmts[SUNXI_D12_MAX_RTVS];
     UINT32                         RtvMipSlices[SUNXI_D12_MAX_RTVS];
     UINT32                         RtvArraySlices[SUNXI_D12_MAX_RTVS];
+    UINT32                         RtvArraySizes[SUNXI_D12_MAX_RTVS];
     GpuUmdResource                *Dsv;
     DXGI_FORMAT                    DsvFmt;
     UINT32                         DsvMipSlice;
     UINT32                         DsvArraySlice;
+    UINT32                         DsvArraySize;
     FLOAT                          BlendFactor[4];
     UINT32                         StencilRef;
+    UINT32                         StencilRefBack;
     bool                           HasDynDepthBias;
     FLOAT                          DynDepthBias;
     FLOAT                          DynDepthBiasClamp;
@@ -544,6 +611,7 @@ struct GpuUmdRecordedOp {
 
     /* Snapshot for OpVideoDecode (#79) */
     GpuUmdVideoDecodePayload      *VideoDecPayload;
+    GpuUmdVideoProcessPayload     *VideoProcPayload;
 };
 
 struct GpuUmdCommandPool {
@@ -590,6 +658,7 @@ struct GpuUmdCommandList {
     UINT                           OpCount;
     UINT                           OpCap;
     GpuUmdRecordedOp              *Ops;
+    volatile LONG                 *Shares;          /* users of Ops, null: only this list */
 
     /* Current recording pipeline state */
     GpuUmdPso                     *CurPso;
@@ -602,26 +671,32 @@ struct GpuUmdCommandList {
     D3D12DDI_VERTEX_BUFFER_VIEW    Vbs[SUNXI_D12_MAX_VBS];
     D3D12DDI_INDEX_BUFFER_VIEW     Ib;
     bool                           HasIb;
-    D3D12DDI_VIEWPORT              Viewport;
-    bool                           HasViewport;
-    D3D12DDI_RECT                  Scissor;
-    bool                           HasScissor;
+    UINT32                         NumViewports;
+    SunxiD12Viewport               Viewports[SUNXI_D12_MAX_VIEWPORTS];
+    UINT32                         NumScissors;
+    SunxiD12Rect                   Scissors[SUNXI_D12_MAX_VIEWPORTS];
+    UINT32                         NumSo;
+    D3D12DDI_STREAM_OUTPUT_BUFFER_VIEW So[SUNXI_D12_MAX_SO];
     UINT32                         NumRtvs;
     GpuUmdResource                *Rtvs[SUNXI_D12_MAX_RTVS];
     DXGI_FORMAT                    RtvFmts[SUNXI_D12_MAX_RTVS];
     UINT32                         RtvMipSlices[SUNXI_D12_MAX_RTVS];
     UINT32                         RtvArraySlices[SUNXI_D12_MAX_RTVS];
+    UINT32                         RtvArraySizes[SUNXI_D12_MAX_RTVS];
     GpuUmdResource                *Dsv;
     DXGI_FORMAT                    DsvFmt;
     UINT32                         DsvMipSlice;
     UINT32                         DsvArraySlice;
+    UINT32                         DsvArraySize;
     FLOAT                          BlendFactor[4];
     UINT32                         StencilRef;
+    UINT32                         StencilRefBack;
     bool                           HasDynDepthBias;
     FLOAT                          DynDepthBias;
     FLOAT                          DynDepthBiasClamp;
     FLOAT                          DynSlopeScaledDepthBias;
     UINT32                         IbStripCut;
+    bool                           HasDynStripCut;
     GpuUmdRenderPassState          RenderPass;
 };
 
@@ -637,6 +712,7 @@ struct GpuUmdCommandQueue {
     D3DKMT_HANDLE                  Fence;
     UINT64                         FenceValue;
     bool                           Failed;
+    struct GpuUmdQueueWorker      *Worker;          /* null until the first list */
 };
 
 struct GpuUmdDummyObj {

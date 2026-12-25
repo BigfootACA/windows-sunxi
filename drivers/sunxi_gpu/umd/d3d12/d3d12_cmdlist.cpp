@@ -24,17 +24,19 @@ VOID APIENTRY ClBarrier0094(D3D12DDI_HCOMMANDLIST hCl, UINT32 numGroups, CONST D
     auto *cl = static_cast<GpuUmdCommandList *>(hCl.pDrvPrivate);
     if (!cl || !numGroups || !pGroups) return;
     auto *op = AllocRecordedOp(cl);
-    if (op) op->Kind = GpuUmdRecordedOp::OpEnhancedBarrier;
+    if (op) op->Kind = GpuUmdRecordedOp::OpBarrier;
 }
 VOID APIENTRY ClOmSetAlphaBlendFactor0092(D3D12DDI_HCOMMANDLIST hCl, FLOAT alpha)
 {
     auto *cl = static_cast<GpuUmdCommandList *>(hCl.pDrvPrivate);
     if (cl) cl->BlendFactor[3] = alpha;
 }
-VOID APIENTRY ClOmSetFrontAndBackStencilRef0095(D3D12DDI_HCOMMANDLIST hCl, UINT frontRef, UINT)
+VOID APIENTRY ClOmSetFrontAndBackStencilRef0095(D3D12DDI_HCOMMANDLIST hCl, UINT frontRef, UINT backRef)
 {
     auto *cl = static_cast<GpuUmdCommandList *>(hCl.pDrvPrivate);
-    if (cl) cl->StencilRef = frontRef;
+    if (!cl) return;
+    cl->StencilRef = frontRef;
+    cl->StencilRefBack = backRef;
 }
 VOID APIENTRY ClRsSetDepthBias0099(D3D12DDI_HCOMMANDLIST hCl, FLOAT bias, FLOAT clamp, FLOAT slope)
 {
@@ -48,7 +50,10 @@ VOID APIENTRY ClRsSetDepthBias0099(D3D12DDI_HCOMMANDLIST hCl, FLOAT bias, FLOAT 
 VOID APIENTRY ClIaSetIbStripCut0099(D3D12DDI_HCOMMANDLIST hCl, D3D12DDI_INDEX_BUFFER_STRIP_CUT_VALUE cut)
 {
     auto *cl = static_cast<GpuUmdCommandList *>(hCl.pDrvPrivate);
-    if (cl) cl->IbStripCut = static_cast<UINT32>(cut);
+    if (!cl) return;
+    cl->HasDynStripCut = true;
+    cl->IbStripCut = (cut == D3D12DDI_INDEX_BUFFER_STRIP_CUT_VALUE_0xFFFF) ? 0xFFFFu
+        : (cut == D3D12DDI_INDEX_BUFFER_STRIP_CUT_VALUE_0xFFFFFFFF) ? 0xFFFFFFFFu : 0u;
 }
 
 /* ---------- Command List DDI (0052) ---------- */
@@ -75,30 +80,58 @@ VOID APIENTRY ClReset(D3D12DDI_HCOMMANDLIST hCl, CONST D3D12DDIARG_RESETCOMMANDL
 {
     auto *cl = static_cast<GpuUmdCommandList *>(hCl.pDrvPrivate);
     if (!cl) return;
-    FreeRecordedOpPayloads(cl);
-    cl->OpCount = 0u;
-    cl->CurPso = nullptr;
-    cl->ComputeRootSig = nullptr;
-    cl->GraphicsRootSig = nullptr;
-    memset(cl->ComputeArgs, 0, sizeof(cl->ComputeArgs));
-    memset(cl->GraphicsArgs, 0, sizeof(cl->GraphicsArgs));
+    const bool own = ReleaseOps(cl);
+    /* Everything but the memory for the operations. */
+    GpuUmdDevice *const dev = cl->Device;
+    GpuUmdCommandPool *const pool = cl->Pool;
+    GpuUmdRecordedOp *const ops = own ? cl->Ops : static_cast<GpuUmdRecordedOp *>(calloc(kMaxCmdListOps, sizeof(GpuUmdRecordedOp)));
+    const UINT cap = own ? cl->OpCap : ops ? kMaxCmdListOps : 0u;
+    memset(cl, 0, sizeof(*cl));
+    cl->Device = dev;
+    cl->Pool = pool;
+    cl->Ops = ops;
+    cl->OpCap = cap;
     cl->Topology = 4u; /* TRIANGLELIST */
-    cl->NumVbs = 0u;
-    memset(cl->Vbs, 0, sizeof(cl->Vbs));
-    memset(&cl->Ib, 0, sizeof(cl->Ib));
-    cl->HasIb = false;
-    memset(&cl->Viewport, 0, sizeof(cl->Viewport));
-    cl->HasViewport = false;
-    memset(&cl->Scissor, 0, sizeof(cl->Scissor));
-    cl->HasScissor = false;
-    cl->NumRtvs = 0u;
-    memset(cl->Rtvs, 0, sizeof(cl->Rtvs));
-    memset(cl->RtvFmts, 0, sizeof(cl->RtvFmts));
-    cl->Dsv = nullptr;
-    cl->DsvFmt = DXGI_FORMAT_UNKNOWN;
-    cl->BlendFactor[0] = cl->BlendFactor[1] = cl->BlendFactor[2] = cl->BlendFactor[3] = 1.0f;
-    cl->StencilRef = 0u;
-    memset(&cl->RenderPass, 0, sizeof(cl->RenderPass));
+    for (FLOAT &f : cl->BlendFactor) f = 1.0f;
+}
+
+/* What a draw of this list uses. */
+void SnapshotGraphics(GpuUmdRecordedOp *op, const GpuUmdCommandList *cl)
+{
+    op->Pso = cl->CurPso;
+    op->RootSig = cl->GraphicsRootSig;
+    memcpy(op->RootArgs, cl->GraphicsArgs, sizeof(op->RootArgs));
+    op->NumRtvs = cl->NumRtvs;
+    memcpy(op->Rtvs, cl->Rtvs, sizeof(op->Rtvs));
+    memcpy(op->RtvFmts, cl->RtvFmts, sizeof(op->RtvFmts));
+    memcpy(op->RtvMipSlices, cl->RtvMipSlices, sizeof(op->RtvMipSlices));
+    memcpy(op->RtvArraySlices, cl->RtvArraySlices, sizeof(op->RtvArraySlices));
+    memcpy(op->RtvArraySizes, cl->RtvArraySizes, sizeof(op->RtvArraySizes));
+    op->Dst = cl->NumRtvs ? cl->Rtvs[0] : nullptr;
+    op->Dsv = cl->Dsv;
+    op->DsvFmt = cl->DsvFmt;
+    op->DsvMipSlice = cl->DsvMipSlice;
+    op->DsvArraySlice = cl->DsvArraySlice;
+    op->DsvArraySize = cl->DsvArraySize;
+    memcpy(op->BlendFactor, cl->BlendFactor, sizeof(op->BlendFactor));
+    op->StencilRef = cl->StencilRef;
+    op->StencilRefBack = cl->StencilRefBack;
+    op->HasDynDepthBias = cl->HasDynDepthBias;
+    op->DynDepthBias = cl->DynDepthBias;
+    op->DynDepthBiasClamp = cl->DynDepthBiasClamp;
+    op->DynSlopeScaledDepthBias = cl->DynSlopeScaledDepthBias;
+    op->Topology = cl->Topology;
+    op->StripCut = cl->HasDynStripCut ? cl->IbStripCut : cl->CurPso ? cl->CurPso->StripCut : 0u;
+    op->NumVbs = cl->NumVbs;
+    memcpy(op->Vbs, cl->Vbs, sizeof(op->Vbs));
+    op->Ib = cl->Ib;
+    op->HasIb = cl->HasIb;
+    op->NumViewports = cl->NumViewports;
+    memcpy(op->Viewports, cl->Viewports, sizeof(op->Viewports));
+    op->NumScissors = cl->NumScissors;
+    memcpy(op->Scissors, cl->Scissors, sizeof(op->Scissors));
+    op->NumSo = cl->NumSo;
+    memcpy(op->So, cl->So, sizeof(op->So));
 }
 
 static VOID RecordDrawOp(GpuUmdCommandList *cl, bool indexed, UINT count, UINT instCount,
@@ -108,36 +141,7 @@ static VOID RecordDrawOp(GpuUmdCommandList *cl, bool indexed, UINT count, UINT i
     auto *op = AllocRecordedOp(cl);
     if (!op) return;
     op->Kind = GpuUmdRecordedOp::OpDraw;
-    op->Pso = cl->CurPso;
-    op->RootSig = cl->GraphicsRootSig ? cl->GraphicsRootSig : (cl->CurPso ? cl->CurPso->RootSig : nullptr);
-    memcpy(op->RootArgs, cl->GraphicsArgs, sizeof(op->RootArgs));
-    op->NumRtvs = cl->NumRtvs;
-    for (UINT i = 0u; i < cl->NumRtvs && i < SUNXI_D12_MAX_RTVS; ++i) {
-        op->Rtvs[i] = cl->Rtvs[i];
-        op->RtvFmts[i] = cl->RtvFmts[i];
-        op->RtvMipSlices[i] = cl->RtvMipSlices[i];
-        op->RtvArraySlices[i] = cl->RtvArraySlices[i];
-    }
-    op->Dst = (cl->NumRtvs > 0u) ? cl->Rtvs[0] : nullptr;
-    op->Dsv = cl->Dsv;
-    op->DsvFmt = cl->DsvFmt;
-    op->DsvMipSlice = cl->DsvMipSlice;
-    op->DsvArraySlice = cl->DsvArraySlice;
-    memcpy(op->BlendFactor, cl->BlendFactor, sizeof(op->BlendFactor));
-    op->StencilRef = cl->StencilRef;
-    op->HasDynDepthBias = cl->HasDynDepthBias;
-    op->DynDepthBias = cl->DynDepthBias;
-    op->DynDepthBiasClamp = cl->DynDepthBiasClamp;
-    op->DynSlopeScaledDepthBias = cl->DynSlopeScaledDepthBias;
-    op->Topology = cl->Topology;
-    op->NumVbs = cl->NumVbs;
-    memcpy(op->Vbs, cl->Vbs, sizeof(op->Vbs));
-    op->Ib = cl->Ib;
-    op->HasIb = cl->HasIb;
-    op->Viewport = cl->Viewport;
-    op->HasViewport = cl->HasViewport;
-    op->Scissor = cl->Scissor;
-    op->HasScissor = cl->HasScissor;
+    SnapshotGraphics(op, cl);
     op->Indexed = indexed;
     op->Count = count;
     op->InstanceCount = instCount;
@@ -166,11 +170,25 @@ VOID APIENTRY ClDispatch(D3D12DDI_HCOMMANDLIST hCl, UINT gx, UINT gy, UINT gz)
     if (!op) return;
     op->Kind = GpuUmdRecordedOp::OpDispatch;
     op->Pso = cl->CurPso;
-    op->RootSig = cl->ComputeRootSig ? cl->ComputeRootSig : (cl->CurPso ? cl->CurPso->RootSig : nullptr);
+    op->RootSig = cl->ComputeRootSig;
     memcpy(op->RootArgs, cl->ComputeArgs, sizeof(op->RootArgs));
     op->Gx = gx;
     op->Gy = gy;
     op->Gz = gz;
+}
+
+/* The rectangles of a clear, kept with the operation. */
+static bool KeepRects(GpuUmdRecordedOp *op, UINT num, const D3D12DDI_RECT *rects)
+{
+    if (!num || !rects) return true;
+    op->Rects = static_cast<SunxiD12Rect *>(malloc(sizeof(SunxiD12Rect) * num));
+    if (!op->Rects) return false;
+    for (UINT i = 0u; i < num; ++i) {
+        op->Rects[i] = { static_cast<int32_t>(rects[i].left), static_cast<int32_t>(rects[i].top),
+                         static_cast<int32_t>(rects[i].right), static_cast<int32_t>(rects[i].bottom) };
+    }
+    op->NumRects = num;
+    return true;
 }
 
 static VOID RecordClearUavOp(
@@ -178,34 +196,18 @@ static VOID RecordClearUavOp(
     D3D12DDI_CPU_DESCRIPTOR_HANDLE cpuDesc, D3D12DDI_HRESOURCE hRes,
     const UINT *uVals, const FLOAT *fVals, UINT numRects, const D3D12DDI_RECT *pRects)
 {
-    if (!cl) return;
-    const auto *desc = cpuDesc.ptr ? reinterpret_cast<const GpuUmdDescriptor *>(cpuDesc.ptr) : nullptr;
-    auto *res = static_cast<GpuUmdResource *>(hRes.pDrvPrivate);
-    if (!res && desc) res = desc->Res;
+    if (!cl || !cpuDesc.ptr) return;
+    const auto *desc = reinterpret_cast<const GpuUmdDescriptor *>(cpuDesc.ptr);
+    auto *res = desc->Res ? desc->Res : static_cast<GpuUmdResource *>(hRes.pDrvPrivate);
     if (!res) return;
-
-    const UINT nPasses = (numRects > 0u && pRects) ? numRects : 1u;
-    for (UINT r = 0u; r < nPasses; ++r) {
-        auto *op = AllocRecordedOp(cl);
-        if (!op) return;
-        op->Kind = isFloat ? GpuUmdRecordedOp::OpClearUavFloat : GpuUmdRecordedOp::OpClearUavUint;
-        op->Dst = res;
-        op->ClearFmt = (desc && desc->Format != DXGI_FORMAT_UNKNOWN) ? desc->Format : res->Format;
-        op->ClearDim = (desc && desc->Dim) ? desc->Dim
-                     : ((res->Type == D3D12DDI_RT_BUFFER) ? static_cast<UINT32>(D3D12DDI_RD_BUFFER)
-                                                          : static_cast<UINT32>(D3D12DDI_RD_TEXTURE2D));
-        op->DstOffset = desc ? desc->ByteOffset : 0ULL;
-        op->SizeBytes = (desc && desc->ByteSize) ? desc->ByteSize : res->LogicalBytes;
-        if (isFloat && fVals) {
-            for (int c = 0; c < 4; ++c) op->Color[c] = fVals[c];
-        } else if (uVals) {
-            for (int c = 0; c < 4; ++c) op->ClearUint[c] = uVals[c];
-        }
-        if (numRects > 0u && pRects) {
-            op->HasScissor = true;
-            op->Scissor = pRects[r];
-        }
-    }
+    auto *op = AllocRecordedOp(cl);
+    if (!op) return;
+    op->Kind = isFloat ? GpuUmdRecordedOp::OpClearUavFloat : GpuUmdRecordedOp::OpClearUavUint;
+    op->Dst = res;
+    op->ClearView = *desc;
+    op->ClearView.Res = res;
+    memcpy(op->ClearUint, isFloat ? static_cast<const void *>(fVals) : static_cast<const void *>(uVals), sizeof(op->ClearUint));
+    if (!KeepRects(op, numRects, pRects)) op->Kind = GpuUmdRecordedOp::OpNone;
 }
 
 VOID APIENTRY ClClearUavUint(
@@ -227,7 +229,7 @@ VOID APIENTRY ClClearUavFloat(
 }
 
 VOID APIENTRY ClClearRtv(D3D12DDI_HCOMMANDLIST hCl, D3D12DDI_CPU_DESCRIPTOR_HANDLE rtv,
-                         CONST FLOAT color[4], UINT, CONST D3D12DDI_RECT *)
+                         CONST FLOAT color[4], UINT numRects, CONST D3D12DDI_RECT *pRects)
 {
     auto *cl = static_cast<GpuUmdCommandList *>(hCl.pDrvPrivate);
     if (!cl || !rtv.ptr || !color) return;
@@ -237,14 +239,17 @@ VOID APIENTRY ClClearRtv(D3D12DDI_HCOMMANDLIST hCl, D3D12DDI_CPU_DESCRIPTOR_HAND
     if (!op) return;
     op->Kind = GpuUmdRecordedOp::OpClearRtv;
     op->Dst = desc->Res;
+    op->ClearFmt = desc->Format;
     op->ClearMipSlice = desc->MostDetailedMip;
     op->ClearArraySlice = desc->FirstArraySlice;
+    op->ClearArraySize = desc->ArraySize;
     for (int i = 0; i < 4; ++i) op->Color[i] = color[i];
+    if (!KeepRects(op, numRects, pRects)) op->Kind = GpuUmdRecordedOp::OpNone;
 }
 
 VOID APIENTRY ClClearDsv(
     D3D12DDI_HCOMMANDLIST hCl, D3D12DDI_CPU_DESCRIPTOR_HANDLE dsv, UINT clearFlags,
-    FLOAT depth, UINT8 stencil, UINT, CONST D3D12DDI_RECT *)
+    FLOAT depth, UINT8 stencil, UINT numRects, CONST D3D12DDI_RECT *pRects)
 {
     auto *cl = static_cast<GpuUmdCommandList *>(hCl.pDrvPrivate);
     if (!cl || !dsv.ptr) return;
@@ -254,11 +259,14 @@ VOID APIENTRY ClClearDsv(
     if (!op) return;
     op->Kind = GpuUmdRecordedOp::OpClearDsv;
     op->Dst = desc->Res;
+    op->ClearFmt = desc->Format;
     op->ClearMipSlice = desc->MostDetailedMip;
     op->ClearArraySlice = desc->FirstArraySlice;
+    op->ClearArraySize = desc->ArraySize;
     op->ClearFlags = clearFlags;
     op->ClearDepth = depth;
     op->ClearStencil = stencil;
+    if (!KeepRects(op, numRects, pRects)) op->Kind = GpuUmdRecordedOp::OpNone;
 }
 static VOID RecordDiscardOp(GpuUmdCommandList *cl, GpuUmdResource *res)
 {
@@ -300,6 +308,7 @@ VOID APIENTRY ClBeginRenderPass0053(
     memset(cl->RtvFmts, 0, sizeof(cl->RtvFmts));
     memset(cl->RtvMipSlices, 0, sizeof(cl->RtvMipSlices));
     memset(cl->RtvArraySlices, 0, sizeof(cl->RtvArraySlices));
+    memset(cl->RtvArraySizes, 0, sizeof(cl->RtvArraySizes));
 
     const UINT nRtv = (pRenderTargets && numRenderTargets > 0u)
         ? ((numRenderTargets < SUNXI_D12_MAX_RTVS) ? numRenderTargets : SUNXI_D12_MAX_RTVS)
@@ -316,6 +325,7 @@ VOID APIENTRY ClBeginRenderPass0053(
             cl->RtvFmts[i] = d->Format;
             cl->RtvMipSlices[i] = d->MostDetailedMip;
             cl->RtvArraySlices[i] = d->FirstArraySlice;
+            cl->RtvArraySizes[i] = d->ArraySize;
             endRec.Res = d->Res;
             if (!resuming && d->Res) {
                 if (rt.BeginningAccess.Type == D3D12DDI_RENDER_PASS_BEGINNING_ACCESS_TYPE_0053_CLEAR) {
@@ -355,6 +365,7 @@ VOID APIENTRY ClBeginRenderPass0053(
         cl->DsvFmt = d->Format;
         cl->DsvMipSlice = d->MostDetailedMip;
         cl->DsvArraySlice = d->FirstArraySlice;
+        cl->DsvArraySize = d->ArraySize;
         cl->RenderPass.Dsv = d->Res;
         cl->RenderPass.DepthEndType = pDepthStencil->DepthEndingAccess.Type;
         cl->RenderPass.StencilEndType = pDepthStencil->StencilEndingAccess.Type;
@@ -481,17 +492,20 @@ VOID APIENTRY ClIaSetTopology(D3D12DDI_HCOMMANDLIST hCl, D3D12DDI_PRIMITIVE_TOPO
 VOID APIENTRY ClRsSetViewports(D3D12DDI_HCOMMANDLIST hCl, UINT num, CONST D3D12DDI_VIEWPORT *pVp)
 {
     auto *cl = static_cast<GpuUmdCommandList *>(hCl.pDrvPrivate);
-    if (cl && num > 0u && pVp) {
-        cl->Viewport = pVp[0];
-        cl->HasViewport = true;
+    if (!cl || (num && !pVp)) return;
+    cl->NumViewports = (num < SUNXI_D12_MAX_VIEWPORTS) ? num : SUNXI_D12_MAX_VIEWPORTS;
+    for (UINT i = 0u; i < cl->NumViewports; ++i) {
+        cl->Viewports[i] = { pVp[i].TopLeftX, pVp[i].TopLeftY, pVp[i].Width, pVp[i].Height, pVp[i].MinDepth, pVp[i].MaxDepth };
     }
 }
 VOID APIENTRY ClRsSetScissor(D3D12DDI_HCOMMANDLIST hCl, UINT num, CONST D3D12DDI_RECT *pRect)
 {
     auto *cl = static_cast<GpuUmdCommandList *>(hCl.pDrvPrivate);
-    if (cl && num > 0u && pRect) {
-        cl->Scissor = pRect[0];
-        cl->HasScissor = true;
+    if (!cl || (num && !pRect)) return;
+    cl->NumScissors = (num < SUNXI_D12_MAX_VIEWPORTS) ? num : SUNXI_D12_MAX_VIEWPORTS;
+    for (UINT i = 0u; i < cl->NumScissors; ++i) {
+        cl->Scissors[i] = { static_cast<int32_t>(pRect[i].left), static_cast<int32_t>(pRect[i].top),
+                            static_cast<int32_t>(pRect[i].right), static_cast<int32_t>(pRect[i].bottom) };
     }
 }
 VOID APIENTRY ClOmSetBlendFactor(D3D12DDI_HCOMMANDLIST hCl, CONST FLOAT factor[4])
@@ -504,7 +518,7 @@ VOID APIENTRY ClOmSetBlendFactor(D3D12DDI_HCOMMANDLIST hCl, CONST FLOAT factor[4
 VOID APIENTRY ClOmSetStencilRef(D3D12DDI_HCOMMANDLIST hCl, UINT ref)
 {
     auto *cl = static_cast<GpuUmdCommandList *>(hCl.pDrvPrivate);
-    if (cl) cl->StencilRef = ref;
+    if (cl) cl->StencilRef = cl->StencilRefBack = ref;
 }
 VOID APIENTRY ClSetPso(D3D12DDI_HCOMMANDLIST hCl, D3D12DDI_HPIPELINESTATE hPso)
 {
@@ -540,6 +554,7 @@ static VOID SetRootConstCommon(GpuUmdRootArgState *args, UINT idx, UINT val, UIN
     if (!args || idx >= kMaxRootParams || destOff >= kMaxRootConstDwords) return;
     args[idx].Kind = GpuUmdRootArgState::ArgConstants;
     args[idx].Consts[destOff] = val;
+    args[idx].SetConsts |= 1ULL << destOff;
     if (destOff + 1u > args[idx].NumConsts) args[idx].NumConsts = destOff + 1u;
 }
 static VOID SetRootConstsCommon(GpuUmdRootArgState *args, UINT idx, UINT numVals, CONST VOID *pSrc, UINT destOff)
@@ -549,6 +564,7 @@ static VOID SetRootConstsCommon(GpuUmdRootArgState *args, UINT idx, UINT numVals
     const auto *src = static_cast<const UINT32 *>(pSrc);
     for (UINT i = 0u; i < numVals && (destOff + i) < kMaxRootConstDwords; ++i) {
         args[idx].Consts[destOff + i] = src[i];
+        args[idx].SetConsts |= 1ULL << (destOff + i);
         if (destOff + i + 1u > args[idx].NumConsts) args[idx].NumConsts = destOff + i + 1u;
     }
 }
@@ -618,7 +634,18 @@ VOID APIENTRY ClIaSetVb(D3D12DDI_HCOMMANDLIST hCl, UINT startSlot, UINT numViews
         if (startSlot + i + 1u > cl->NumVbs) cl->NumVbs = startSlot + i + 1u;
     }
 }
-VOID APIENTRY ClSoSetTargets(D3D12DDI_HCOMMANDLIST, UINT, UINT, CONST D3D12DDI_STREAM_OUTPUT_BUFFER_VIEW *) {}
+VOID APIENTRY ClSoSetTargets(D3D12DDI_HCOMMANDLIST hCl, UINT start, UINT num, CONST D3D12DDI_STREAM_OUTPUT_BUFFER_VIEW *pViews)
+{
+    auto *cl = static_cast<GpuUmdCommandList *>(hCl.pDrvPrivate);
+    if (!cl) return;
+    for (UINT i = 0u; i < num && start + i < SUNXI_D12_MAX_SO; ++i) {
+        cl->So[start + i] = pViews ? pViews[i] : D3D12DDI_STREAM_OUTPUT_BUFFER_VIEW{};
+    }
+    cl->NumSo = 0u;
+    for (UINT i = 0u; i < SUNXI_D12_MAX_SO; ++i) {
+        if (cl->So[i].BufferLocation) cl->NumSo = i + 1u;
+    }
+}
 VOID APIENTRY ClOmSetRenderTargets(
     D3D12DDI_HCOMMANDLIST hCl, UINT numRtvs, CONST D3D12DDI_CPU_DESCRIPTOR_HANDLE *pRtvs,
     BOOL rtsSingleHandleToDescRange, CONST D3D12DDI_CPU_DESCRIPTOR_HANDLE *pDsv)
@@ -630,6 +657,7 @@ VOID APIENTRY ClOmSetRenderTargets(
     memset(cl->RtvFmts, 0, sizeof(cl->RtvFmts));
     memset(cl->RtvMipSlices, 0, sizeof(cl->RtvMipSlices));
     memset(cl->RtvArraySlices, 0, sizeof(cl->RtvArraySlices));
+    memset(cl->RtvArraySizes, 0, sizeof(cl->RtvArraySizes));
     if (numRtvs > 0u && pRtvs) {
         const UINT n = (numRtvs < SUNXI_D12_MAX_RTVS) ? numRtvs : SUNXI_D12_MAX_RTVS;
         for (UINT i = 0u; i < n; ++i) {
@@ -642,6 +670,7 @@ VOID APIENTRY ClOmSetRenderTargets(
                 cl->RtvFmts[i] = d->Format;
                 cl->RtvMipSlices[i] = d->MostDetailedMip;
                 cl->RtvArraySlices[i] = d->FirstArraySlice;
+                cl->RtvArraySizes[i] = d->ArraySize;
             }
         }
         cl->NumRtvs = n;
@@ -656,6 +685,7 @@ VOID APIENTRY ClOmSetRenderTargets(
         cl->DsvFmt = d->Format;
         cl->DsvMipSlice = d->MostDetailedMip;
         cl->DsvArraySlice = d->FirstArraySlice;
+        cl->DsvArraySize = d->ArraySize;
     }
 }
 VOID APIENTRY ClSetMarker(D3D12DDI_HCOMMANDLIST, UINT64) {}

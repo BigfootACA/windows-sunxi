@@ -150,7 +150,9 @@ static NTSTATUS BackendEscapeImpl(
                           SUNXI_GPU_DEV_CAP_DISPLAY_AWONDER |
                           SUNXI_GPU_DEV_CAP_VIDSCH |
                           SUNXI_GPU_DEV_CAP_MULTINODE_6 |
-                          (SunxiGpuWddm32SchedExtSupported() ? SUNXI_GPU_DEV_CAP_WDDM32_HAGS_NF : 0u);
+                          (SunxiGpuWddm32SchedExtSupported() ? SUNXI_GPU_DEV_CAP_WDDM32_HAGS_NF : 0u) |
+                          SUNXI_GPU_DEV_CAP_GEOM_FENCE |
+                          SUNXI_GPU_DEV_CAP_FENCE_PAGE;
         q->hdr.status = STATUS_SUCCESS;
         return STATUS_SUCCESS;
     }
@@ -559,6 +561,18 @@ static NTSTATUS BackendEscapeImpl(
         r->signaled = signaled ? 1u : 0u;
         s = STATUS_SUCCESS;
         if (!signaled) NoteFenceNotSignaled(gpu, r->fence_seq, done);
+        break;
+    }
+    case SunxiGpuEscFenceMap: {
+        if (privateDataSize < sizeof(SUNXI_GPU_ESC_FENCE_MAP)) return STATUS_BUFFER_TOO_SMALL;
+        auto *r = static_cast<SUNXI_GPU_ESC_FENCE_MAP *>(privateData);
+        ULONGLONG uva = 0ULL;
+        ULONG bytes = 0u;
+        s = SunxiGpuSubmitMapUserFencePage(gpu, &uva, &bytes);
+        if (NT_SUCCESS(s)) {
+            r->user_va = uva;
+            r->map_bytes = bytes;
+        }
         break;
     }
     case SunxiGpuEscNopPing: {

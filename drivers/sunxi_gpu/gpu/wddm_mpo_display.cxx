@@ -237,6 +237,28 @@ NTSTATUS APIENTRY WddmCheckMultiPlaneOverlaySupport3(
         return reject(1u, 0u, 0u, 0u, 0u);
     }
 
+    /*
+     * Application windows (RGB) are left to DWM's composition. For a window with a plane of
+     * its own, DWM returns the buffers only after the plane has flipped away from them at a
+     * vertical blank, those of dropped frames included, so a swap chain of two or three
+     * buffers is held to one frame per refresh (62 instead of 670 frames per second for a
+     * D3D12 window). Video is paced by the refresh anyway and saves its colour conversion;
+     * our OpenGL and Vulkan libraries present from a thread of their own and save the
+     * composition (6 % in glmark2 and vkmark). One plane is DWM's own.
+     */
+    if (g_SunxiWddmMpo < 2u && p->PlaneCount > 1u) {
+        ULONG plain = 0u;
+        for (UINT i = 0u; i < p->PlaneCount; ++i) {
+            const WddmAllocation *alloc = p->ppPlanes[i] ? AsValidWddmAlloc(p->ppPlanes[i]->hAllocation) : nullptr;
+            DE352_PIXEL_FORMAT fmt = De352FmtXrgb8888;
+            bool alpha = false;
+            ULONG bpp = 4u;
+            const bool video = alloc && WddmFormatToDe352(alloc->Format, &fmt, &alpha, &bpp) && De352FormatIsYuv(fmt);
+            if (!video && !(alloc && (alloc->Flags & SUNXI_WDDM_ALLOC_PLANE))) ++plain;
+        }
+        if (plain > 1u) return reject(16u, 0u, 0u, 0u, p->PlaneCount);
+    }
+
     /* Accept identity post-composition entries (no flip, identity rotation, 1:1 rect). */
     for (UINT pcIdx = 0u; pcIdx < p->PostCompositionCount; ++pcIdx) {
         if (!p->ppPostComposition || !p->ppPostComposition[pcIdx]) {
@@ -324,6 +346,11 @@ NTSTATUS APIENTRY WddmCheckMultiPlaneOverlaySupport3(
          * require a direct zero-copy BO binding (ScanoutKey or exported ShareToken)
          * or contiguous aperture pages so DE352 scans them out without copying. */
         const SIZE_T bytes = WddmAllocTotalBytes(alloc);
+        /* A texture array: which slice to show is not known here. The GPU composes it. */
+        if (isYuv && alloc->SizeBytes >= 2u * bytes) {
+            return reject(15u, pl->LayerIndex, static_cast<ULONG>(alloc->Format),
+                          static_cast<ULONG>(attr.ColorSpaceType), static_cast<ULONG>(alloc->SizeBytes / bytes));
+        }
         if (pl->LayerIndex > 0u || isYuv) {
             ULONGLONG phys = 0ULL;
             bool scannable = (alloc->ScanoutKey && ScanoutLookup(alloc->ScanoutKey, alloc->Width, alloc->Height, alloc->Pitch, &phys)) ||

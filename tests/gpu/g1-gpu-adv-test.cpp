@@ -11,6 +11,7 @@
  */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <initguid.h>
 #include <d3d12.h>
 #include <d3d12video.h>
 #include <dxva.h>
@@ -26,6 +27,11 @@
 #include "sunxi_gpu_uapi.h"
 #include "sm65_adv_cs.h"
 #include "sm65_wave_16bit_cs.h"
+
+#ifdef __MINGW32__   // Its d3d12video.h has the feature numbers but not these two structures.
+struct D3D12_FEATURE_DATA_VIDEO_DECODE_PROFILE_COUNT { UINT NodeIndex; UINT ProfileCount; };
+struct D3D12_FEATURE_DATA_VIDEO_DECODE_PROFILES { UINT NodeIndex; UINT ProfileCount; GUID *pProfiles; };
+#endif
 
 using Microsoft::WRL::ComPtr;
 
@@ -195,8 +201,13 @@ int main()
                             rst.hw_deband_ctl == 0u && rst.hw_sharp_ctl == 0u &&
                             rst.hw_snr_ctl == 0u && rst.hw_cdc_vi0_ctl == 0u &&
                             rst.hw_cdc_ui0_ctl == 0u && rst.hw_fcm_ctl == 0u);
+        /* STATUS_ACCESS_DENIED: the driver takes these requests only with its debug escapes switched on. */
+        if (static_cast<ULONG>(stApply) == 0xC0000022u || static_cast<ULONG>(aw.hdr.status) == 0xC0000022u) {
+            printf("SKIP: T2_De352Awonder_All5Engines_MmioRtwbReset -- debug escapes are off\n");
+        } else
         CHECK("T2_De352Awonder_All5Engines_MmioRtwbReset", mmioOk && rstOk && stWb == 0 && wb.hdr.status == 0,
-              "db=0x%x sh=0x%x(0x%x) snr=0x%x cdc=0x%x/0x%x mid=(%u,%u,%u) fcm=0x%x wb=0x%x rst=(%u,%u,%u,%u,%u)",
+              "apply=0x%lx reset=0x%lx wb=0x%lx db=0x%x sh=0x%x(0x%x) snr=0x%x cdc=0x%x/0x%x mid=(%u,%u,%u) fcm=0x%x wb=0x%x rst=(%u,%u,%u,%u,%u)",
+              (unsigned long)stApply, (unsigned long)stRst, (unsigned long)stWb,
               aw.hw_deband_ctl, aw.hw_sharp_ctl, aw.hw_sharp_strengths, aw.hw_snr_ctl,
               aw.hw_cdc_vi0_ctl, aw.hw_cdc_ui0_ctl, midR, midG, midB, aw.hw_fcm_ctl, wb.wb_raw_status,
               rst.hw_deband_ctl, rst.hw_sharp_ctl, rst.hw_snr_ctl, rst.hw_cdc_vi0_ctl, rst.hw_fcm_ctl);

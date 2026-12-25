@@ -10,7 +10,7 @@
 | **ACPI Hardware IDs** | `ACPI\RADXA800` (display-only), `ACPI\RADXA801` (DE352 + PowerVR BXM-4-64 MC1), `ACPI\RADXA802` (reserved for Mali) |
 | **Windows Setup Class** | `Display` (`{4d36e968-e325-11ce-bfc1-08002be10318}`) |
 | **Driver Model** | Full WDDM 3.2 (`0x3200`, DDI `0x11008`) + 40-bit 3-level PowerVR GpuMmu + 6-node native VidSch scheduler |
-| **Architecture Support** | ARM64 KMD/UMD + full 32-bit x86 (WOW64) UMD stack (D3D9/D3D11/D3D12/Vulkan/OpenGL/OpenCL/Video MFT) |
+| **Architecture Support** | ARM64 KMD/UMD + full 32-bit x86 (WOW64) UMD stack (D3D9/D3D11/D3D12/Vulkan/OpenGL/OpenCL/Video MFT); the 64-bit libraries are ARM64X, so emulated x64 programs can use the GPU, too |
 | **Verified Hardware** | Radxa Cubie A7Z / CM-A7 (Allwinner A733 / `sun60iw2`, PowerVR BXM-4-64 MC1 `BVNC 36.56.104.183`, Windows 11 ARM64) |
 | **Firmware Packaging** | PowerVR MIPS firmware is bundled directly inside the driver package (no external firmware path required) |
 
@@ -41,7 +41,8 @@ Legend: ✅ Board-verified · 🟡 Partial / Hardware- or scope-limited · 🚧 
 |---|---|---|
 | HDMI 2.0 up to `3840×2160@30Hz` | ✅ | Stable 4K30 / 1080p60 output with 0° / 90° / 180° / 270° rotation and dynamic mode switching |
 | DE352 TFBD (PowerVR FBCDC `16×4`) Compressed Scanout | ✅ | Hardware-decompressed `VI0`/`UI0` scanout up to 4K30; measurably reduces memory bandwidth, improves 1080p/4K frame rates, and lowers SoC temperature |
-| WDDM Multi-Plane Overlay (MPO3 / DirectFlip / Independent Flip) | ✅ | DE352 `UI0` + `VI0` zero-copy multi-plane composition; DWM teardown deadlock eliminated |
+| WDDM Multi-Plane Overlay (MPO3 / DirectFlip / Independent Flip) | ✅ | DE352 `UI0` + `VI0` zero-copy multi-plane composition; DWM teardown deadlock eliminated; on the A7Z the HDMI desktop is right after a cold boot with MPO on (`1.0.0.705`; `1.0.0.700` was built without the fix and showed a black desktop); by default video and our own OpenGL / Vulkan windows use overlay planes and DWM composes the others (`1.0.0.719`, A7Z: D3D12 window of AIO Graphics Test 63 → 657 fps, desktop back at 62 Hz) |
+| GDI hardware acceleration and `IDXGISurface1::GetDC` interop | ✅ | On by default with GpuMmu; what GDI and D3D9 / D3D11 draw is read correctly in both directions, GDI-compatible swap chains included (`1.0.0.754`, A7Z; not tested on CM-A7). Limit: when the device does not use a shared surface again after GDI drew into it, other processes do not see that drawing |
 | Hardware Cursor Plane (`UI1`) & 10-bit Gamma / CMU LUT | ✅ | 64×64 ARGB32/1bpp hardware cursor; 1024×10-bit Gamma LUT + 3×4 Q10 color matrix (Night Light & ICC profiles) |
 | HDR10 (10-bit `R10G10B10A2`), scRGB (FP16) & VRR | 🟡 | D3D11/D3D12/Vulkan 10-bit HDR10 + scRGB swapchains, HDMI Deep Color/InfoFrame, and glitch-free refresh switching verified; optical validation on native HDR/VRR monitors pending hardware |
 | DE352 Hardware Write-Back (RTWB) | ✅ | IOMMU-aware contiguous/scattered zero-copy GPU BO write-back (ARGB and BT.709 NV12 verified with 0 LSB error) |
@@ -56,12 +57,14 @@ Legend: ✅ Board-verified · 🟡 Partial / Hardware- or scope-limited · 🚧 
 
 | API | Level / Version | ARM64 | x86 (WOW64) | Verified Capabilities |
 |---|---|---|---|---|
-| **Direct3D 12** | **Feature Level `12_0`**, **SM 6.5 (DXIL)**, DDI `0080` / `0101` | ✅ | ✅ | Placed Resource aliasing, BC1–BC7, `Texture1D`/`RWTexture3D`, Tiled Resources Tier 2, Native TBDR RenderPass Tier 2, zero-readback GPU indirect dispatch, lock-free multi-queue concurrency (up to `2.56×` 3-queue overlap), `PipelineLibrary` disk cache, zero-copy Flip-Model Present, cross-process sharing & D3D11 interop, DirectML op verification, software FP64/INT64 & 16-bit ops |
-| **Direct3D 11** | **Feature Level `11_0` / `11_1`** (enabled by default) | ✅ | ✅ | All 16 `OutputMergerLogicOp` modes, CB partial offsets, `min16float`, `ClearView`, `Discard11_1`, `UpdateSubresource1`, FL 11.1 TIR (crash-free Win11 DWM), 1024-thread CS, UAV counters, BC1–BC7, hardware 4× MSAA |
+| **Direct3D 12** | **Feature Level `12_0`**, **SM 6.5 (DXIL)**, DDI `0080` / `0101` | ✅ | ✅ | Placed Resource aliasing, BC1–BC7, `Texture1D`/`RWTexture3D`, Tiled Resources Tier 2, Native TBDR RenderPass Tier 2, zero-readback GPU indirect dispatch, lock-free multi-queue concurrency (up to `2.56×` 3-queue overlap), `PipelineLibrary` disk cache, zero-copy Flip-Model Present, cross-process sharing & D3D11 interop, DirectML op verification, software FP64/INT64 & 16-bit ops. `1.0.0.808` (A7Z): the translation of root signatures, descriptors, copies and queues was written anew and compared with WARP: `g1-d3d12-edges` 46/46 and `g1-d3d12-edges2` 18/18, ARM64 and 32-bit (about half of the first set failed with `1.0.0.793`); shaders with other register spaces, arrays of buffers with a run time index (up to 16), hull shaders that pass their control points on, and a `Wait` that comes before its `Signal` now work. Known limits: at most 16 shader buffers per stage; writes to empty tiles are dropped for reserved buffers, not for reserved textures; tiles that share memory see each other's contents when the mapping changes, not at once |
+| **Direct3D 11** | **Feature Level `11_0` / `11_1`** (enabled by default) | ✅ | ✅ | All 16 `OutputMergerLogicOp` modes, CB partial offsets, `min16float`, `ClearView`, `Discard11_1`, `UpdateSubresource1`, FL 11.1 TIR (crash-free Win11 DWM), 1024-thread CS, UAV counters, BC1–BC7, hardware 4× MSAA; 311 edge cases (unbound resources, read-only depth, TYPELESS views, `A8_UNORM` render targets, geometry shaders, tessellation, stream output, depth bias, compressed textures, out-of-bounds access) compared with WARP, 301 the same and 10 known differences, and random command sequences (`tests/gpu/g1-d3d-fuzz.cpp`) are the same too (`1.0.0.793` on the A7Z, CM-A7 and A7A). The hardware places vertices on a grid of 1/16 pixel (Direct3D asks for 1/256), so the edge of a triangle can be off by one pixel |
 | **Direct3D 9 / D3D9Ex / DirectDraw** | **SM 3.0 + FFP** | ✅ | ✅ | Native Gallium WDDM D3D9 UMD with MRT, Depth/AlphaTest, `INTZ`/`DF24`/`DF16` depth textures, CubeMap, VolumeTexture, hardware instancing, D3D9Ex↔D3D11 sharing, and `IDirectDraw7` |
 | **Vulkan** | **Vulkan `1.4.348`** (106 device extensions) | ✅ | ✅ | Vulkan 1.4 core (`dynamicRenderingLocalRead`, `pushDescriptor`, `maintenance5/6`, `synchronization2`, `timeline_semaphore`), Win32 external memory/semaphore (NT & KMT), `VK_EXT_memory_budget`, `VK_KHR_calibrated_timestamps`, `VK_EXT_full_screen_exclusive`, BC1–BC7, zero-copy DXGI Flip-Model WSI (HDR10 / scRGB / Immediate tearing), works in both Session 0 (SSH/services) and Session 1 (desktop) |
 | **OpenGL (WGL)** | **OpenGL `4.0` Core & Compatibility** (+ GL 4.2–4.4 ARB) | ✅ | ✅ | Native PowerVR WGL ICD with software FP64/INT64, `ARB_tessellation_shader`, `ARB_draw_indirect`, `ARB_base_instance`, `ARB_texture_query_lod`, SSBO/ImageStore/Atomic, `ARB_timer_query`, and persistent shader cache |
 | **OpenCL** | **OpenCL `3.0` / `1.2`** (PowerVR CDM) | ✅ | ✅ | Universal DCH OpenCL ICD with OpenCL C → NIR & SPIR-V 1.5 IL, 2D/3D Images, `cl_khr_d3d11_sharing`, and `cl_khr_gl_sharing` |
+
+Emulated x64 programs (`1.0.0.817`, A7Z): D3D9, D3D11, D3D12, OpenGL and OpenCL create a hardware device and draw or compute correctly; Vulkan passes compute, clear, HDR and zero-copy window output tests, drawing with a graphics pipeline has not been tested on its own; the D3D12 and D3D11 edge tests pass in full. D3D11 DXVA H.264 hardware decoding in x64 programs (3 clips, 800 frames) matches ARM64 frame by frame; other video formats, video encode and speed have not been tested.
 
 ---
 
@@ -69,10 +72,11 @@ Legend: ✅ Board-verified · 🟡 Partial / Hardware- or scope-limited · 🚧 
 
 | Path | Status | Verification & Notes |
 |---|---|---|
-| D3D11 DXVA Decode & Video Processor (incl. DI) | ✅ | H.264 / HEVC (incl. Main 10) / VP8 / VP9 / VC-1 via `sunxi_cedar_ve`; `VideoProcessorBlt` wired to `sunxi_deinterlacer` with Bob fallback |
+| D3D11 DXVA Decode & Video Processor (incl. DI) | ✅ | H.264 / HEVC (incl. Main 10) / VP8 / VP9 / VC-1 via `sunxi_cedar_ve`; `VideoProcessorBlt` wired to `sunxi_deinterlacer` with Bob fallback; decoding is asynchronous, Edge plays 1080p60 at about 62 fps and drops frames in the first 5 seconds (`1.0.0.762`, A7Z; not tested on CM-A7) |
 | D3D9 DXVA2 Decode & `VideoProcessBlt` | ✅ | All 15 Cedar VE profiles + BT.601/BT.709 CSC, ProcAmp, scaling, and substream blending; bit-exact H.264 output |
 | D3D12 `ID3D12VideoDecoder` (H.264 / HEVC) | ✅ | Hardware decode via Cedar VE verified on ARM64 & x86 (`MAE Y=0.00–0.12`) |
 | D3D12 `ID3D12VideoEncoder` (H.264 / HEVC) | ✅ | Hardware encode via VE2 (IDR + P frames, CQP/CBR), cross-verified with both D3D12 and Vulkan decoders |
+| D3D12 `ID3D12VideoProcessor` | ✅ | NV12 / P010 / 8- and 10-bit RGB, two blended streams, scaling, rotation / flip, bob; no tone mapping (reported as unsupported). Runs on the CPU cores: a 1080p frame takes about 30–85 ms (`1.0.0.812` on the A7Z, CM-A7 and A7A) |
 | Vulkan `VK_KHR_video_decode_queue` (H.264 / HEVC) | ✅ | Dedicated decode queue family (`qfam=2`), verified on ARM64 & x86 |
 | Vulkan `VK_KHR_video_encode_queue` (H.264 / HEVC) | ✅ | Dedicated encode queue family (`qfam=3`) wired to VE2, cross-verified with both Vulkan and D3D12 decoders |
 

@@ -392,8 +392,11 @@ struct ZcState {
     ULONGLONG Touched;
     ULONGLONG Created;         /* first query or blt of the token */
     ULONGLONG BltTime;         /* last present blt from it, 0 = never */
+    ULONG Presents;            /* flip-model producer queries (pitch 3) without a blt before them */
+    bool GdiOpen;              /* a GDI device opened it (ShareNoteGdiOpen) */
 };
 constexpr ULONG kZcStates = 256u;
+constexpr ULONG kFlipPresents = 2u;
 constexpr ULONGLONG kStoreReaderWindow = 10000000ull;   /* 1 s in 100 ns */
 ZcState g_ZcState[kZcStates];
 
@@ -422,6 +425,7 @@ VOID ShareSetZcBlt(UINT64 token, bool ok)
     if (ZcState *z = ZcStateLocked(token, true)) {
         z->ZcBlt = ok;
         z->BltTime = KeQueryInterruptTime();
+        z->Presents = 0u;
     }
     ExReleaseFastMutex(&g_ShareLock);
 }
@@ -432,20 +436,35 @@ VOID ShareNoteStoreReadLocked(UINT64 token)
     if (ZcState *z = ZcStateLocked(token, true)) z->StoreReadTime = KeQueryInterruptTime();
 }
 
+/* SUNXI_WDDM_SHARE_REPLY_GDI_OPEN from now on. */
+VOID ShareNoteGdiOpen(UINT64 token)
+{
+    if (!token || !g_ShareInit) return;
+    ExAcquireFastMutex(&g_ShareLock);
+    if (ZcState *z = ZcStateLocked(token, true)) z->GdiOpen = true;
+    ExReleaseFastMutex(&g_ShareLock);
+}
+
 /* The SUNXI_WDDM_SHARE_REPLY_ZC_BLT / _STORE_READERS bits for token. */
-sunxi_u32_t ShareZcReply(UINT64 token)
+sunxi_u32_t ShareZcReply(UINT64 token, bool present)
 {
     if (!token || !g_ShareInit) return 0u;
     sunxi_u32_t bits = 0u;
     ExAcquireFastMutex(&g_ShareLock);
-    if (const ZcState *z = ZcStateLocked(token, true)) {
+    if (ZcState *z = ZcStateLocked(token, true)) {
         const ULONGLONG now = KeQueryInterruptTime();
         if (z->ZcBlt) bits |= SUNXI_WDDM_SHARE_REPLY_ZC_BLT;
+        if (z->GdiOpen) bits |= SUNXI_WDDM_SHARE_REPLY_GDI_OPEN;
         if (z->StoreReadTime && now - z->StoreReadTime < kStoreReaderWindow)
             bits |= SUNXI_WDDM_SHARE_REPLY_STORE_READERS;
+        if (present && z->Presents < kFlipPresents) ++z->Presents;
         /* Known for a second and no present blt read it in the last one: its
-         * presents are flips that DWM composes from the imported BO. */
-        if (now - z->Created >= kStoreReaderWindow && (!z->BltTime || now - z->BltTime >= kStoreReaderWindow))
+         * presents are flips that DWM composes from the imported BO. Or it was
+         * presented a few times and never read by one: a present blt runs inside
+         * the present, so it would have been seen by the next (a video swap
+         * chain published each frame of its first second, 8 MiB each). */
+        if ((!z->BltTime && z->Presents >= kFlipPresents) ||
+            (now - z->Created >= kStoreReaderWindow && (!z->BltTime || now - z->BltTime >= kStoreReaderWindow)))
             bits |= SUNXI_WDDM_SHARE_REPLY_NO_BLT;
     }
     ExReleaseFastMutex(&g_ShareLock);

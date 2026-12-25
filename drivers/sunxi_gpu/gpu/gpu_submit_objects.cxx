@@ -343,6 +343,7 @@ VOID InitHwrtFwObjs(SUNXI_GPU_FW_HWRT_OBJ *slot, ULONG localFlFwAddr, ULONG glob
  */
 VOID InitCtxFwObjs(SUNXI_GPU_FW_CTX_OBJ *slot, ULONG memCtxFwAddr)
 {
+    slot->Primary.Prio = slot->Secondary.Prio = slot->Priority;
     if (slot->CtxType == 1u) {
         auto *rc = reinterpret_cast<PVR_FWIF_FWRENDERCONTEXT *>(slot->CtxObj.Cpu);
         PvrFwifInitCommonContext(
@@ -854,6 +855,10 @@ NTSTATUS SunxiGpuSubmitRegisterCtx(
     slot->LastHitReset = 0u;
     slot->LastHitTime = 0ULL;
     slot->Faulty = false;
+    slot->LastFence = 0ULL;
+    slot->LastBehind = false;
+    slot->BoostHits = 0u;
+    slot->BoostTime = 0ULL;
     InitCtxFwObjs(slot, vm->MemCtx.FwAddr);
     slot->InUse = true;
     NoteCreated(m, kStatCtx);

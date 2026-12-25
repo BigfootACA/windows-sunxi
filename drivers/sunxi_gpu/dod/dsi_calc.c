@@ -97,9 +97,69 @@ bool DsiCalcDispll(
     const uint64_t target_hs = eff_pclk * (uint64_t)lcd_div;
     if (target_hs == 0ULL || target_hs > 2520000000ULL) return false;
 
-    /* Search HS divider (m0 in 1..4, m1 in 1..16) to place VCO inside [1260 MHz, 2520 MHz]. */
+    /*
+     * Prefer the BSP sunxi_displl_clk_set_rate low-VCO solution (lowest M with
+     * VCO >= 1260 MHz, e.g. 26 MHz * 49 = 1274 MHz for 70 MHz 4-lane RGB888)
+     * so Windows DISPLL reprogramming matches firmware and keeps ComboPHY/panel
+     * lock stable. Fall back to the general [1260, 2520] MHz search if exact
+     * HS/LS factoring is unavailable.
+     */
     const uint64_t kVcoMin = 1260000000ULL;
     const uint64_t kVcoMax = 2520000000ULL;
+
+    for (uint32_t m = 1u; m <= 64u; ++m) {
+        uint64_t vco_ideal = target_hs * (uint64_t)m;
+        if (vco_ideal < kVcoMin) continue;
+        if (vco_ideal > kVcoMax) break;
+
+        uint32_t n = (uint32_t)((vco_ideal + (ref_hz / 2u)) / (uint64_t)ref_hz);
+        if (n < 12u || n > 255u) break;
+        uint64_t vco = (uint64_t)ref_hz * (uint64_t)n;
+        if (vco < kVcoMin) {
+            ++n;
+            vco = (uint64_t)ref_hz * (uint64_t)n;
+        }
+        if (n > 255u || vco > kVcoMax) break;
+
+        /* Factor HS divider m = m0 * m1 (m0 in 1..4, m1 in 1..16). */
+        uint32_t m0 = 1u, m1 = m;
+        if (m1 > 16u) {
+            for (m0 = 2u; m0 <= 4u; ++m0) {
+                if ((m % m0) == 0u && (m / m0) <= 16u) {
+                    m1 = m / m0;
+                    break;
+                }
+            }
+        }
+        if (m0 > 4u || m1 > 16u || (m0 * m1) != m) break;
+
+        /* Factor LS divider m * lcd_div = m2 * m3 (m2 in 1..4, m3 in 1..16). */
+        uint32_t ls_div = m * lcd_div;
+        uint32_t m2 = 0u, m3 = 0u;
+        if ((ls_div % 3u) == 0u && (ls_div / 3u) <= 16u) {
+            m2 = 3u; m3 = ls_div / 3u;
+        } else if ((ls_div % 4u) == 0u && (ls_div / 4u) <= 16u) {
+            m2 = 4u; m3 = ls_div / 4u;
+        } else if ((ls_div % 2u) == 0u && (ls_div / 2u) <= 16u) {
+            m2 = 2u; m3 = ls_div / 2u;
+        } else if (ls_div <= 16u) {
+            m2 = 1u; m3 = ls_div;
+        }
+        if (m2 == 0u) break;
+
+        memset(out, 0, sizeof(*out));
+        out->n = n;
+        out->p = 0u;
+        out->m0 = m0 - 1u;
+        out->m1 = m1 - 1u;
+        out->m2 = m2 - 1u;
+        out->m3 = m3 - 1u;
+        out->vco_hz = (uint32_t)vco;
+        out->hs_hz = (uint32_t)(vco / (uint64_t)(m0 * m1));
+        out->ls_hz = (uint32_t)(vco / (uint64_t)(m2 * m3));
+        return true;
+    }
+
     uint64_t best_err = ~0ULL;
     DSI_DISPLL_CONFIG best;
     memset(&best, 0, sizeof(best));

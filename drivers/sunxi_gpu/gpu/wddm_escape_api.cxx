@@ -203,8 +203,11 @@ NTSTATUS SunxiGpuWddmShareEscape(Adapter *a, PVOID buf, ULONG bytes)
         /* pitch 1: the next present of this token is pipelined after GPU sequence user_ptr;
          * pitch 2: the same, and the GPU drew it into GPU-written target `height` itself;
          * pitch 3: flip-model producer published asynchronously with GPU sequence user_ptr;
-         * pitch 4: flip-model consumer queries latest producer PublishSeq into user_ptr. */
-        if (NT_SUCCESS(st) && g_SunxiZeroCopy) {
+         * pitch 4: flip-model consumer queries latest producer PublishSeq into user_ptr;
+         * pitch 5: only the reply bits, no change to the present state of the token, once GDI finished
+         * what it was asked to draw into the surface. */
+        if (NT_SUCCESS(st) && esc->pitch == 5u) ZcWaitGdi(esc->share_token, 250u);
+        if (NT_SUCCESS(st) && g_SunxiZeroCopy && esc->pitch != 5u) {
             if (esc->pitch == 3u && ScanoutIsActiveMpo(esc->share_token)) {
                 extraReply |= SUNXI_WDDM_SHARE_REPLY_MPO_SCANOUT;
             } else {
@@ -255,7 +258,8 @@ NTSTATUS SunxiGpuWddmShareEscape(Adapter *a, PVOID buf, ULONG bytes)
         st = STATUS_INVALID_PARAMETER;
     }
     esc->status = static_cast<sunxi_u32_t>(st);
-    esc->reserved = SUNXI_WDDM_SHARE_REPLY_BLT_FROM_STORE | ShareZcReply(esc->share_token) | extraReply;
+    esc->reserved = SUNXI_WDDM_SHARE_REPLY_BLT_FROM_STORE |
+                    ShareZcReply(esc->share_token, esc->op == SUNXI_WDDM_SHARE_ESC_QUERY && esc->pitch == 3u) | extraReply;
     /* QUERY runs at every present of an exported surface: keep it out of the log. */
     if (esc->op == SUNXI_WDDM_SHARE_ESC_QUERY) return STATUS_SUCCESS;
     {

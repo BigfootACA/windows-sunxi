@@ -75,6 +75,7 @@ typedef enum {
     SunxiGpuEscNodeStats          = 58, /* Read-only 6-node WDDM scheduling telemetry (#77: 3D/Compute/Copy/Dec/VP/Enc) */
     SunxiGpuEscSchedExtStats      = 59, /* Read-only WDDM 3.2 / HAGS / Native GPU Fence telemetry (#82) */
     SunxiGpuEscFwTrace            = 60, /* firmware trace read / log type, see FW_TRACE below; needs GpuDebugEscapes bit 0 */
+    SunxiGpuEscFenceMap           = 61, /* map read-only SUNXI_GPU_USER_FENCE_PAGE into caller process for 0-syscall fence polling */
 } SUNXI_GPU_ESC_OP;
 
 /*
@@ -155,6 +156,14 @@ typedef enum {
  * so geometry can overlap with prior work whose writes only fragment reads.
  */
 #define SUNXI_GPU_SUBMIT_FLAG_WAIT_ON_FRAG       (1u << 4)
+/*
+ * GEOM_FENCE (kernel drivers with SUNXI_GPU_DEV_CAP_GEOM_FENCE, 1.0.0.692+):
+ * for COMBINED_GEOM_FRAG, allocate a tracked checkpoint fence slot at
+ * (signal_fence - 1) for the geometry->fragment handoff UFO so callers can
+ * wait on geometry (TA) completion independently of fragment completion
+ * (e.g. dynamic vertex buffer reuse while fragment is still shading).
+ */
+#define SUNXI_GPU_SUBMIT_FLAG_GEOM_FENCE         (1u << 5)
 
 typedef struct {
     uint32_t magic;
@@ -1066,6 +1075,25 @@ typedef struct {
 #define SUNXI_GPU_DEV_CAP_VIDSCH          (1u << 16) /* WDDM native VidSch D3DKMTSubmitCommand -> SubmitCommandVirtual (#70) */
 #define SUNXI_GPU_DEV_CAP_MULTINODE_6     (1u << 17) /* 6 WDDM engine nodes (incl. Copy/TQ3D & Video Encode) + op 58 (#77) */
 #define SUNXI_GPU_DEV_CAP_WDDM32_HAGS_NF  (1u << 18) /* WDDM 3.2 + HAGS Hardware Queues + Native GPU Fence + op 59 (#82) */
+#define SUNXI_GPU_DEV_CAP_GEOM_FENCE      (1u << 19) /* COMBINED_GEOM_FRAG takes SUNXI_GPU_SUBMIT_FLAG_GEOM_FENCE */
+#define SUNXI_GPU_DEV_CAP_FENCE_PAGE      (1u << 20) /* SunxiGpuEscFenceMap (op 61): PAGE_READONLY user fence progress page */
+
+#define SUNXI_GPU_USER_FENCE_MAGIC        0x53584650u /* 'SXFP' */
+#define SUNXI_GPU_USER_FENCE_SLOTS        512u
+
+typedef struct {
+    uint32_t magic;                                    /* SUNXI_GPU_USER_FENCE_MAGIC */
+    uint32_t slot_count;                               /* SUNXI_GPU_USER_FENCE_SLOTS (power of two) */
+    uint64_t completed_seq;                            /* monotonic global CompletedFenceSeq */
+    uint64_t signaled_seq[SUNXI_GPU_USER_FENCE_SLOTS]; /* per-slot signaled seq (out-of-order, incl. geomFence) */
+} SUNXI_GPU_USER_FENCE_PAGE;
+
+typedef struct {
+    SUNXI_GPU_ESC_HEADER hdr;
+    uint64_t user_va;                                  /* out: PAGE_READONLY view of SUNXI_GPU_USER_FENCE_PAGE */
+    uint32_t map_bytes;                                /* out: mapped byte size */
+    uint32_t reserved;
+} SUNXI_GPU_ESC_FENCE_MAP;
 
 #define SUNXI_GPU_SUBMIT_FLAG_RAW_KMD_FENCE (1u << 31) /* UMD hint: bypass VidSch and return global KMD fence_seq */
 #define SUNXI_VIDSCH_FENCE_TAG              (1ULL << 62) /* Process-local WDDM monitored fence handle: bit62 | (node<<56) | val */

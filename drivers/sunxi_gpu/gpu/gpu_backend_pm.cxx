@@ -497,7 +497,7 @@ VOID SunxiGpuPmBindAndStart(
 VOID SunxiGpuPmStop(SUNXI_GPU_BACKEND *gpu)
 {
     if (!gpu) return;
-    InterlockedExchange(&gpu->PmPoFxRegistered, 0);
+    const bool registered = InterlockedExchange(&gpu->PmPoFxRegistered, 0) != 0;
     gpu->PmEnabled = false;
     KeSetEvent(&gpu->PmAwakeEvent, IO_NO_INCREMENT, FALSE);
     if (gpu->PmThread) {
@@ -507,13 +507,17 @@ VOID SunxiGpuPmStop(SUNXI_GPU_BACKEND *gpu)
         gpu->PmThread = nullptr;
     }
     /* Complete any straggling pending transition cleanly before teardown. */
-    if (InterlockedExchange(&gpu->PmTransitionPending, 0) != 0 && gpu->PmCompleteFState && gpu->PmDxgHandle) {
+    if (InterlockedExchange(&gpu->PmTransitionPending, 0) != 0 && registered && gpu->PmCompleteFState &&
+        gpu->PmDxgHandle) {
         gpu->PmCompleteFState(gpu->PmDxgHandle, 0u);
     }
-    /* Release any held PoFx active ref so dxgkrnl never hits 0x113 on hot-unload. */
-    if (InterlockedExchange(&gpu->PmPoFxActive, 0) != 0 && gpu->PmSetIdle && gpu->PmDxgHandle) {
-        gpu->PmSetIdle(gpu->PmDxgHandle, 0u);
-    }
+    /*
+     * Only forget a held PoFx active ref, never hand it back here: by
+     * DxgkDdiStopDevice dxgkrnl has stopped the adapter's power components,
+     * and DxgkCbSetPowerComponentIdle then bugchecks 0x113 (0x17), seen when
+     * the driver was updated while the desktop kept the GPU active.
+     */
+    InterlockedExchange(&gpu->PmPoFxActive, 0);
     gpu->PmDxgHandle = nullptr;
     gpu->PmSetActive = nullptr;
     gpu->PmSetIdle = nullptr;
@@ -529,7 +533,12 @@ VOID SunxiGpuPmSetPoFxRegistered(SUNXI_GPU_BACKEND *gpu, bool registered)
         InterlockedExchange(&gpu->PmPoFxRegistered, 1);
         SunxiGpuLog("SUNXI_GPU: PoFx device handle registered (Runtime PM active)\n");
     } else {
+        /* The active ref went with the registration: no idle call for it. */
+        KIRQL irql;
+        KeAcquireSpinLock(&gpu->PmLock, &irql);
         InterlockedExchange(&gpu->PmPoFxRegistered, 0);
+        InterlockedExchange(&gpu->PmPoFxActive, 0);
+        KeReleaseSpinLock(&gpu->PmLock, irql);
         KeSetEvent(&gpu->PmAwakeEvent, IO_NO_INCREMENT, FALSE);
     }
 }

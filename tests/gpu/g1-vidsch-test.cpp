@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 /*
- * #70 Hardware Verification: WDDM Native VidSch Submission Path
+ * #70 Hardware Verification: WDDM native VidSch and direct submission paths
  * (D3DKMTCreateContextVirtual + D3DKMTSubmitCommand -> WddmSubmitCommandVirtual
  *  -> VidSchWorkerThread -> PowerVR KCCB + TrackHold -> D3DDDI_MONITORED_FENCE).
  */
@@ -120,6 +120,66 @@ static void KmtClose(KmtCtx *k) {
 static bool QueryVidSchStats(const KmtCtx *k, SUNXI_GPU_ESC_VIDSCH_STATS *st) {
     memset(st, 0, sizeof(*st));
     return KmtDoEscape(k, SunxiGpuEscVidSchStats, st, sizeof(*st)) == 0;
+}
+
+/* Both submission paths allocate KMD fences. With no VidSch traffic, a
+ * completed_seq delta plus verified readback is evidence of direct submission,
+ * not a per-process or per-engine job count. FW_TRACE needs debug privileges. */
+struct SubmitSample {
+    SUNXI_GPU_ESC_VIDSCH_STATS vs;
+    SUNXI_GPU_ESC_FENCE_QUERY fence;
+    SUNXI_GPU_ESC_RESET_INFO reset;
+    bool valid;
+};
+
+static SubmitSample Sample(const KmtCtx *k) {
+    SubmitSample s = {};
+    s.valid = QueryVidSchStats(k, &s.vs) &&
+              KmtDoEscape(k, SunxiGpuEscFenceQuery, &s.fence, sizeof(s.fence)) == 0 &&
+              s.fence.signaled &&
+              KmtDoEscape(k, SunxiGpuEscResetQuery, &s.reset, sizeof(s.reset)) == 0 &&
+              !s.reset.device_lost;
+    return s;
+}
+
+struct SubmitDelta {
+    uint64_t sub[3], cmp[3], totalSub, totalCmp, fences, fails, drops, waitUs;
+    bool valid, direct;
+
+    // Never rescue partial or failed VidSch work with unrelated fence progress.
+    bool Passed(uint64_t submitted, uint64_t completed, uint64_t minimum) const {
+        if (!valid || fails || drops) return false;
+        return direct ? fences >= minimum : submitted >= minimum && completed >= minimum;
+    }
+
+    const char *Path() const {
+        if (!valid) return "invalid";
+        if (totalSub || totalCmp) return "VidSch";
+        return direct && fences ? "direct-inferred" : "no-submit";
+    }
+};
+
+static SubmitDelta Measure(const SubmitSample &a, const SubmitSample &b, bool allowDirect) {
+    SubmitDelta d = {};
+    if (!a.valid || !b.valid || b.fence.completed_seq < a.fence.completed_seq ||
+        b.reset.reset_count != a.reset.reset_count || b.reset.reset_failures != a.reset.reset_failures ||
+        b.reset.dropped_jobs != a.reset.dropped_jobs || b.vs.queue_full_drops < a.vs.queue_full_drops ||
+        b.vs.total_wait_us < a.vs.total_wait_us) return d;
+    for (int i = 0; i < 3; ++i) {
+        if (b.vs.submitted[i] < a.vs.submitted[i] || b.vs.completed[i] < a.vs.completed[i] ||
+            b.vs.failed[i] < a.vs.failed[i]) return d;
+        d.sub[i] = b.vs.submitted[i] - a.vs.submitted[i];
+        d.cmp[i] = b.vs.completed[i] - a.vs.completed[i];
+        d.totalSub += d.sub[i];
+        d.totalCmp += d.cmp[i];
+        d.fails += b.vs.failed[i] - a.vs.failed[i];
+    }
+    d.fences = b.fence.completed_seq - a.fence.completed_seq;
+    d.drops = b.vs.queue_full_drops - a.vs.queue_full_drops;
+    d.waitUs = b.vs.total_wait_us - a.vs.total_wait_us;
+    d.direct = allowDirect && !d.totalSub && !d.totalCmp;
+    d.valid = true;
+    return d;
 }
 
 static int g_pass = 0, g_fail = 0;
@@ -340,7 +400,7 @@ static bool RunD3D11Workload(int iters, bool runCompute, bool runCopy, int *outB
     return true;
 }
 
-/* Minimal Vulkan dynamic loader to verify Vulkan also submits through VidSch. */
+/* Minimal Vulkan dynamic loader for transfer and readback. */
 typedef uint32_t VkFlags;
 typedef uint32_t VkBool32;
 typedef uint64_t VkDeviceSize;
@@ -544,7 +604,7 @@ int main(int argc, char **argv) {
         SUNXI_GPU_ESC_DEV_QUERY dq = {};
         if (!KmtOpen(&kmt, &dq)) return 1;
         SUNXI_GPU_ESC_VIDSCH_STATS st = {};
-        QueryVidSchStats(&kmt, &st);
+        if (!QueryVidSchStats(&kmt, &st)) { KmtClose(&kmt); return 1; }
         printf("STATS worker=%u ctxs=%u sub=[%llu,%llu,%llu] cmp=[%llu,%llu,%llu] fail=[%llu,%llu,%llu] drops=%llu waitUs=%llu\n",
                st.worker_running, st.active_contexts,
                (unsigned long long)st.submitted[0], (unsigned long long)st.submitted[1], (unsigned long long)st.submitted[2],
@@ -569,7 +629,7 @@ int main(int argc, char **argv) {
         return (ok && b3 == 0 && bc == 0 && bcp == 0) ? 0 : 1;
     }
 
-    printf("=== Sunxi WDDM Native VidSch Test (#70) [%s] ===\n", sizeof(void *) == 8 ? "ARM64" : "x86-WOW64");
+    printf("=== Sunxi WDDM VidSch / Direct Submit Test (#70) [%s] ===\n", sizeof(void *) == 8 ? "ARM64" : "x86-WOW64");
     KmtCtx kmt = {};
     SUNXI_GPU_ESC_DEV_QUERY dq = {};
     if (!KmtOpen(&kmt, &dq)) {
@@ -585,69 +645,52 @@ int main(int argc, char **argv) {
              dq.hdr.reserved, hasCap ? 1 : 0, q0 ? 1 : 0, s0.worker_running, s0.active_contexts);
     Report("VS0_DevQueryCap_And_StatsEscape", hasCap && q0, msg);
 
-    /* VS1: D3D11 3D render via VidSch */
-    SUNXI_GPU_ESC_VIDSCH_STATS sBefore = {}, sAfter = {};
-    QueryVidSchStats(&kmt, &sBefore);
+    // --require-vidsch keeps the original scheduler-only acceptance criteria.
+    const bool allowDirect = !(argc > 1 && strcmp(argv[1], "--require-vidsch") == 0) &&
+                             (dq.hdr.reserved & SUNXI_GPU_DEV_CAP_SUBMIT_COMPLETED);
+    auto finish = [&](const SubmitSample &before, const char *name, bool pixelsOk,
+                      int node, uint64_t minimum, const char *detail) {
+        const SubmitSample after = Sample(&kmt);
+        const SubmitDelta d = Measure(before, after, allowDirect);
+        const uint64_t sub = node < 0 ? d.totalSub : d.sub[node];
+        const uint64_t cmp = node < 0 ? d.totalCmp : d.cmp[node];
+        const bool ok = pixelsOk && d.Passed(sub, cmp, minimum) &&
+                        (d.direct || after.vs.worker_running == 1);
+        char line[512];
+        snprintf(line, sizeof(line),
+                 "%s path=%s worker=%u dSub=%llu dCmp=%llu dFail=%llu drops=%llu "
+                 "dFence=%llu nCmp=(%llu,%llu,%llu) avgWaitUs=%llu",
+                 detail, d.Path(), after.vs.worker_running, (unsigned long long)sub,
+                 (unsigned long long)cmp, (unsigned long long)d.fails, (unsigned long long)d.drops,
+                 (unsigned long long)d.fences, (unsigned long long)d.cmp[0], (unsigned long long)d.cmp[1],
+                 (unsigned long long)d.cmp[2], d.totalCmp ? (unsigned long long)(d.waitUs / d.totalCmp) : 0ULL);
+        Report(name, ok, line);
+    };
+
+    SubmitSample before = Sample(&kmt);
     int b3 = 0, bc = 0, bcp = 0;
     bool d1 = RunD3D11Workload(8, false, false, &b3, &bc, &bcp);
-    QueryVidSchStats(&kmt, &sAfter);
-    uint64_t dSub0 = sAfter.submitted[0] - sBefore.submitted[0];
-    uint64_t dCmp0 = sAfter.completed[0] - sBefore.completed[0];
-    uint64_t dFail0 = sAfter.failed[0] - sBefore.failed[0];
-    snprintf(msg, sizeof(msg), "bad3d=%d worker=%u dSub0=%llu dCmp0=%llu dFail0=%llu drops=%llu",
-             b3, sAfter.worker_running, (unsigned long long)dSub0, (unsigned long long)dCmp0,
-             (unsigned long long)dFail0, (unsigned long long)(sAfter.queue_full_drops - sBefore.queue_full_drops));
-    Report("VS1_D3D11_3D_Render_Via_VidSch",
-           d1 && b3 == 0 && sAfter.worker_running == 1 && dSub0 >= 8 && dCmp0 >= 8 && dFail0 == 0, msg);
+    snprintf(msg, sizeof(msg), "bad3d=%d", b3);
+    finish(before, "VS1_D3D11_3D_Render", d1 && b3 == 0, 0, 8, msg);
 
-    /* VS2: D3D11 Compute CDM via VidSch (Node 1) */
-    QueryVidSchStats(&kmt, &sBefore);
+    before = Sample(&kmt);
     bool d2 = RunD3D11Workload(1, true, false, &b3, &bc, &bcp);
-    QueryVidSchStats(&kmt, &sAfter);
-    uint64_t dSub1 = sAfter.submitted[1] - sBefore.submitted[1];
-    uint64_t dCmp1 = sAfter.completed[1] - sBefore.completed[1];
-    uint64_t dFail1 = sAfter.failed[1] - sBefore.failed[1];
-    snprintf(msg, sizeof(msg), "badCs=%d dSub1=%llu dCmp1=%llu dFail1=%llu",
-             bc, (unsigned long long)dSub1, (unsigned long long)dCmp1, (unsigned long long)dFail1);
-    Report("VS2_D3D11_Compute_CDM_Via_VidSch",
-           d2 && bc == 0 && dSub1 >= 4 && dCmp1 >= 4 && dFail1 == 0, msg);
+    snprintf(msg, sizeof(msg), "bad3d=%d badCs=%d", b3, bc);
+    finish(before, "VS2_D3D11_Compute_CDM", d2 && b3 == 0 && bc == 0, 1, 4, msg);
 
-    /* VS3: D3D11 Buffer Copy/Transfer via VidSch */
-    QueryVidSchStats(&kmt, &sBefore);
+    before = Sample(&kmt);
     bool d3 = RunD3D11Workload(1, false, true, &b3, &bc, &bcp);
-    QueryVidSchStats(&kmt, &sAfter);
-    uint64_t dSubAll = (sAfter.submitted[0] + sAfter.submitted[1] + sAfter.submitted[2]) -
-                       (sBefore.submitted[0] + sBefore.submitted[1] + sBefore.submitted[2]);
-    uint64_t dCmpAll = (sAfter.completed[0] + sAfter.completed[1] + sAfter.completed[2]) -
-                       (sBefore.completed[0] + sBefore.completed[1] + sBefore.completed[2]);
-    uint64_t dFailAll = (sAfter.failed[0] + sAfter.failed[1] + sAfter.failed[2]) -
-                        (sBefore.failed[0] + sBefore.failed[1] + sBefore.failed[2]);
-    snprintf(msg, sizeof(msg), "badCopy=%d dSub=%llu dCmp=%llu dFail=%llu (n0=%llu n1=%llu n2=%llu)",
-             bcp, (unsigned long long)dSubAll, (unsigned long long)dCmpAll, (unsigned long long)dFailAll,
-             (unsigned long long)(sAfter.completed[0] - sBefore.completed[0]),
-             (unsigned long long)(sAfter.completed[1] - sBefore.completed[1]),
-             (unsigned long long)(sAfter.completed[2] - sBefore.completed[2]));
-    Report("VS3_D3D11_Copy_Transfer_Via_VidSch",
-           d3 && bcp == 0 && dSubAll >= 1 && dCmpAll >= 1 && dFailAll == 0, msg);
+    snprintf(msg, sizeof(msg), "bad3d=%d badCopy=%d", b3, bcp);
+    finish(before, "VS3_D3D11_Copy_Transfer", d3 && b3 == 0 && bcp == 0, -1, 1, msg);
 
-    /* VS4: Vulkan transfer via VidSch */
-    QueryVidSchStats(&kmt, &sBefore);
+    before = Sample(&kmt);
     int vkBad = 256;
     bool vkOk = RunVulkanTransferTest(&vkBad);
-    QueryVidSchStats(&kmt, &sAfter);
-    uint64_t dVkSub = (sAfter.submitted[0] + sAfter.submitted[1] + sAfter.submitted[2]) -
-                      (sBefore.submitted[0] + sBefore.submitted[1] + sBefore.submitted[2]);
-    uint64_t dVkCmp = (sAfter.completed[0] + sAfter.completed[1] + sAfter.completed[2]) -
-                      (sBefore.completed[0] + sBefore.completed[1] + sBefore.completed[2]);
-    uint64_t dVkFail = (sAfter.failed[0] + sAfter.failed[1] + sAfter.failed[2]) -
-                       (sBefore.failed[0] + sBefore.failed[1] + sBefore.failed[2]);
-    snprintf(msg, sizeof(msg), "vkOk=%d bad=%d dSub=%llu dCmp=%llu dFail=%llu",
-             vkOk ? 1 : 0, vkBad, (unsigned long long)dVkSub, (unsigned long long)dVkCmp, (unsigned long long)dVkFail);
-    Report("VS4_Vulkan_Transfer_Via_VidSch",
-           vkOk && vkBad == 0 && dVkSub >= 1 && dVkCmp >= 1 && dVkFail == 0, msg);
+    snprintf(msg, sizeof(msg), "vkOk=%d bad=%d", vkOk ? 1 : 0, vkBad);
+    finish(before, "VS4_Vulkan_Transfer", vkOk && vkBad == 0, -1, 1, msg);
 
-    /* VS5: Multi-process concurrent VidSch submission */
-    QueryVidSchStats(&kmt, &sBefore);
+    /* VS5: Multi-process concurrent submission */
+    before = Sample(&kmt);
     char exePath[MAX_PATH] = {};
     GetModuleFileNameA(nullptr, exePath, MAX_PATH);
     char cmdLine[MAX_PATH + 32];
@@ -673,22 +716,11 @@ int main(int argc, char **argv) {
             CloseHandle(pi[i].hProcess);
         }
     }
-    QueryVidSchStats(&kmt, &sAfter);
-    uint64_t dMpSub = (sAfter.submitted[0] + sAfter.submitted[1] + sAfter.submitted[2]) -
-                      (sBefore.submitted[0] + sBefore.submitted[1] + sBefore.submitted[2]);
-    uint64_t dMpCmp = (sAfter.completed[0] + sAfter.completed[1] + sAfter.completed[2]) -
-                      (sBefore.completed[0] + sBefore.completed[1] + sBefore.completed[2]);
-    uint64_t dMpFail = (sAfter.failed[0] + sAfter.failed[1] + sAfter.failed[2]) -
-                       (sBefore.failed[0] + sBefore.failed[1] + sBefore.failed[2]);
-    uint64_t dMpDrops = sAfter.queue_full_drops - sBefore.queue_full_drops;
-    snprintf(msg, sizeof(msg), "spawn=%d ec=[%lu,%lu] pBad=(%d,%d,%d) dSub=%llu dCmp=%llu dFail=%llu drops=%llu avgWaitUs=%llu",
-             spawned ? 1 : 0, (unsigned long)ec[0], (unsigned long)ec[1], b3, bc, bcp,
-             (unsigned long long)dMpSub, (unsigned long long)dMpCmp, (unsigned long long)dMpFail,
-             (unsigned long long)dMpDrops,
-             dMpCmp ? (unsigned long long)((sAfter.total_wait_us - sBefore.total_wait_us) / dMpCmp) : 0ULL);
-    Report("VS5_MultiProcess_Concurrent_VidSch",
-           spawned && ec[0] == 0 && ec[1] == 0 && parentOk && b3 == 0 && bc == 0 && bcp == 0 &&
-           dMpSub >= 36 && dMpCmp >= 36 && dMpFail == 0 && dMpDrops == 0, msg);
+    snprintf(msg, sizeof(msg), "spawn=%d ec=[%lu,%lu] pBad=(%d,%d,%d)",
+             spawned ? 1 : 0, (unsigned long)ec[0], (unsigned long)ec[1], b3, bc, bcp);
+    finish(before, "VS5_MultiProcess_Concurrent",
+           spawned && ec[0] == 0 && ec[1] == 0 && parentOk && b3 == 0 && bc == 0 && bcp == 0,
+           -1, 36, msg);
 
     KmtClose(&kmt);
     printf("SUMMARY: %d/%d PASS, %d FAIL\n", g_pass, g_pass + g_fail, g_fail);

@@ -844,6 +844,7 @@ extern "C" NTSTATUS DriverEntry(PDRIVER_OBJECT object, PUNICODE_STRING path)
         g_SunxiGpuFwApmLatencyMs = ReadServiceDword(path, L"FwApmLatencyMs", 0u);
         g_SunxiGpuFwCachePolicy = ReadServiceDword(path, L"FwCachePolicy", 1u);
         g_SunxiGpuFwCtxSwitch = ReadServiceDword(path, L"FwCtxSwitch", 1u);
+        g_SunxiGpuWaitBoost = ReadServiceDword(path, L"WaitBoost", 1u);
         g_SunxiGpuFwHcsDeadlineMs = ReadServiceDword(path, L"FwHcsDeadlineMs", 0u);
         g_SunxiGpuRuntimePm = ReadServiceDword(path, L"GpuRuntimePm", 1u);
         {
@@ -890,7 +891,7 @@ extern "C" NTSTATUS DriverEntry(PDRIVER_OBJECT object, PUNICODE_STRING path)
     g_SunxiWddmInterface24 = ReadServiceDword(path, L"WddmInterface24", 0u) != 0u ? 1u : 0u;
     /* WddmGpuMmu: DX12 Phase 0 GpuMmu (0=physical, 1=WDDM 2.0+GpuMmu, 2=WDDM 2.1+GpuMmu). */
     g_SunxiWddmGpuMmu = ReadServiceDword(path, L"WddmGpuMmu", 0u);
-    /* WddmMpo: WDDM 2.1 Multi-Plane Overlay on DE352 (default 1 when WddmGpuMmu >= 2). */
+    /* WddmMpo: Multi-Plane Overlay on DE352 (needs WddmGpuMmu >= 2). 0 = off, 1 = video, OpenGL and Vulkan windows (default), 2 = every window. */
     g_SunxiWddmMpo = ReadServiceDword(path, L"WddmMpo", 1u);
     /* WddmTargetVersion: target WDDM version (0x2200..0x3200, default 0x3200 = WDDM 3.2). */
     g_SunxiWddmTargetVersion = ReadServiceDword(path, L"WddmTargetVersion", 0x3200u);

@@ -25,6 +25,8 @@ typedef struct {
     struct { void (*InterfaceDereference)(void *); void *Context; } Header;
 } SUNXI_IOMMU_INTERFACE;
 #define FALSE 0
+#define TRUE 1
+#define RTL_NUMBER_OF(x) ((ULONG)(sizeof(x)/sizeof((x)[0])))
 typedef unsigned ULONG;
 typedef void *PFILE_OBJECT;
 #define VOID void
@@ -36,6 +38,8 @@ typedef void *PFILE_OBJECT;
 #define ENC_TEST_MAX_W 1920u
 #define ENC_TEST_MAX_H 1088u
 #define SUNXI_VE_ENC_MAX_BITSTREAM (8u << 20)
+#define SUNXI_VE_ENC_GOP_MAX_WIDTH 3840u
+#define SUNXI_VE_ENC_GOP_MAX_HEIGHT 2160u
 #define SUNXI_VE_ENC_QUEUE_TAIL (4u << 20)
 #define TraceLoggingWrite(...) (++fallbacks)
 #define RtlZeroMemory(ptr,len) memset(ptr,0,len)
@@ -50,7 +54,8 @@ typedef struct {
     void *ReferenceFile;
     PFILE_OBJECT IommuFile;
     SUNXI_IOMMU_INTERFACE Iommu;
-    BOOLEAN ScatterStopped;
+    BOOLEAN ScatterStopped, Running, Quarantined;
+    int MapLock;
 } VE_ENC_DEVICE;
 static int bad[2], error, live[2], calls[2], fallbacks, closed;
 static void EncFreeOne(VE_ENC_DEVICE *d, ENC_BUF *b) {
@@ -79,6 +84,25 @@ static NTSTATUS EncStopTranslation(VE_ENC_DEVICE *d) {
     assert(d->IommuFile); return 0;
 }
 #define ObDereferenceObject(f) (++closed)
+/* What happens to the device while its lock is released. */
+enum { Quiet, Mapped, Translated, Running, Quarantined };
+static int meanwhile, provider, dereferenced;
+static void Dereference(void *context) { assert(context == &provider); ++dereferenced; }
+#define WdfWaitLockAcquire(lock,timeout) ((lock) = 1)
+#define WdfWaitLockRelease(lock) (assert(lock), (lock) = 0)
+static VE_ENC_DEVICE *opening;
+static NTSTATUS VeOpenIommu(SUNXI_IOMMU_INTERFACE *iface, PFILE_OBJECT *owner) {
+    assert(!opening->MapLock);
+    if (!provider) return STATUS_DEVICE_NOT_READY;
+    iface->Header.InterfaceDereference = Dereference;
+    iface->Header.Context = &provider;
+    *owner = &provider;
+    if (meanwhile == Mapped) opening->Mapping.Process = opening;
+    if (meanwhile == Translated) opening->IommuFile = opening;
+    if (meanwhile == Running) opening->Running = 1;
+    if (meanwhile == Quarantined) opening->Quarantined = 1;
+    return STATUS_SUCCESS;
+}
 """
 main = r"""
 static int cases, jpeg;
@@ -90,6 +114,8 @@ static void Attempt(int mode, int output, int slot, int retrySlot, int available
     calls[0] = calls[1] = fallbacks = closed = 0;
     int expected = (jpeg ? 4 : 9) - 2*output;
     int result = EncPrepareSlots(&d,3840,2160,2,output,jpeg,mode,&iface,&owner);
+    /* A video pool that may still move takes the reference pictures at once. */
+    int references = mode == EncFallback && available && !jpeg ? 3 : 0;
     int fallback = mode == EncFallback && slot >= 0 && available && error == STATUS_INSUFFICIENT_RESOURCES;
     int scatter = mode == EncScatter || mode == EncMapOnly || fallback;
     assert(fallbacks == fallback);
@@ -104,7 +130,7 @@ static void Attempt(int mode, int output, int slot, int retrySlot, int available
         assert(live[0] == expected);
     } else {
         assert(!result && !!d.IommuFile == scatter);
-        assert(live[scatter] == expected);
+        assert(live[scatter] == expected + (scatter ? 0 : references));
         assert(d.ScatterStopped == (mode == EncMapOnly));
         assert(!output || (!d.Bufs[EncSrc].Va && !d.Bufs[EncSrcAlt].Va));
         assert(d.Bufs[EncBs].Bytes == d.Bufs[EncBsAlt].Bytes);
@@ -113,6 +139,33 @@ static void Attempt(int mode, int output, int slot, int retrySlot, int available
     EncFreeBuffers(&d);
     assert(!live[0] && !live[1] && closed == scatter);
     ++cases;
+}
+/* A pool of copied pictures moves behind the IOMMU, and goes when nobody needs it. */
+static void Copied(int event) {
+    VE_ENC_DEVICE d = {.MapLock = 1};
+    opening = &d; meanwhile = event; provider = 1;
+    bad[0] = bad[1] = -1; closed = dereferenced = fallbacks = 0;
+    assert(!EncAllocateSlots(&d,3840,2160,2,0,0) && live[0] == 9);
+    if (event != Quiet) {
+        assert(!EncOpenScatter(&d) && d.MapLock);
+        assert(live[0] == 9 && closed == 1 && dereferenced == 1 && !fallbacks);
+        d.IommuFile = NULL;
+        EncFreeBuffers(&d);
+        return;
+    }
+    provider = 0;
+    assert(!EncOpenScatter(&d) && d.MapLock && live[0] == 9 && !closed);
+    provider = 1;
+    assert(EncOpenScatter(&d) && d.MapLock && !live[0] && d.IommuFile == &provider && fallbacks == 1);
+    assert(!EncOpenScatter(&d) && !closed);
+    assert(!EncAllocateSlots(&d,3840,2160,2,0,0) && live[1] == 9);
+    d.Mapping.Process = &d; EncCloseCopied(&d); d.Mapping.Process = NULL;
+    d.ReferenceFile = &d; EncCloseCopied(&d); d.ReferenceFile = NULL;
+    d.Running = 1; EncCloseCopied(&d); d.Running = 0;
+    d.Quarantined = 1; EncCloseCopied(&d); d.Quarantined = 0;
+    assert(live[1] == 9 && !closed);
+    EncCloseCopied(&d);
+    assert(!live[1] && !d.IommuFile && closed == 1 && dereferenced == 1);
 }
 int main(void) {
     int slots[] = {EncSrc, EncRec, EncSide, EncLine0, EncLine1, EncBs, EncRecUv, EncSrcAlt, EncBsAlt};
@@ -132,6 +185,14 @@ int main(void) {
             Attempt(EncFallback,output,EncBsAlt,s,1,-1);
         }
     }
+    int references[] = {EncRef, EncRefSide, EncAvcMvInfo};
+    jpeg = 0;
+    for (int output=0;output<=1;output++) {
+        for (unsigned i=0;i<RTL_NUMBER_OF(references);i++) Attempt(EncFallback,output,references[i],-1,1,-1);
+        Attempt(EncFallback,output,EncRef,EncBsAlt,1,-1);
+        Attempt(EncFallback,output,EncRef,-1,1,-2);
+    }
+    for (int event=Quiet;event<=Quarantined;event++) Copied(event);
     VE_ENC_DEVICE d={0};
     bad[0]=-1;
     for (int i=0;i<20;++i) {
@@ -161,7 +222,7 @@ int main(void) {
         EncFreeBuffers(&d);
         assert(!live[0] && !live[1]);
     }
-    printf("PASS %d cases, 20 JPEG/video switches, queue allocation and rollback\n",cases);
+    printf("PASS %d cases, copied pictures, 20 JPEG/video switches, queue allocation and rollback\n",cases);
 }
 """
 code = "".join([

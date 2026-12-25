@@ -37,9 +37,13 @@ case "$arch" in
         bash tools/ci/build-video-mft.sh arm64
         echo "::endgroup::"
 
-        cp out/umd-arm64/{sunxi_gpu_umd.dll,sunxi_gpu_wgl.dll,vulkan_powervr_mesa.dll,powervr_icd.aarch64.json,sunxi_gpu_opencl.dll} \
-            out/video-mft-arm64/sunxi_video_mft.dll \
-            "$out_stage/umd/"
+        # The released 64-bit libraries also serve emulated x64 processes.
+        # This includes D3D12, which replaces the ARM64-only one of the WDK job.
+        echo "::group::Build ARM64X UMDs (ARM64 + x64 processes)"
+        bash tools/mesa-g1-arm64x.sh
+        echo "::endgroup::"
+
+        cp out/umd-arm64/powervr_icd.aarch64.json out/umd-arm64x/*.dll "$out_stage/umd/"
         ;;
     x86)
         echo "::group::Build WOW64 x86 Mesa UMDs"

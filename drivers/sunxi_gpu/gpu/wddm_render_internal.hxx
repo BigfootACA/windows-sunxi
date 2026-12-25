@@ -5,6 +5,7 @@
 #include "wddm_render_ddi.hxx"
 #include "sunxi_wddm_alloc_priv.h"
 #include "pvr_mmu.h"
+#include "wddm_pte_track.hxx"
 #include "gpu_log.hxx"
 #include "gpu_thermal.hxx"
 
@@ -75,6 +76,7 @@ struct WddmDevice {
     HANDLE DxgkDevice;
     WddmProcess *Process;
     ULONG Flags;
+    bool Gdi;   /* has a GDI context: the kernel's own device for GDI hardware acceleration */
 };
 
 struct WddmContext {
@@ -173,6 +175,7 @@ struct WddmAllocation {
     /* GpuMmu (WDDM 2.x) leaf-PTE captured backing pages for standard/redirection
      * surfaces when dxgmms2 uses UPDATE_PAGE_TABLE instead of MAP_APERTURE_SEGMENT. */
     PPFN_NUMBER PtePfns;
+    PteTrack PtePass;   /* which mapping's updates PtePfns comes from (std allocations) */
     ULONG PteTotalPages;
     ULONG PteValidPages;
     PMDL PteMdl;
@@ -466,7 +469,8 @@ NTSTATUS ShareWrite(SUNXI_WDDM_SHARE_ESC *esc);
 NTSTATUS ShareRead(SUNXI_WDDM_SHARE_ESC *esc);
 VOID ShareSetZcBlt(UINT64 token, bool ok);
 VOID ShareNoteStoreReadLocked(UINT64 token);
-sunxi_u32_t ShareZcReply(UINT64 token);
+VOID ShareNoteGdiOpen(UINT64 token);
+sunxi_u32_t ShareZcReply(UINT64 token, bool present);
 bool IsRgbaOrder(D3DDDIFORMAT f);
 WddmAllocation *AsValidWddmAlloc(void *ptr);
 bool ApertureScanoutPhys(const WddmAllocation *alloc, SIZE_T bytes, ULONGLONG *outPhys);
@@ -533,12 +537,22 @@ SIZE_T ZeroCopyPresentBlt(Adapter *a, const WddmAllocation *src, const WddmAlloc
                           ULONGLONG pinnedSrcPhys = 0u, ULONGLONG pinnedSrcBytes = 0u);
 ZcAsync *ZcAsyncFind(UINT64 token, bool create);
 bool ZcQueuePresent(Adapter *a, WddmAllocation *src, WddmAllocation *dst, const DXGKARG_PRESENT *p, ULONG *outJob);
-bool ZcQueueGdi(Adapter *a, GdiBatch *b, ULONG *outJob);
+/* The bit of a surface in the set a GDI batch writes (two surfaces may share one: a needless wait). */
+constexpr UINT64 GdiTokenBit(UINT64 token) { return token ? 1ULL << ((token * 0x9E3779B97F4A7C15ULL) >> 58) : 0ULL; }
+bool ZcQueueGdi(Adapter *a, GdiBatch *b, UINT64 dstBits, ULONG *outJob);
+VOID ZcWaitGdi(UINT64 token, ULONG timeoutMs);
 bool ZcSubmit(ULONG job, ULONG node, ULONG fence, ULONG prevFence,
               VOID *hwqFenceCpuVa = nullptr, UINT64 hwqFenceId = 0ULL);
 VOID ZcDropNode(ULONG node);
 VOID ZcDropJob(ULONG job);
 VOID ZcWaitCopies(UINT64 token, ULONG timeoutMs);
+/* The pages behind a DXGKRNL surface: the aperture segment's MDL, or under GpuMmu (no aperture
+ * mapping is made there) the one built from its leaf page table entries. */
+static inline PMDL ZcDstMdl(const WddmAllocation *d, SIZE_T *off)
+{
+    *off = d->ApertureMdl ? d->ApertureMdlOffsetBytes : 0u;
+    return d->ApertureMdl ? d->ApertureMdl : d->PteMdl;
+}
 VOID ZcDropGpuDst(Adapter *a, WddmAllocation *alloc, bool destroyed);
 VOID ZcRetargetGpuDst(Adapter *a, WddmAllocation *alloc, bool unmap);
 NTSTATUS ZcGpuDstEscape(Adapter *a, SUNXI_WDDM_SHARE_ESC *esc, bool gdi);
@@ -554,6 +568,7 @@ SIZE_T PatchPresentBlt(Adapter *a, const DXGKARG_PATCH *p, const PresentBltCmd *
 VOID GdiRunBatch(Adapter *a, GdiBatch *b);
 VOID GdiFreeBatch(GdiBatch *b);
 NTSTATUS APIENTRY WddmRenderKm(HANDLE hContext, DXGKARG_RENDER *p);
+NTSTATUS APIENTRY WddmRenderGdi(HANDLE hContext, DXGKARG_RENDERGDI *p);
 NTSTATUS APIENTRY WddmPatch(HANDLE hAdapter, const DXGKARG_PATCH *p);
 NTSTATUS APIENTRY WddmRender(HANDLE hContext, DXGKARG_RENDER *p);
 NTSTATUS APIENTRY WddmPresent(HANDLE hContext, DXGKARG_PRESENT *p);
