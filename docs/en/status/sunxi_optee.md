@@ -26,3 +26,4 @@ Legend: ✅ Board-verified · 🟡 Build-only / Partial · 🚧 In progress · �
 ## Known Limitations & Notes
 
 - Requires OP-TEE BL32 and matching TAs in firmware; CM-A7 default firmware currently lacks BL32.
+- The processor that runs a TPM command is held until the command ends: `tpm.sys` cannot resume an interrupted call, so the secure world keeps normal interrupts masked. Measured on the A7Z: up to about 1.6 s while creating an RSA-2048 key in the TPM and about 0.5 s for ECDSA P-256; signing takes 30–123 ms on average. Creating, signing, verifying and deleting keys all work.
