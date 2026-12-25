@@ -5,7 +5,7 @@ Class=USB
 ClassGuid={36fc9e60-c465-11cf-8056-444553540000}
 Provider=%Provider%
 CatalogFile=sunxi_ehci.cat
-DriverVer=12/14/2026,1.0.0.0
+DriverVer=12/26/2026,1.0.0.9
 PnpLockdown=1
 
 [DestinationDirs]

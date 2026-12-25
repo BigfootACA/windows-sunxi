@@ -33,6 +33,15 @@ static void OhciDelayUs(void *ctx, uint32_t us)
     KeStallExecutionProcessor(us);
 }
 
+void OhciDmaBarrier(void)
+{
+#if defined(_M_ARM64)
+    __dsb(_ARM64_BARRIER_SY);
+#else
+    KeMemoryBarrier();
+#endif
+}
+
 static OHCI_HW_IO MakeOhciIo(OHCI_CONTROLLER *c)
 {
     OHCI_HW_IO io = { c, OhciMmioRead32, OhciMmioWrite32, OhciDelayUs };
@@ -320,7 +329,11 @@ static NTSTATUS OhciGetFrameNumber(_In_ UCXCONTROLLER UcxController, _Out_ PULON
 {
     OHCI_CONTROLLER *c = OhciCtrlRef(UcxController)->Ctrl;
     if (!FrameNumber) return STATUS_INVALID_PARAMETER;
-    *FrameNumber = c->DmaVa ? c->DmaVa->Hcca.FrameNumber : (OhciMmioRead32(c, OHCI_REG_FMNUMBER) & 0xFFFFu);
+    /* Drivers compute the StartFrame of an isochronous transfer from it. */
+    KIRQL irql;
+    KeAcquireSpinLock(&c->Lock, &irql);
+    *FrameNumber = OhciFrameLocked(c);
+    KeReleaseSpinLock(&c->Lock, irql);
     return STATUS_SUCCESS;
 }
 
@@ -398,8 +411,9 @@ static NTSTATUS OhciD0Exit(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STATE Ta
     KeAcquireSpinLock(&c->Lock, &oldIrql);
     rhReq = c->PendingRhIrp;
     c->PendingRhIrp = NULL;
+    /* STATUS_CANCELLED: OhciRhCancel owns it. Under the lock, see OhciDpc. */
+    if (rhReq && WdfRequestUnmarkCancelable(rhReq) == STATUS_CANCELLED) rhReq = NULL;
     KeReleaseSpinLock(&c->Lock, oldIrql);
-    if (rhReq && WdfRequestUnmarkCancelable(rhReq) == STATUS_CANCELLED) rhReq = NULL;   /* OhciRhCancel owns it */
     if (rhReq) {
         WdfRequestComplete(rhReq, STATUS_CANCELLED);
     }
@@ -417,6 +431,7 @@ static NTSTATUS OhciRelease(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST Translated)
         MmUnmapIoSpace(c->Regs, c->RegBytes);
         c->Regs = NULL;
     }
+    OhciFreeIsoBufs(c);
     if (c->DmaCommonBuf) { WdfObjectDelete(c->DmaCommonBuf); c->DmaCommonBuf = NULL; }
     if (c->DmaEnabler)   { WdfObjectDelete(c->DmaEnabler);   c->DmaEnabler = NULL; }
     c->DmaVa = NULL;
@@ -450,6 +465,8 @@ static NTSTATUS OhciDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT Dev
     RtlZeroMemory(c, sizeof(*c));
     c->Device = device;
     KeInitializeSpinLock(&c->Lock);
+    InitializeListHead(&c->IsoList);
+    InitializeListHead(&c->FreeIsoBufs);
 
     WDF_INTERRUPT_CONFIG icfg;
     WDF_INTERRUPT_CONFIG_INIT(&icfg, OhciIsr, OhciDpc);

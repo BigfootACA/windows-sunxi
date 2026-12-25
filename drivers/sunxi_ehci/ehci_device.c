@@ -167,6 +167,7 @@ static VOID EhciEpAbort(_In_ UCXCONTROLLER C, _In_ UCXENDPOINT Ep)
 {
     UNREFERENCED_PARAMETER(C);
     EhciCancelActive(EhciEp(Ep));
+    EhciBulkRestart(EhciEp(Ep), FALSE);
     UcxEndpointAbortComplete(Ep);
 }
 
@@ -177,7 +178,7 @@ static VOID EhciEpReset(_In_ UCXCONTROLLER C, _In_ UCXENDPOINT Ep, _In_ WDFREQUE
     EHCI_EP_CTX *ep = EhciEp(Ep);
     KIRQL irql;
     KeAcquireSpinLock(&c->Lock, &irql);
-    if (ep->Qh && !ep->Xfer.Active) EhciIdleOverlayLocked(ep, TRUE);
+    if (!ep->Queued && ep->Qh && !ep->Xfer.Active) EhciIdleOverlayLocked(ep, TRUE);
     KeReleaseSpinLock(&c->Lock, irql);
     WdfRequestComplete(Req, STATUS_SUCCESS);
 }
@@ -265,13 +266,30 @@ static EHCI_EPBUF *EhciGetEpBuf(EHCI_CONTROLLER *c, ULONG bounceBytes)
 
 static NTSTATUS EhciCreateEndpoint(
     UCXCONTROLLER ucxCtrl, UCXUSBDEVICE usbDev, PUCXENDPOINT_INIT epInit, UCHAR epAddr, UCHAR type,
-    UCHAR interval, USHORT maxPacket, UCHAR mult, BOOLEAN isDefault)
+    UCHAR interval, USHORT maxPacket, UCHAR mult, const EHCI_ISO_DESC *iso, BOOLEAN isDefault)
 {
     EHCI_CONTROLLER *c = EhciCtrlRef(ucxCtrl)->Ctrl;
     ULONG bounce = type == USB_ENDPOINT_TYPE_BULK ? EHCI_BOUNCE_BULK :
                    type == USB_ENDPOINT_TYPE_INTERRUPT || type == USB_ENDPOINT_TYPE_ISOCHRONOUS ? EHCI_BOUNCE_INTERRUPT :
                    EHCI_BOUNCE_CONTROL;
-    EHCI_EPBUF *buf = EhciGetEpBuf(c, bounce);
+    BOOLEAN isIn = (epAddr & 0x80u) != 0u;
+    BOOLEAN queued = type == USB_ENDPOINT_TYPE_BULK && c->BulkQueue;
+    ULONG slotBytes = isIn ? EHCI_SLOT_IN : EHCI_SLOT_OUT;
+    ULONG slots = isIn ? EHCI_RING_IN : EHCI_RING_OUT;
+    EHCI_EPBUF *buf = NULL;
+    if (iso) {
+        buf = EhciGetEpBuf(c, EHCI_EP_ISO_DATA_OFF - EHCI_EP_BOUNCE_OFF + EHCI_ISO_FRAMES * EhciIsoSlotBytes(iso));
+        if (!buf) {
+            /* As without isochronous support, see EhciEndpointAdd. */
+            iso = NULL;
+            EhciLog("SUNXI_EHCI: ep 0x%02x: no isochronous buffer, not scheduled\n", epAddr);
+        }
+    }
+    if (queued) buf = EhciGetEpBuf(c, slots * slotBytes);
+    if (!buf) {
+        queued = FALSE;
+        buf = EhciGetEpBuf(c, bounce);
+    }
     if (!buf) {
         EhciLog("SUNXI_EHCI: ep 0x%02x type %u: no endpoint buffer (%u bytes)\n", epAddr, type, bounce);
         return STATUS_INSUFFICIENT_RESOURCES;
@@ -323,6 +341,17 @@ static NTSTATUS EhciCreateEndpoint(
     }
     ep->Qh->Current = 0u;
     ep->Qh->Horizontal = EHCI_LINK_T;
+    ep->Queued = queued;
+    if (queued) {
+        ep->SlotBytes = slotBytes;
+        EhciRingSetup(&ep->Ring, ep->Qh, (EHCI_QTD *)(buf->Va + EHCI_EP_RING_OFF), buf->Pa + EHCI_EP_RING_OFF, slots,
+                      buf->Pa + EHCI_EP_BOUNCE_OFF, slotBytes, isIn ? EHCI_TD_PID_IN : EHCI_TD_PID_OUT);
+    }
+    if (iso) {
+        ep->Isoch = TRUE;
+        ep->IsoDesc = *iso;
+        ep->IsoData = buf->Va + EHCI_EP_ISO_DATA_OFF;
+    }
 
     KIRQL irql;
     KeAcquireSpinLock(&c->Lock, &irql);
@@ -334,8 +363,10 @@ static NTSTATUS EhciCreateEndpoint(
     KeReleaseSpinLock(&c->Lock, irql);
 
     WDF_IO_QUEUE_CONFIG qcfg;
-    WDF_IO_QUEUE_CONFIG_INIT(&qcfg, WdfIoQueueDispatchSequential);
-    qcfg.EvtIoInternalDeviceControl = EhciEndpointIo;
+    /* A queued or isochronous endpoint takes its requests itself, in EhciPumpLocked or EhciIsoPumpLocked. */
+    BOOLEAN manual = queued || iso;
+    WDF_IO_QUEUE_CONFIG_INIT(&qcfg, manual ? WdfIoQueueDispatchManual : WdfIoQueueDispatchSequential);
+    if (!manual) qcfg.EvtIoInternalDeviceControl = EhciEndpointIo;
     WDF_OBJECT_ATTRIBUTES qattr;
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&qattr, EHCI_QUEUE_CTX);
     qattr.ParentObject = ucxEp;
@@ -345,6 +376,13 @@ static NTSTATUS EhciCreateEndpoint(
         return status;
     }
     EhciQueueCtx(ep->Queue)->Ep = ep;
+    if (manual) {
+        status = WdfIoQueueReadyNotify(ep->Queue, EhciBulkReady, ep);
+        if (!NT_SUCCESS(status)) {
+            EhciLog("SUNXI_EHCI: ep 0x%02x: WdfIoQueueReadyNotify 0x%08x\n", epAddr, status);
+            return status;
+        }
+    }
     UcxEndpointSetWdfIoQueue(ucxEp, ep->Queue);
 
     if (isDefault) {
@@ -360,7 +398,7 @@ static NTSTATUS EhciDefaultEndpointAdd(
     _In_ PUCXENDPOINT_INIT EndpointInit)
 {
     return EhciCreateEndpoint(UcxController, UcxUsbDevice, EndpointInit, 0u, USB_ENDPOINT_TYPE_CONTROL, 0u,
-                              (USHORT)MaxPacketSize, 1u, TRUE);
+                              (USHORT)MaxPacketSize, 1u, NULL, TRUE);
 }
 
 static NTSTATUS EhciEndpointAdd(
@@ -372,20 +410,34 @@ static NTSTATUS EhciEndpointAdd(
     UNREFERENCED_PARAMETER(CompDesc);
     if (!EpDesc) return STATUS_INVALID_PARAMETER;
     UCHAR type = EpDesc->bmAttributes & USB_ENDPOINT_TYPE_MASK;
+    USHORT maxPacket = EpDesc->wMaxPacketSize & 0x7FFu;
+    UCHAR mult = (UCHAR)(((EpDesc->wMaxPacketSize >> 11) & 3u) + 1u);
+    EHCI_ISO_DESC iso;
+    BOOLEAN isoch = FALSE;
     /*
-     * Isochronous transfers are not implemented, but the endpoint itself must
-     * be accepted: SELECT_CONFIGURATION adds every endpoint of alternate
-     * setting 0, and one failure fails the whole configuration. Bluetooth
-     * SCO interfaces (AIC8800 8D81) carry isochronous endpoints there, which
-     * stalled the composite in an endless reset loop. Such an endpoint is
-     * never scheduled; its transfers complete with STATUS_NOT_SUPPORTED.
+     * An isochronous endpoint we cannot serve must still be accepted:
+     * SELECT_CONFIGURATION adds every endpoint of alternate setting 0, and one
+     * failure fails the whole configuration. Such an endpoint is never
+     * scheduled; its transfers complete with STATUS_NOT_SUPPORTED. That goes
+     * for those without bandwidth (max packet 0, as in alternate setting 0 of
+     * Bluetooth voice), with a period the ring is too short for, and full-speed
+     * IN endpoints with more than 752 bytes, see EhciSplitFits.
      */
-    if (type == USB_ENDPOINT_TYPE_ISOCHRONOUS)
-        EhciLog("SUNXI_EHCI: ep 0x%02x isochronous (max packet 0x%x): accepted, not scheduled\n",
-                EpDesc->bEndpointAddress, EpDesc->wMaxPacketSize);
+    if (type == USB_ENDPOINT_TYPE_ISOCHRONOUS) {
+        const EHCI_USBDEV_CTX *dev = EhciUsbDev(UcxUsbDevice);
+        RtlZeroMemory(&iso, sizeof(iso));
+        iso.Endpoint = EpDesc->bEndpointAddress & 0x0Fu;
+        iso.In = (EpDesc->bEndpointAddress & 0x80u) != 0u;
+        iso.MaxPacket = maxPacket;
+        iso.Mult = mult;
+        iso.Interval = EpDesc->bInterval;
+        iso.Split = dev->Speed == EHCI_QH_EPS_FULL && dev->TtHub;
+        isoch = (dev->Speed == EHCI_QH_EPS_HIGH || iso.Split) && EhciIsoSlotBytes(&iso) != 0u;
+        EhciLog("SUNXI_EHCI: ep 0x%02x isochronous, max packet 0x%x, interval %u: %s\n", EpDesc->bEndpointAddress,
+                EpDesc->wMaxPacketSize, EpDesc->bInterval, isoch ? "ok" : "not scheduled");
+    }
     return EhciCreateEndpoint(UcxController, UcxUsbDevice, EndpointInit, EpDesc->bEndpointAddress, type,
-                              EpDesc->bInterval, EpDesc->wMaxPacketSize & 0x7FFu,
-                              (UCHAR)(((EpDesc->wMaxPacketSize >> 11) & 3u) + 1u), FALSE);
+                              EpDesc->bInterval, maxPacket, mult, isoch ? &iso : NULL, FALSE);
 }
 
 NTSTATUS EhciUsbDeviceAdd(

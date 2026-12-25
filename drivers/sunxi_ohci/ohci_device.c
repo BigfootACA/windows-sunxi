@@ -149,15 +149,28 @@ static VOID OhciDevHubInfo(_In_ UCXCONTROLLER C, _In_ WDFREQUEST Req)
     WdfRequestComplete(Req, STATUS_SUCCESS);
 }
 
+static VOID OhciEpPurgeDone(_In_ WDFQUEUE Queue, _In_ WDFCONTEXT Context)
+{
+    UNREFERENCED_PARAMETER(Queue);
+    UcxEndpointPurgeComplete((UCXENDPOINT)Context);
+}
+
+/*
+ * UCX may call EvtEndpointPurge at DISPATCH_LEVEL: UsbHub3 sends its next
+ * request from the completion routine of one we complete in OhciDpc. So the
+ * purge must not wait (WdfIoQueuePurgeSynchronously there is bugcheck 0xB8);
+ * report completion from the queue's purge callback.
+ */
 static VOID OhciEpPurge(_In_ UCXCONTROLLER C, _In_ UCXENDPOINT Ep)
 {
     UNREFERENCED_PARAMETER(C);
     OHCI_EP_CTX *ep = OhciEp(Ep);
     OhciCancelEndpointActive(ep);
     if (ep->Queue) {
-        WdfIoQueuePurgeSynchronously(ep->Queue);
+        WdfIoQueuePurge(ep->Queue, OhciEpPurgeDone, (WDFCONTEXT)Ep);
+    } else {
+        UcxEndpointPurgeComplete(Ep);
     }
-    UcxEndpointPurgeComplete(Ep);
 }
 
 static VOID OhciEpStart(_In_ UCXCONTROLLER C, _In_ UCXENDPOINT Ep)
@@ -174,6 +187,7 @@ static VOID OhciEpAbort(_In_ UCXCONTROLLER C, _In_ UCXENDPOINT Ep)
     UNREFERENCED_PARAMETER(C);
     OHCI_EP_CTX *ep = OhciEp(Ep);
     OhciCancelEndpointActive(ep);
+    OhciIsoRestart(ep);
     UcxEndpointAbortComplete(Ep);
 }
 
@@ -183,7 +197,8 @@ static VOID OhciEpReset(_In_ UCXCONTROLLER C, _In_ UCXENDPOINT Ep, _In_ WDFREQUE
     OHCI_EP_CTX *ep = OhciEp(Ep);
     KIRQL oldIrql;
     KeAcquireSpinLock(&c->Lock, &oldIrql);
-    if (c->DmaVa && ep->EdSlot < OHCI_MAX_EDS) {
+    /* An isochronous endpoint has no toggle and never halts. */
+    if (c->DmaVa && ep->EdSlot < OHCI_MAX_EDS && !ep->Isoch) {
         OHCI_ED *ed = &c->DmaVa->Eds[ep->EdSlot];
         /* Clear HALTED and reset data toggle to DATA0 */
         ed->HeadP &= ~(OHCI_ED_HEAD_HALTED | OHCI_ED_HEAD_CARRY);
@@ -232,9 +247,20 @@ static VOID OhciEpCleanup(_In_ WDFOBJECT Object)
     KIRQL oldIrql;
     KeAcquireSpinLock(&c->Lock, &oldIrql);
     OhciUnlinkEdLocked(c, ep);
+    if (ep->Isoch && ep->Linked) {
+        /* The controller has been released before the endpoint. */
+        RemoveEntryList(&ep->IsoLink);
+        ep->Linked = FALSE;
+    }
     if (ep->EdSlot < OHCI_MAX_EDS) {
         c->EdAllocMask &= ~(1ULL << ep->EdSlot);
         ep->EdSlot = OHCI_MAX_EDS;
+    }
+    if (ep->IsoBuf) {
+        /* Without the DMA enabler the common buffer is gone already. */
+        if (c->DmaVa) InsertTailList(&c->FreeIsoBufs, &ep->IsoBuf->Link);
+        else ExFreePoolWithTag(ep->IsoBuf, OHCI_POOL_TAG);
+        ep->IsoBuf = NULL;
     }
     if (ep->UsbDev && ep->UsbDev->DefaultEp == ep) {
         ep->UsbDev->DefaultEp = NULL;
@@ -266,6 +292,20 @@ static NTSTATUS OhciCreateEndpointCommon(
     KeReleaseSpinLock(&c->Lock, oldIrql);
     if (slot >= OHCI_MAX_EDS) return STATUS_INSUFFICIENT_RESOURCES;
 
+    /*
+     * An isochronous endpoint we cannot serve is still accepted, see
+     * OhciEndpointAdd. Its URBs complete with STATUS_NOT_SUPPORTED.
+     */
+    OHCI_ISO_BUF *isoBuf = NULL;
+    if (transferType == USB_ENDPOINT_TYPE_ISOCHRONOUS) {
+        const ULONG slotBytes = OhciIsoSlotBytes(maxPacket);
+        if (slotBytes && maxPacket && OhciIsoFrameStep(intervalMs) && !OhciUsbDev(usbDev)->LowSpeed) {
+            isoBuf = OhciGetIsoBuf(c, OHCI_ISO_TDS * slotBytes);
+        }
+        OhciLog("SUNXI_OHCI: ep 0x%02x isochronous, max packet %u, interval %u: %s\n", epAddr, maxPacket, intervalMs,
+                isoBuf ? "ok" : "not scheduled");
+    }
+
     if (isDefault) {
         UCX_DEFAULT_ENDPOINT_EVENT_CALLBACKS cb;
         UCX_DEFAULT_ENDPOINT_EVENT_CALLBACKS_INIT(&cb,
@@ -287,6 +327,7 @@ static NTSTATUS OhciCreateEndpointCommon(
     if (!NT_SUCCESS(status)) {
         KeAcquireSpinLock(&c->Lock, &oldIrql);
         c->EdAllocMask &= ~(1ULL << slot);
+        if (isoBuf) InsertTailList(&c->FreeIsoBufs, &isoBuf->Link);
         KeReleaseSpinLock(&c->Lock, oldIrql);
         return status;
     }
@@ -301,19 +342,30 @@ static NTSTATUS OhciCreateEndpointCommon(
     ectx->IntervalMs = intervalMs ? intervalMs : 1u;
     ectx->MaxPacket = maxPacket ? maxPacket : 8u;
     ectx->EdSlot = slot;
+    if (isoBuf) {
+        ectx->Isoch = TRUE;
+        ectx->IsoStep = OhciIsoFrameStep(intervalMs);
+        ectx->IsoBuf = isoBuf;
+        ectx->IsoData = isoBuf->Va + OHCI_ISO_DATA_OFF;
+    }
     if (isDefault && ectx->UsbDev) {
         ectx->UsbDev->DefaultEp = ectx;
     }
 
     WDF_IO_QUEUE_CONFIG qcfg;
-    WDF_IO_QUEUE_CONFIG_INIT(&qcfg, WdfIoQueueDispatchSequential);
-    qcfg.EvtIoInternalDeviceControl = OhciEndpointIo;
+    /* An isochronous endpoint takes its requests itself, see OhciIsoReady. */
+    WDF_IO_QUEUE_CONFIG_INIT(&qcfg, isoBuf ? WdfIoQueueDispatchManual : WdfIoQueueDispatchSequential);
+    if (!isoBuf) qcfg.EvtIoInternalDeviceControl = OhciEndpointIo;
     WDF_OBJECT_ATTRIBUTES qattr;
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&qattr, OHCI_QUEUE_CTX);
     qattr.ParentObject = ep;
     status = WdfIoQueueCreate(c->Device, &qcfg, &qattr, &ectx->Queue);
     if (!NT_SUCCESS(status)) return status;
     OhciQueueCtx(ectx->Queue)->Ep = ectx;
+    if (isoBuf) {
+        status = WdfIoQueueReadyNotify(ectx->Queue, OhciIsoReady, ectx);
+        if (!NT_SUCCESS(status)) return status;
+    }
 
     UcxEndpointSetWdfIoQueue(ep, ectx->Queue);
 
@@ -349,16 +401,11 @@ static NTSTATUS OhciEndpointAdd(
     UNREFERENCED_PARAMETER(CompDesc);
     UCHAR xferType = EpDesc ? (EpDesc->bmAttributes & USB_ENDPOINT_TYPE_MASK) : USB_ENDPOINT_TYPE_BULK;
     /*
-     * Isochronous transfers are not implemented, but the endpoint must be
-     * accepted: SELECT_CONFIGURATION adds every endpoint of alternate setting
-     * 0 (Bluetooth SCO, audio) and one failure fails the whole configuration.
-     * The ED is never linked; isochronous URBs complete with
-     * STATUS_NOT_SUPPORTED.
+     * An isochronous endpoint must be accepted even if it cannot be served
+     * (OhciCreateEndpointCommon decides that): SELECT_CONFIGURATION adds every
+     * endpoint of alternate setting 0 (Bluetooth SCO, audio) and one failure
+     * fails the whole configuration.
      */
-    if (xferType == USB_ENDPOINT_TYPE_ISOCHRONOUS) {
-        OhciLog("SUNXI_OHCI: ep 0x%02x isochronous (max packet 0x%x): accepted, not scheduled\n",
-                EpDesc->bEndpointAddress, EpDesc->wMaxPacketSize);
-    }
     return OhciCreateEndpointCommon(
         UcxController, UcxUsbDevice, EndpointInit,
         EpDesc ? EpDesc->bEndpointAddress : 0u,

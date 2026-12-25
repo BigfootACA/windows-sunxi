@@ -65,6 +65,22 @@ void EhciInitQtd(EHCI_QTD *td, uint32_t pid, bool toggle, bool ioc, uint32_t pa,
                 (toggle ? EHCI_TD_DT : 0u);
 }
 
+void EhciParkQh(EHCI_QH *qh)
+{
+    qh->Next = EHCI_LINK_T;
+    qh->AltNext = EHCI_LINK_T;
+    EhciDmaBarrier();
+    qh->Token = qh->Token & (EHCI_TD_DT | 1u);
+    EhciDmaBarrier();
+}
+
+void EhciArmQh(EHCI_QH *qh, uint32_t firstTdPa)
+{
+    EhciDmaBarrier();
+    qh->Next = firstTdPa;
+    EhciDmaBarrier();
+}
+
 uint32_t EhciHubPortStatus(uint32_t portsc, bool ppc, uint16_t softChange)
 {
     uint32_t status = 0u, change = 0u;
@@ -88,6 +104,68 @@ uint32_t EhciHubPortStatus(uint32_t portsc, bool ppc, uint16_t softChange)
     if (portsc & EHCI_PORT_OCC) change |= 0x0008u;
     change |= softChange & (0x0004u | 0x0010u);
     return status | (change << 16);
+}
+
+/* EHCI 1.0 section 4.3.1 and table 4-4 (pp. 59-60). The PCD interrupt is
+ * already acknowledged by the ISR. FPR stays set until software ends resume.
+ * No CSC, PEC or OCC bit is required for this event. */
+static bool EhciPortEnabled(uint32_t ps, bool ppc)
+{
+    const uint32_t need = EHCI_PORT_CCS | EHCI_PORT_PE | (ppc ? EHCI_PORT_PP : 0u);
+    return (ps & need) == need && !(ps & (EHCI_PORT_OWNER | EHCI_PORT_PR | EHCI_PORT_OCA));
+}
+
+bool EhciBeginResume(EHCI_PORT_STATE *port, uint32_t ps, bool ppc, bool host, uint64_t now)
+{
+    if (port->Op == PortOpResumeFailed && (host || !(ps & EHCI_PORT_FPR)))
+        port->Op = PortOpNone;
+    if (port->Op != PortOpNone || !EhciPortEnabled(ps, ppc) || !(ps & EHCI_PORT_SUSP) ||
+        (!host && !(ps & EHCI_PORT_FPR))) return false;
+
+    port->Op = PortOpResume;
+    port->Due = now + EHCI_MS_TO_TICKS(EHCI_RESUME_MS);
+    return true;
+}
+
+bool EhciFinishResume(EHCI_PORT_STATE *port, const EHCI_HW_IO *io, uint32_t opBase,
+                      uint32_t index, bool ppc, uint64_t now)
+{
+    const uint32_t reg = opBase + EHCI_OP_PORTSC(index);
+    if ((port->Op != PortOpResume && port->Op != PortOpResumeCheck) || now < port->Due)
+        return false;
+
+    uint32_t ps = io->Read32(io->Context, reg);
+    if (!EhciPortEnabled(ps, ppc)) {
+        port->Op = PortOpNone;
+        return false;
+    }
+    if (io->Read32(io->Context, opBase + EHCI_OP_USBSTS) & EHCI_STS_HCHALTED) {
+        /* Clearing FPR on a stopped controller would leave the device without SOFs. */
+        port->Op = PortOpResumeFailed;
+        return false;
+    }
+
+    if (port->Op == PortOpResume && (ps & EHCI_PORT_FPR)) {
+        io->Write32(io->Context, reg, EhciPortWrite(ps, 0u, EHCI_PORT_FPR | EHCI_PORT_SUSP));
+        ps = io->Read32(io->Context, reg);
+        if (!EhciPortEnabled(ps, ppc)) {
+            port->Op = PortOpNone;
+            return false;
+        }
+        if (ps & (EHCI_PORT_FPR | EHCI_PORT_SUSP)) {
+            /* Section 2.3.9 allows 2 ms to reach high-speed idle. */
+            port->Op = PortOpResumeCheck;
+            port->Due = now + EHCI_MS_TO_TICKS(EHCI_RESUME_SETTLE_MS);
+            return false;
+        }
+    }
+    if (ps & (EHCI_PORT_FPR | EHCI_PORT_SUSP)) {
+        port->Op = PortOpResumeFailed;
+        return false;
+    }
+    port->Op = PortOpNone;
+    port->Change |= SOFT_C_SUSPEND;
+    return true;
 }
 
 bool EhciHwReset(const EHCI_HW_IO *io, uint32_t opBase)
@@ -142,4 +220,89 @@ void EhciScan(const EHCI_QTD *const *tds, const uint32_t *lens, uint32_t count,
         if (data && remaining != 0u) out->Short = true;
     }
     out->Done = true;
+}
+
+void EhciRingSetup(EHCI_RING *r, EHCI_QH *qh, EHCI_QTD *td, uint32_t tdPa, uint32_t size,
+                   uint32_t bufPa, uint32_t slotBytes, uint32_t pid)
+{
+    r->Qh = qh;
+    r->Td = td;
+    r->TdPa = tdPa;
+    r->Size = size;
+    r->Pid = pid;
+    r->Head = 0u;
+    r->Count = 0u;
+    r->On = false;
+    for (uint32_t i = 0u; i < size; ++i) {
+        uint32_t next = tdPa + ((i + 1u) % size) * (uint32_t)sizeof(EHCI_QTD);
+        td[i].Next = next;
+        td[i].AltNext = next;
+        td[i].Token = 0u;
+        for (uint32_t p = 0u; p < 5u; ++p) {
+            td[i].Buffer[p] = p * 0x1000u < slotBytes ? bufPa + i * slotBytes + p * 0x1000u : 0u;
+            td[i].BufferHi[p] = 0u;
+        }
+        r->Len[i] = 0u;
+    }
+    EhciDmaBarrier();
+}
+
+void EhciRingPush(EHCI_RING *r, uint32_t len)
+{
+    uint32_t slot = EhciRingSlot(r);
+    if (!r->On) {
+        EhciParkQh(r->Qh);
+        for (uint32_t i = 0u; i < r->Size; ++i) r->Td[i].Token = 0u;
+    }
+    r->Len[slot] = len;
+    /* The data and the inactive successor are in memory before the controller may start. */
+    EhciDmaBarrier();
+    r->Td[slot].Token = EHCI_TD_ACTIVE | EHCI_TD_CERR_3 | r->Pid | EHCI_TD_IOC |
+                        ((len & EHCI_TD_BYTES_MASK) << EHCI_TD_BYTES_SHIFT);
+    EhciDmaBarrier();
+    ++r->Count;
+    if (!r->On) {
+        EhciArmQh(r->Qh, r->TdPa + slot * (uint32_t)sizeof(EHCI_QTD));
+        r->On = true;
+    }
+}
+
+bool EhciRingPop(EHCI_RING *r, EHCI_RING_DONE *done)
+{
+    if (!r->Count) return false;
+    uint32_t slot = r->Head;
+    uint32_t token = r->Td[slot].Token;
+    if (token & EHCI_TD_ACTIVE) return false;
+    /* Received data is read after the token that announces it. */
+    EhciDmaBarrier();
+    uint32_t left = (token >> EHCI_TD_BYTES_SHIFT) & EHCI_TD_BYTES_MASK;
+    done->Slot = slot;
+    done->Bytes = left <= r->Len[slot] ? r->Len[slot] - left : 0u;
+    done->TokenStatus = (token & EHCI_TD_HALTED) ? token & EHCI_TD_STATUS_MASK : 0u;
+    r->Head = (slot + 1u) % r->Size;
+    --r->Count;
+    if (token & EHCI_TD_HALTED) {
+        r->Count = 0u;
+        r->On = false;
+    }
+    return true;
+}
+
+uint32_t EhciRingStop(EHCI_RING *r)
+{
+    uint32_t bytes = 0u;
+    if (r->Count) {
+        uint32_t token = r->Qh->Token;
+        uint32_t pa = r->TdPa + r->Head * (uint32_t)sizeof(EHCI_QTD);
+        /* A qTD in progress has its count in the overlay only. */
+        if ((token & EHCI_TD_ACTIVE) && r->Qh->Current == pa) {
+            uint32_t left = (token >> EHCI_TD_BYTES_SHIFT) & EHCI_TD_BYTES_MASK;
+            if (left <= r->Len[r->Head]) bytes = r->Len[r->Head] - left;
+        }
+    }
+    for (uint32_t i = 0u; i < r->Size; ++i) r->Td[i].Token = 0u;
+    EhciDmaBarrier();
+    r->Count = 0u;
+    r->On = false;
+    return bytes;
 }

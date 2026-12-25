@@ -7,7 +7,7 @@
 
 static BOOLEAN OhciMarkSlotCancelableLocked(OHCI_CONTROLLER *c, ULONG s, WDFREQUEST Request);
 
-static USBD_STATUS OhciCcToUsbd(uint32_t cc)
+USBD_STATUS OhciCcToUsbd(uint32_t cc)
 {
     switch (cc) {
     case OHCI_TD_CC_NOERROR:             return USBD_STATUS_SUCCESS;
@@ -57,7 +57,7 @@ VOID OhciFreeUsbAddrLocked(OHCI_CONTROLLER *c, UCHAR addr)
 VOID OhciLinkEdLocked(OHCI_CONTROLLER *c, OHCI_EP_CTX *ep)
 {
     if (!c->DmaVa || ep->Linked || ep->EdSlot >= OHCI_MAX_EDS ||
-        ep->TransferType == USB_ENDPOINT_TYPE_ISOCHRONOUS) return;
+        (ep->TransferType == USB_ENDPOINT_TYPE_ISOCHRONOUS && !ep->Isoch)) return;
     OHCI_ED *ed = &c->DmaVa->Eds[ep->EdSlot];
     OHCI_TD *dummy = &c->DmaVa->Tds[ep->EdSlot * OHCI_TDS_PER_EP + 3u];
     RtlZeroMemory(dummy, sizeof(*dummy));
@@ -87,6 +87,30 @@ VOID OhciLinkEdLocked(OHCI_CONTROLLER *c, OHCI_EP_CTX *ep)
         ed->NextED = head->NextED;
         KeMemoryBarrier();
         head->NextED = edPa;
+    } else if (ep->Isoch) {
+        ed->Control = OhciMakeIsoEdControl(
+            ep->UsbDev ? ep->UsbDev->Address : 0u, ep->EpAddr & 0x0Fu, ep->MaxPacket,
+            (ep->EpAddr & 0x80u) != 0u, true);
+        OhciIsoSetup(&ep->Iso, ed, (OHCI_ISO_TD *)ep->IsoBuf->Va, ep->IsoBuf->Pa,
+                     ep->IsoBuf->Pa + OHCI_ISO_DATA_OFF, OhciIsoSlotBytes(ep->MaxPacket));
+        RtlZeroMemory(ep->IsoOwner, sizeof(ep->IsoOwner));
+        /*
+         * The controller visits the 1 ms node in every frame; the frame numbers
+         * of the TDs do the rest. All isochronous EDs must come after the
+         * interrupt EDs, which are put in at the front.
+         */
+        const ULONG edsPa = DmaPhysOf(c, c->DmaVa->Eds);
+        ep->PeriodicNode = OHCI_INT_TREE_NODES - 1u;
+        OHCI_ED *last = &c->DmaVa->IntTree[ep->PeriodicNode];
+        for (ULONG i = 0u; i < OHCI_MAX_EDS && last->NextED; ++i) {
+            const ULONG n = (last->NextED - edsPa) / (ULONG)sizeof(OHCI_ED);
+            if (n >= OHCI_MAX_EDS) break;
+            last = &c->DmaVa->Eds[n];
+        }
+        ed->NextED = 0u;
+        OhciDmaBarrier();
+        last->NextED = edPa;
+        InsertTailList(&c->IsoList, &ep->IsoLink);
     }
     ep->Linked = TRUE;
 }
@@ -114,7 +138,8 @@ VOID OhciUnlinkEdLocked(OHCI_CONTROLLER *c, OHCI_EP_CTX *ep)
                 }
             }
         }
-    } else if (ep->TransferType == USB_ENDPOINT_TYPE_INTERRUPT && ep->PeriodicNode < OHCI_INT_TREE_NODES) {
+    } else if ((ep->TransferType == USB_ENDPOINT_TYPE_INTERRUPT || ep->Isoch) &&
+               ep->PeriodicNode < OHCI_INT_TREE_NODES) {
         OHCI_ED *head = &c->DmaVa->IntTree[ep->PeriodicNode];
         if (head->NextED == targetPa) {
             head->NextED = target->NextED;
@@ -126,6 +151,15 @@ VOID OhciUnlinkEdLocked(OHCI_CONTROLLER *c, OHCI_EP_CTX *ep)
                 }
             }
         }
+    }
+
+    if (ep->Isoch) {
+        RemoveEntryList(&ep->IsoLink);
+        OhciDmaBarrier();
+        /* The TDs and the data go back with the endpoint, and it may be linked again. */
+        OhciWaitFrameLocked(c);
+        ep->Iso.Count = 0u;
+        ep->IsoRunning = FALSE;
     }
 
     target->NextED = 0u;
@@ -152,16 +186,31 @@ BOOLEAN OhciIsr(_In_ WDFINTERRUPT Interrupt, _In_ ULONG MessageID)
     return TRUE;
 }
 
-typedef struct _OHCI_DONE_ITEM {
-    WDFREQUEST Request;
-    BOOLEAN Cancelable;
-    NTSTATUS Status;
-    USBD_STATUS UsbdStatus;
-    ULONG Transferred;
-    BOOLEAN IsControl;
-    BOOLEAN IsSetAddress;
-    UCHAR AssignedAddr;
-} OHCI_DONE_ITEM;
+/* No lock held. */
+VOID OhciCompleteItems(const OHCI_DONE_ITEM *done, ULONG count)
+{
+    for (ULONG i = 0u; i < count; ++i) {
+        const OHCI_DONE_ITEM *it = &done[i];
+        if (!it->Plain) {
+            WDF_REQUEST_PARAMETERS params;
+            WDF_REQUEST_PARAMETERS_INIT(&params);
+            WdfRequestGetParameters(it->Request, &params);
+            if (it->IsSetAddress) {
+                PUSBDEVICE_ADDRESS addrReq = (PUSBDEVICE_ADDRESS)params.Parameters.Others.Arg1;
+                if (addrReq && NT_SUCCESS(it->Status)) addrReq->Address = it->AssignedAddr;
+            } else {
+                PURB urb = (PURB)params.Parameters.Others.Arg1;
+                if (urb) {
+                    urb->UrbHeader.Status = it->UsbdStatus;
+                    /* The isochronous URB has the length in the same place. */
+                    if (it->IsControl) urb->UrbControlTransferEx.TransferBufferLength = it->Transferred;
+                    else urb->UrbBulkOrInterruptTransfer.TransferBufferLength = it->Transferred;
+                }
+            }
+        }
+        WdfRequestComplete(it->Request, it->Status);
+    }
+}
 
 VOID OhciDpc(_In_ WDFINTERRUPT Interrupt, _In_ WDFOBJECT AssociatedObject)
 {
@@ -186,9 +235,17 @@ VOID OhciDpc(_In_ WDFINTERRUPT Interrupt, _In_ WDFOBJECT AssociatedObject)
     KIRQL oldIrql;
     KeAcquireSpinLock(&c->Lock, &oldIrql);
 
+    /*
+     * Requests are taken back (unmarked) while the lock is held. The cancel
+     * routines need the lock before they complete a request, so it is alive
+     * here. After the lock is dropped a cancel can complete it first, and a
+     * late unmark works on a dead request (bugcheck 0xD1).
+     */
     if (changedMask != 0u && c->PendingRhIrp) {
         rhReq = c->PendingRhIrp;
         c->PendingRhIrp = NULL;
+        /* STATUS_CANCELLED: OhciRhCancel owns it. */
+        if (WdfRequestUnmarkCancelable(rhReq) == STATUS_CANCELLED) rhReq = NULL;
     }
 
     /* 2. Drain DoneHead and inspect every active endpoint transfer slot */
@@ -256,13 +313,19 @@ VOID OhciDpc(_In_ WDFINTERRUPT Interrupt, _In_ WDFOBJECT AssociatedObject)
             }
         }
 
+        /* Being cancelled: OhciXferCancel completes it. */
+        if (slot->Cancelable && WdfRequestUnmarkCancelable(slot->Request) == STATUS_CANCELLED) {
+            RtlZeroMemory(slot, sizeof(*slot));
+            continue;
+        }
+
         OHCI_DONE_ITEM *item = &doneList[doneCount++];
         item->Request = slot->Request;
-        item->Cancelable = slot->Cancelable;
         item->Status = ok ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
         item->UsbdStatus = ok ? USBD_STATUS_SUCCESS : OhciCcToUsbd(finalCc);
         item->Transferred = xferBytes;
         item->IsControl = slot->IsControl;
+        item->Plain = FALSE;
         item->IsSetAddress = slot->IsSetAddress;
         item->AssignedAddr = slot->PendingAddr;
         OhciLog("SUNXI_OHCI: done slot %lu cc 0x%x bytes %lu%s\n", s, finalCc, xferBytes,
@@ -271,10 +334,12 @@ VOID OhciDpc(_In_ WDFINTERRUPT Interrupt, _In_ WDFOBJECT AssociatedObject)
         RtlZeroMemory(slot, sizeof(*slot));
     }
 
+    if (c->Running && !OhciIsoDpcLocked(c, doneList, ARRAYSIZE(doneList), &doneCount)) {
+        WdfInterruptQueueDpcForIsr(c->Interrupt);
+    }
     KeReleaseSpinLock(&c->Lock, oldIrql);
 
     /* 3. Complete requests outside spinlock */
-    if (rhReq && WdfRequestUnmarkCancelable(rhReq) == STATUS_CANCELLED) rhReq = NULL;   /* OhciRhCancel owns it */
     if (rhReq) {
         WDF_REQUEST_PARAMETERS params;
         WDF_REQUEST_PARAMETERS_INIT(&params);
@@ -293,31 +358,7 @@ VOID OhciDpc(_In_ WDFINTERRUPT Interrupt, _In_ WDFOBJECT AssociatedObject)
         WdfRequestComplete(rhReq, STATUS_SUCCESS);
     }
 
-    for (ULONG i = 0u; i < doneCount; ++i) {
-        OHCI_DONE_ITEM *it = &doneList[i];
-        /* Being cancelled: OhciXferCancel completes it (the slot is already gone). */
-        if (it->Cancelable && WdfRequestUnmarkCancelable(it->Request) == STATUS_CANCELLED) continue;
-        WDF_REQUEST_PARAMETERS params;
-        WDF_REQUEST_PARAMETERS_INIT(&params);
-        WdfRequestGetParameters(it->Request, &params);
-        if (it->IsSetAddress) {
-            PUSBDEVICE_ADDRESS addrReq = (PUSBDEVICE_ADDRESS)params.Parameters.Others.Arg1;
-            if (addrReq && NT_SUCCESS(it->Status)) {
-                addrReq->Address = it->AssignedAddr;
-            }
-        } else {
-            PURB urb = (PURB)params.Parameters.Others.Arg1;
-            if (urb) {
-                urb->UrbHeader.Status = it->UsbdStatus;
-                if (it->IsControl) {
-                    urb->UrbControlTransferEx.TransferBufferLength = it->Transferred;
-                } else {
-                    urb->UrbBulkOrInterruptTransfer.TransferBufferLength = it->Transferred;
-                }
-            }
-        }
-        WdfRequestComplete(it->Request, it->Status);
-    }
+    OhciCompleteItems(doneList, doneCount);
 
     if (c->Running) {
         OhciMmioWrite32(c, OHCI_REG_INTRENABLE, OHCI_INTR_RHSC);
@@ -626,9 +667,12 @@ VOID OhciCancelEndpointActive(OHCI_EP_CTX *ep)
 {
     if (!ep || !ep->Ctrl || ep->EdSlot >= OHCI_MAX_EDS) return;
     OHCI_CONTROLLER *c = ep->Ctrl;
+    if (ep->Isoch) {
+        OhciIsoCancelAll(ep);
+        return;
+    }
     WDFREQUEST cancelReq = NULL;
     BOOLEAN isSetAddr = FALSE;
-    BOOLEAN cancelable = FALSE;
 
     KIRQL oldIrql;
     KeAcquireSpinLock(&c->Lock, &oldIrql);
@@ -641,18 +685,17 @@ VOID OhciCancelEndpointActive(OHCI_EP_CTX *ep)
     if (slot->Active && slot->Request) {
         cancelReq = slot->Request;
         isSetAddr = slot->IsSetAddress;
-        cancelable = slot->Cancelable;
         if (isSetAddr && slot->PendingAddr) {
             OhciFreeUsbAddrLocked(c, slot->PendingAddr);
+        }
+        /* Already being cancelled: OhciXferCancel completes it. */
+        if (slot->Cancelable && WdfRequestUnmarkCancelable(cancelReq) == STATUS_CANCELLED) {
+            cancelReq = NULL;
         }
         RtlZeroMemory(slot, sizeof(*slot));
     }
     KeReleaseSpinLock(&c->Lock, oldIrql);
 
-    /* Already being cancelled: OhciXferCancel completes it. */
-    if (cancelReq && cancelable && WdfRequestUnmarkCancelable(cancelReq) == STATUS_CANCELLED) {
-        cancelReq = NULL;
-    }
     if (cancelReq) {
         if (!isSetAddr) {
             WDF_REQUEST_PARAMETERS p;

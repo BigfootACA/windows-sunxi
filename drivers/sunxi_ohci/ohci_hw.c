@@ -68,11 +68,11 @@ bool OhciHwStart(const OHCI_HW_IO *io, uint32_t hccaPhys, uint32_t *outNumPorts)
     io->Write32(io->Context, OHCI_REG_PERIODICSTART, OhciComputePeriodicStart(oldFi));
     io->Write32(io->Context, OHCI_REG_LSTHRESHOLD, 0x0628u);
 
-    /* 4. Clear pending interrupts and enter USBOPERATIONAL with Control/Bulk/Periodic enabled */
+    /* 4. Clear pending interrupts and enter USBOPERATIONAL with Control/Bulk/Periodic/Isochronous enabled */
     io->Write32(io->Context, OHCI_REG_INTRSTATUS, 0x7FFFFFFFu);
     const uint32_t ctrl =
         OHCI_CTRL_CBSR_1_4 |
-        OHCI_CTRL_PLE | OHCI_CTRL_CLE | OHCI_CTRL_BLE |
+        OHCI_CTRL_PLE | OHCI_CTRL_IE | OHCI_CTRL_CLE | OHCI_CTRL_BLE |
         OHCI_CTRL_HCFS_OPER;
     io->Write32(io->Context, OHCI_REG_CONTROL, ctrl);
 

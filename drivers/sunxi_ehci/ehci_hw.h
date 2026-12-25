@@ -12,6 +12,7 @@
 typedef UINT8  uint8_t;
 typedef UINT16 uint16_t;
 typedef UINT32 uint32_t;
+typedef INT32  int32_t;
 typedef UINT64 uint64_t;
 #ifndef __cplusplus
 typedef BOOLEAN bool;
@@ -179,6 +180,21 @@ uint32_t EhciQhEpCaps(const EHCI_EP_DESC *ep);
 void EhciInitQtd(EHCI_QTD *td, uint32_t pid, bool toggle, bool ioc, uint32_t pa, uint32_t len,
                  uint32_t next, uint32_t altNext);
 
+/* Writes before it reach memory before writes after it. Provided by the user of this file. */
+void EhciDmaBarrier(void);
+
+/*
+ * Start a transfer on a linked QH whose overlay is not Active. The controller
+ * visits the QH all the time and advances the queue as soon as the overlay is
+ * neither Active nor Halted and has a valid next pointer; from then on it
+ * writes the overlay itself. So: EhciParkQh, fill the qTDs, EhciArmQh.
+ *
+ * EhciParkQh leaves nothing to advance to, then clears the status (Halted
+ * too) and keeps data toggle and ping state. EhciArmQh is one write.
+ */
+void EhciParkQh(EHCI_QH *qh);
+void EhciArmQh(EHCI_QH *qh, uint32_t firstTdPa);
+
 /* Bytes still to transfer in a completed qTD. */
 static inline uint32_t EhciQtdRemaining(const EHCI_QTD *td)
 {
@@ -198,6 +214,40 @@ static inline uint32_t EhciPortWrite(uint32_t portsc, uint32_t set, uint32_t cle
     return ((portsc & ~EHCI_PORT_RWC) & ~clear) | set;
 }
 
+/* A733 User Manual v0.91 sections 18.5-18.6 (PDF pp. 1365-1368):
+ * EHCI 1.0, one USB1 root port shared with OHCI. EHCI 1.0 table 2-16
+ * (pp. 26, 28-29): bits 22:20 gate over-current/disconnect/connect, not
+ * an attached device's resume K. Preserve them on all PORTSC updates. */
+#define EHCI_PORT_WKCN           (1u << 20)
+#define EHCI_PORT_WKDS           (1u << 21)
+#define EHCI_PORT_WKOC           (1u << 22)
+
+#define EHCI_RESUME_MS           20u
+#define EHCI_RESUME_SETTLE_MS    2u
+#define EHCI_MS_TO_TICKS(ms)     ((uint64_t)(ms) * 10000u)
+#define SOFT_C_SUSPEND           0x0004u
+#define SOFT_C_RESET             0x0010u
+
+typedef enum _EHCI_PORT_OP {
+    PortOpNone, PortOpReset, PortOpResume, PortOpResumeCheck, PortOpResumeFailed
+} EHCI_PORT_OP;
+
+typedef struct _EHCI_PORT_STATE {
+    EHCI_PORT_OP Op;
+    uint16_t Change;
+    uint64_t Due;              /* interrupt time in 100 ns units, one timer per port */
+} EHCI_PORT_STATE;
+
+/* A host request may also need to assert FPR. Hardware already did so on
+ * remote resume. Repeated observations never move an existing deadline. */
+bool EhciBeginResume(EHCI_PORT_STATE *port, uint32_t ps, bool ppc, bool host, uint64_t now);
+
+/* Once the deadline expires, end the K state. Only latch C_SUSPEND after
+ * hardware reports both FPR and SUSP clear. A stuck port is not rearmed
+ * until the signal goes away or a new reset/host request supersedes it. */
+bool EhciFinishResume(EHCI_PORT_STATE *port, const EHCI_HW_IO *io, uint32_t opBase,
+                      uint32_t index, bool ppc, uint64_t now);
+
 /*
  * Completion of one transfer: qTDs [0, count) in schedule order, data qTDs
  * [dataFirst, dataLast] with lengths lens[]. A short data qTD ends a bulk /
@@ -215,6 +265,54 @@ typedef struct _EHCI_SCAN {
 void EhciScan(const EHCI_QTD *const *tds, const uint32_t *lens, uint32_t count,
               uint32_t dataFirst, uint32_t dataLast, bool control, EHCI_SCAN *out);
 
+
+/*
+ * A ring of single-qTD transfers on one bulk QH, extended while the
+ * controller runs it. Every qTD owns one buffer slot and always points at its
+ * successor, for a short packet too, so after setup only tokens change. The
+ * qTD behind the newest one is never Active: there the controller waits
+ * (EHCI 4.10.2), and one token write hands it the next transfer.
+ */
+#define EHCI_RING_MAX             16u
+#define EHCI_RING_TD_BYTES        0x5000u     /* five whole pages, the most one qTD holds */
+
+typedef struct _EHCI_RING {
+    EHCI_QH  *Qh;
+    EHCI_QTD *Td;           /* Size qTDs in a row */
+    uint32_t TdPa;
+    uint32_t Size;
+    uint32_t Pid;
+    uint32_t Head;          /* oldest transfer on the controller */
+    uint32_t Count;         /* transfers on the controller, at most Size - 1 */
+    bool     On;            /* the overlay follows the ring */
+    uint32_t Len[EHCI_RING_MAX];
+} EHCI_RING;
+
+typedef struct _EHCI_RING_DONE {
+    uint32_t Slot;
+    uint32_t Bytes;
+    uint32_t TokenStatus;   /* status bits if it halted, otherwise 0 */
+} EHCI_RING_DONE;
+
+/* slotBytes: whole pages, at most EHCI_RING_TD_BYTES; bufPa page-aligned. */
+void EhciRingSetup(EHCI_RING *r, EHCI_QH *qh, EHCI_QTD *td, uint32_t tdPa, uint32_t size,
+                   uint32_t bufPa, uint32_t slotBytes, uint32_t pid);
+static inline bool EhciRingFull(const EHCI_RING *r) { return r->Count + 1u >= r->Size; }
+/* The slot the next push uses: fill it first. */
+static inline uint32_t EhciRingSlot(const EHCI_RING *r) { return (r->Head + r->Count) % r->Size; }
+/* Not when full. With the ring off the overlay must not be Active. */
+void EhciRingPush(EHCI_RING *r, uint32_t len);
+/*
+ * Take the oldest transfer if it has ended. If it halted, the ring is off and
+ * empty afterwards: the younger transfers have not run and must be pushed again.
+ */
+bool EhciRingPop(EHCI_RING *r, EHCI_RING_DONE *done);
+/*
+ * The QH is off the schedule and everything finished has been popped: empty
+ * the ring. Returns the bytes the oldest transfer (slot Head) had moved. The
+ * caller idles the overlay, which keeps the data toggle.
+ */
+uint32_t EhciRingStop(EHCI_RING *r);
 /* Halt and reset the controller; false if it does not respond. */
 bool EhciHwReset(const EHCI_HW_IO *io, uint32_t opBase);
 

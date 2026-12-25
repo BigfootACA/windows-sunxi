@@ -15,12 +15,16 @@
 #pragma warning(pop)
 #include "../../lib/sunxi_common/sunxi_common.h"
 #include "ohci_hw.h"
+#include "ohci_iso.h"
 
 #define OHCI_MAX_EDS           64u
 #define OHCI_TDS_PER_EP        4u
 #define OHCI_MAX_TDS           (OHCI_MAX_EDS * OHCI_TDS_PER_EP)
 #define OHCI_SLOT_BOUNCE_BYTES 4096u
 #define OHCI_POOL_TAG          'hcoS'
+#define OHCI_ISO_FIFO          16u     /* isochronous requests an endpoint holds */
+/* An OHCI_ISO_BUF: the TD ring, then the data from the next page on. */
+#define OHCI_ISO_DATA_OFF      PAGE_SIZE
 
 typedef struct _OHCI_DMA_POOL {
     OHCI_HCCA Hcca;                                      /* offset 0, 256-byte aligned */
@@ -54,6 +58,48 @@ typedef struct _OHCI_XFER_SLOT {
     PMDL    UserMdl;
 } OHCI_XFER_SLOT;
 
+typedef struct _OHCI_DONE_ITEM {
+    WDFREQUEST Request;
+    NTSTATUS Status;
+    USBD_STATUS UsbdStatus;
+    ULONG Transferred;
+    BOOLEAN IsControl;
+    BOOLEAN IsSetAddress;
+    BOOLEAN Plain;          /* only Status: the request may have no URB */
+    UCHAR AssignedAddr;
+} OHCI_DONE_ITEM;
+
+/* DMA memory of one isochronous endpoint. */
+typedef struct _OHCI_ISO_BUF {
+    LIST_ENTRY Link;
+    WDFCOMMONBUFFER Buf;
+    PUCHAR Va;
+    ULONG  Pa;
+    ULONG  Bytes;
+} OHCI_ISO_BUF;
+
+/* An isochronous request in ep->IsoFifo, oldest first. */
+typedef struct _OHCI_ISOREQ {
+    WDFREQUEST Request;     /* cancelable while it is here */
+    PURB    Urb;
+    PVOID   UserBuf;
+    PMDL    UserMdl;
+    ULONG   Id;             /* in ep->IsoOwner of its TDs */
+    ULONG   Total;
+    ULONG   Packets;
+    ULONG   Start;          /* frame of packet 0, once Placed */
+    ULONG   Filled;         /* packets given to the controller, or too late for it */
+    ULONG   Done;           /* packets that have their status */
+    ULONG   Bytes;
+    ULONG   Errors;
+    BOOLEAN Placed;
+    BOOLEAN BadStart;
+    BOOLEAN Stopped;        /* ended before its packets had */
+    BOOLEAN Cancelled;      /* OhciIsoCancel is on its way and completes it */
+} OHCI_ISOREQ;
+
+C_ASSERT(OHCI_ISO_TDS * sizeof(OHCI_ISO_TD) <= OHCI_ISO_DATA_OFF);
+
 typedef struct _OHCI_CONTROLLER {
     WDFDEVICE Device;
     UCXCONTROLLER UcxController;
@@ -73,6 +119,9 @@ typedef struct _OHCI_CONTROLLER {
     ULONGLONG AddrBitmapHi; /* USB addresses 64..127 */
     WDFREQUEST PendingRhIrp;
     OHCI_XFER_SLOT Slots[OHCI_MAX_EDS];
+    OHCI_FRAME_CLOCK FrameClock;
+    LIST_ENTRY IsoList;         /* linked isochronous endpoints */
+    LIST_ENTRY FreeIsoBufs;     /* OHCI_ISO_BUF ready for reuse */
 } OHCI_CONTROLLER;
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(OHCI_CONTROLLER, OhciCtrl)
 
@@ -97,6 +146,21 @@ struct _OHCI_EP_CTX {
     ULONG PeriodicNode;
     BOOLEAN Linked;
     BOOLEAN Enabled;
+    /* Isochronous, see ohci_isoxfer.c. */
+    BOOLEAN Isoch;
+    BOOLEAN IsoRunning;         /* IsoNext is valid */
+    BOOLEAN PumpPending;
+    ULONG IsoNext;              /* frame behind the last request */
+    ULONG IsoStep;              /* frames from one packet to the next */
+    ULONG IsoLastId;
+    LIST_ENTRY IsoLink;         /* Ctrl->IsoList while linked */
+    OHCI_ISO_BUF *IsoBuf;
+    PUCHAR IsoData;
+    OHCI_ISO Iso;
+    ULONG IsoOwner[OHCI_ISO_TDS];
+    ULONG IsoPacket[OHCI_ISO_TDS];
+    ULONG IsoCount;
+    OHCI_ISOREQ IsoFifo[OHCI_ISO_FIFO];
 };
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(OHCI_EP_CTX, OhciEp)
 
@@ -123,6 +187,8 @@ void OhciMmioWrite32(void *ctx, uint32_t off, uint32_t val);
 PVOID OhciResolveTransferVa(PVOID buf, PMDL mdl);
 
 /* ohci_xfer.c */
+USBD_STATUS OhciCcToUsbd(uint32_t cc);
+VOID OhciCompleteItems(const OHCI_DONE_ITEM *done, ULONG count);
 UCHAR OhciAllocUsbAddrLocked(OHCI_CONTROLLER *c);
 VOID OhciFreeUsbAddrLocked(OHCI_CONTROLLER *c, UCHAR addr);
 VOID OhciLinkEdLocked(OHCI_CONTROLLER *c, OHCI_EP_CTX *ep);
@@ -141,6 +207,16 @@ VOID OhciCancelEndpointActive(OHCI_EP_CTX *ep);
 EVT_WDF_INTERRUPT_ISR OhciIsr;
 EVT_WDF_INTERRUPT_DPC OhciDpc;
 EVT_WDF_IO_QUEUE_IO_INTERNAL_DEVICE_CONTROL OhciEndpointIo;
+
+/* ohci_isoxfer.c */
+ULONG OhciFrameLocked(OHCI_CONTROLLER *c);
+VOID OhciWaitFrameLocked(OHCI_CONTROLLER *c);
+OHCI_ISO_BUF *OhciGetIsoBuf(OHCI_CONTROLLER *c, ULONG dataBytes);
+VOID OhciFreeIsoBufs(OHCI_CONTROLLER *c);
+BOOLEAN OhciIsoDpcLocked(OHCI_CONTROLLER *c, OHCI_DONE_ITEM *done, ULONG max, ULONG *count);
+VOID OhciIsoRestart(OHCI_EP_CTX *ep);
+VOID OhciIsoCancelAll(OHCI_EP_CTX *ep);
+EVT_WDF_IO_QUEUE_STATE OhciIsoReady;
 
 /* ohci_device.c */
 EVT_UCX_CONTROLLER_USBDEVICE_ADD OhciUsbDeviceAdd;

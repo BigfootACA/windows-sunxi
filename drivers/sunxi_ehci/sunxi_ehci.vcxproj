@@ -46,8 +46,11 @@
     <ClCompile Include="ehci_xfer.c" />
     <ClCompile Include="ehci_device.c" />
     <ClCompile Include="ehci_hw.c" />
+    <ClCompile Include="ehci_iso.c" />
+    <ClCompile Include="ehci_isoxfer.c" />
     <ClInclude Include="ehci_internal.h" />
     <ClInclude Include="ehci_hw.h" />
+    <ClInclude Include="ehci_iso.h" />
     <ProjectReference Include="..\..\lib\sunxi_common\sunxi_common.vcxproj">
       <Project>{CF8D19F7-4223-465C-AB49-00B7BB036AD5}</Project>
     </ProjectReference>

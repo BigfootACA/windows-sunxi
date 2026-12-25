@@ -46,9 +46,12 @@
     <ClCompile Include="ohci_xfer.c" />
     <ClCompile Include="ohci_device.c" />
     <ClCompile Include="ohci_hw.c" />
+    <ClCompile Include="ohci_iso.c" />
+    <ClCompile Include="ohci_isoxfer.c" />
     <ClCompile Include="handoff.c" />
     <ClInclude Include="ohci_internal.h" />
     <ClInclude Include="ohci_hw.h" />
+    <ClInclude Include="ohci_iso.h" />
     <ClInclude Include="handoff.h" />
     <ProjectReference Include="..\..\lib\sunxi_common\sunxi_common.vcxproj">
       <Project>{CF8D19F7-4223-465C-AB49-00B7BB036AD5}</Project>

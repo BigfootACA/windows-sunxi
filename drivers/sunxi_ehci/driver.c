@@ -7,10 +7,13 @@
  * see its cached writes. This driver keeps every QH / qTD / bounce buffer in
  * uncached common buffers and touches them with plain loads and stores.
  *
- * Model (same shape as sunxi_ohci): one QH per endpoint, one transfer in
- * flight per endpoint (sequential WDF queue), data through a per-endpoint
- * bounce buffer, longer transfers in bounce-sized chunks. Full / low speed
- * devices on a root port are handed to the OHCI companion (sunxi_ohci).
+ * Model: one QH per endpoint. Control and interrupt endpoints have one transfer
+ * in flight (sequential WDF queue), longer transfers run in chunks. A bulk
+ * endpoint keeps several short transfers on the controller (EHCI_RING; the
+ * Parameters value BulkQueue = 0 turns that off). Data goes through a bounce
+ * buffer per endpoint. Full / low speed devices on a root port are handed to
+ * the OHCI companion (sunxi_ohci); the Parameters value FullSpeed = 1 does that
+ * with every device, to test sunxi_ohci with a high-speed one.
  */
 #include "ehci_internal.h"
 
@@ -25,6 +28,8 @@ void EhciLog(_Printf_format_string_ const char *format, ...)
     va_end(args);
     TraceLoggingWrite(SunxiTrace, "EhciLog", TraceLoggingString(buffer, "Message"));
 }
+
+void EhciDmaBarrier(void) { EHCI_DMA_BARRIER(); }
 
 /* --- MMIO --- */
 uint32_t EhciMmioRead32(void *ctx, uint32_t off)
@@ -69,12 +74,28 @@ PURB EhciRequestUrb(WDFREQUEST Request)
 }
 
 /* --- Root hub change reporting --- */
-static ULONG EhciPortChangeMask(EHCI_CONTROLLER *c)
+static uint64_t EhciPortTime(void)
+{
+    ULONGLONG qpc;
+    return KeQueryInterruptTimePrecise(&qpc);
+}
+
+/* Under c->Lock. USBSTS.PCD is enabled and queues EhciDpc even for a remote
+ * K with no RWC change bit. Scan PORTSC after the ISR's W1C acknowledgement;
+ * FPR is level state. This also catches a change while the hub IRP is absent. */
+static ULONG EhciPortChangeMaskLocked(EHCI_CONTROLLER *c)
 {
     ULONG mask = 0u;
+    if (!c->Running) return 0u;
     for (ULONG p = 0; p < c->NumPorts; ++p) {
         uint32_t ps = OpRead(c, EHCI_OP_PORTSC(p));
-        if ((ps & EHCI_PORT_RWC) || c->SoftChange[p]) mask |= 1u << (p + 1u);
+        EHCI_PORT_STATE *port = &c->Port[p];
+        if (((port->Op == PortOpNone && (ps & EHCI_PORT_FPR)) || port->Op == PortOpResumeFailed) &&
+            EhciBeginResume(port, ps, c->Ppc != FALSE, false, EhciPortTime())) {
+            WdfTimerStart(c->PortTimer[p], WDF_REL_TIMEOUT_IN_MS(EHCI_RESUME_MS));
+            EhciLog("SUNXI_EHCI: port %lu remote resume, PORTSC 0x%08x\n", p + 1u, ps);
+        }
+        if ((ps & EHCI_PORT_RWC) || port->Change) mask |= 1u << (p + 1u);
     }
     return mask;
 }
@@ -116,25 +137,25 @@ static VOID EhciRhCancel(_In_ WDFREQUEST Request)
     WdfRequestComplete(Request, STATUS_CANCELLED);
 }
 
-/* Take the parked root hub request off the controller; NULL if none or the cancel routine owns it. */
-static WDFREQUEST EhciTakeRhIrp(EHCI_CONTROLLER *c)
+/*
+ * Take the parked root hub request off the controller under c->Lock.
+ * NULL if none or the cancel routine owns it.
+ */
+static WDFREQUEST EhciTakeRhIrpLocked(EHCI_CONTROLLER *c)
 {
-    WDFREQUEST req;
-    KIRQL irql;
-    KeAcquireSpinLock(&c->Lock, &irql);
-    req = c->PendingRhIrp;
+    WDFREQUEST req = c->PendingRhIrp;
     c->PendingRhIrp = NULL;
-    KeReleaseSpinLock(&c->Lock, irql);
     if (req && WdfRequestUnmarkCancelable(req) == STATUS_CANCELLED) req = NULL;
     return req;
 }
 
-/* Any IRQL <= DISPATCH. Completes the pending root hub interrupt transfer if a port changed. */
 VOID EhciRhNotify(EHCI_CONTROLLER *c)
 {
-    ULONG mask = EhciPortChangeMask(c);
-    if (!mask) return;
-    WDFREQUEST req = EhciTakeRhIrp(c);
+    KIRQL irql;
+    KeAcquireSpinLock(&c->Lock, &irql);
+    ULONG mask = EhciPortChangeMaskLocked(c);
+    WDFREQUEST req = mask ? EhciTakeRhIrpLocked(c) : NULL;
+    KeReleaseSpinLock(&c->Lock, irql);
     if (req) EhciCompleteRhIrp(req, mask);
 }
 
@@ -222,7 +243,12 @@ static VOID EhciRhGetPortStatus(_In_ UCXROOTHUB Rh, _In_ WDFREQUEST Request)
         WdfRequestComplete(Request, STATUS_INVALID_PARAMETER);
         return;
     }
-    *(PULONG)va = EhciHubPortStatus(OpRead(c, EHCI_OP_PORTSC(port - 1u)), c->Ppc != FALSE, c->SoftChange[port - 1u]);
+    KIRQL irql;
+    KeAcquireSpinLock(&c->Lock, &irql);
+    uint32_t status = c->Running ? EhciHubPortStatus(OpRead(c, EHCI_OP_PORTSC(port - 1u)),
+                                                    c->Ppc != FALSE, c->Port[port - 1u].Change) : 0u;
+    KeReleaseSpinLock(&c->Lock, irql);
+    *(PULONG)va = status;
     urb->UrbHeader.Status = USBD_STATUS_SUCCESS;
     WdfRequestComplete(Request, STATUS_SUCCESS);
 }
@@ -230,7 +256,7 @@ static VOID EhciRhGetPortStatus(_In_ UCXROOTHUB Rh, _In_ WDFREQUEST Request)
 /* Full / low speed: give the port to the companion OHCI (EHCI 4.2.2). */
 static VOID EhciHandOff(EHCI_CONTROLLER *c, ULONG p, uint32_t ps)
 {
-    EhciLog("SUNXI_EHCI: port %lu PORTSC 0x%08x: not high speed, handed to the companion\n", p + 1u, ps);
+    EhciLog("SUNXI_EHCI: port %lu PORTSC 0x%08x: handed to the companion\n", p + 1u, ps);
     OpWrite(c, EHCI_OP_PORTSC(p), EhciPortWrite(ps, EHCI_PORT_OWNER, 0u));
 }
 
@@ -238,26 +264,44 @@ static VOID EhciRhSetPortFeature(_In_ UCXROOTHUB Rh, _In_ WDFREQUEST Request)
 {
     EHCI_CONTROLLER *c = EhciCtrlRef(Rh)->Ctrl;
     PURB urb = EhciRequestUrb(Request);
+    if (!urb) {
+        WdfRequestComplete(Request, STATUS_INVALID_PARAMETER);
+        return;
+    }
     USHORT feature = *(PUSHORT)&urb->UrbControlTransferEx.SetupPacket[2];
     USHORT port = *(PUSHORT)&urb->UrbControlTransferEx.SetupPacket[4];
+    BOOLEAN notify = FALSE;
     if (port >= 1u && port <= c->NumPorts) {
         ULONG p = port - 1u;
+        KIRQL irql;
+        KeAcquireSpinLock(&c->Lock, &irql);
+        if (!c->Running) {
+            KeReleaseSpinLock(&c->Lock, irql);
+            WdfRequestComplete(Request, STATUS_DEVICE_NOT_READY);
+            return;
+        }
+        EHCI_PORT_STATE *state = &c->Port[p];
         uint32_t ps = OpRead(c, EHCI_OP_PORTSC(p));
         switch (feature) {
         case HUB_PORT_SUSPEND:
-            if (ps & EHCI_PORT_PE) OpWrite(c, EHCI_OP_PORTSC(p), EhciPortWrite(ps, EHCI_PORT_SUSP, 0u));
+            if ((ps & (EHCI_PORT_PE | EHCI_PORT_OWNER | EHCI_PORT_PR | EHCI_PORT_FPR)) == EHCI_PORT_PE &&
+                state->Op == PortOpNone)
+                OpWrite(c, EHCI_OP_PORTSC(p), EhciPortWrite(ps, EHCI_PORT_SUSP, 0u));
             break;
         case HUB_PORT_RESET:
-            if ((ps & (EHCI_PORT_CCS | EHCI_PORT_PE)) == EHCI_PORT_CCS &&
-                (ps & EHCI_PORT_LS_MASK) == EHCI_PORT_LS_K) {
-                /* Low speed: no reset here; report it finished with nothing attached. */
+            state->Op = PortOpNone;
+            state->Change = (uint16_t)(state->Change & ~SOFT_C_SUSPEND);
+            if ((ps & EHCI_PORT_CCS) && (c->FullSpeed || (!(ps & EHCI_PORT_PE) &&
+                (ps & EHCI_PORT_LS_MASK) == EHCI_PORT_LS_K))) {
+                /* Low speed, or not wanted here: no reset; report it finished with nothing attached. */
                 EhciHandOff(c, p, ps);
-                c->SoftChange[p] |= SOFT_C_RESET;
-                EhciRhNotify(c);
+                state->Change |= SOFT_C_RESET;
+                notify = TRUE;
                 break;
             }
-            c->PortOp[p] = PortOpReset;
-            OpWrite(c, EHCI_OP_PORTSC(p), EhciPortWrite(ps, EHCI_PORT_PR, EHCI_PORT_PE));
+            state->Op = PortOpReset;
+            OpWrite(c, EHCI_OP_PORTSC(p), EhciPortWrite(ps, EHCI_PORT_PR, EHCI_PORT_PE | EHCI_PORT_FPR));
+            state->Due = EhciPortTime() + EHCI_MS_TO_TICKS(EHCI_RESET_MS);
             WdfTimerStart(c->PortTimer[p], WDF_REL_TIMEOUT_IN_MS(EHCI_RESET_MS));
             break;
         case HUB_PORT_POWER:
@@ -266,7 +310,9 @@ static VOID EhciRhSetPortFeature(_In_ UCXROOTHUB Rh, _In_ WDFREQUEST Request)
         default:
             break;
         }
+        KeReleaseSpinLock(&c->Lock, irql);
     }
+    if (notify) EhciRhNotify(c);
     urb->UrbHeader.Status = USBD_STATUS_SUCCESS;
     WdfRequestComplete(Request, STATUS_SUCCESS);
 }
@@ -275,18 +321,29 @@ static VOID EhciRhClearPortFeature(_In_ UCXROOTHUB Rh, _In_ WDFREQUEST Request)
 {
     EHCI_CONTROLLER *c = EhciCtrlRef(Rh)->Ctrl;
     PURB urb = EhciRequestUrb(Request);
+    if (!urb) {
+        WdfRequestComplete(Request, STATUS_INVALID_PARAMETER);
+        return;
+    }
     USHORT feature = *(PUSHORT)&urb->UrbControlTransferEx.SetupPacket[2];
     USHORT port = *(PUSHORT)&urb->UrbControlTransferEx.SetupPacket[4];
     if (port >= 1u && port <= c->NumPorts) {
         ULONG p = port - 1u;
+        KIRQL irql;
+        KeAcquireSpinLock(&c->Lock, &irql);
+        if (!c->Running) {
+            KeReleaseSpinLock(&c->Lock, irql);
+            WdfRequestComplete(Request, STATUS_DEVICE_NOT_READY);
+            return;
+        }
+        EHCI_PORT_STATE *state = &c->Port[p];
         uint32_t ps = OpRead(c, EHCI_OP_PORTSC(p));
         uint32_t reg = EHCI_OP_PORTSC(p);
         switch (feature) {
         case HUB_PORT_ENABLE:         OpWrite(c, reg, EhciPortWrite(ps, 0u, EHCI_PORT_PE)); break;
         case HUB_PORT_SUSPEND:
-            if (ps & EHCI_PORT_SUSP) {
-                c->PortOp[p] = PortOpResume;
-                OpWrite(c, reg, EhciPortWrite(ps, EHCI_PORT_FPR, 0u));
+            if (EhciBeginResume(state, ps, c->Ppc != FALSE, true, EhciPortTime())) {
+                if (!(ps & EHCI_PORT_FPR)) OpWrite(c, reg, EhciPortWrite(ps, EHCI_PORT_FPR, 0u));
                 WdfTimerStart(c->PortTimer[p], WDF_REL_TIMEOUT_IN_MS(EHCI_RESUME_MS));
             }
             break;
@@ -294,10 +351,11 @@ static VOID EhciRhClearPortFeature(_In_ UCXROOTHUB Rh, _In_ WDFREQUEST Request)
         case HUB_C_PORT_CONNECTION:   OpWrite(c, reg, EhciPortWrite(ps, EHCI_PORT_CSC, 0u)); break;
         case HUB_C_PORT_ENABLE:       OpWrite(c, reg, EhciPortWrite(ps, EHCI_PORT_PEC, 0u)); break;
         case HUB_C_PORT_OVER_CURRENT: OpWrite(c, reg, EhciPortWrite(ps, EHCI_PORT_OCC, 0u)); break;
-        case HUB_C_PORT_SUSPEND:      c->SoftChange[p] &= ~SOFT_C_SUSPEND; break;
-        case HUB_C_PORT_RESET:        c->SoftChange[p] &= ~SOFT_C_RESET; break;
+        case HUB_C_PORT_SUSPEND:      state->Change = (uint16_t)(state->Change & ~SOFT_C_SUSPEND); break;
+        case HUB_C_PORT_RESET:        state->Change = (uint16_t)(state->Change & ~SOFT_C_RESET); break;
         default: break;
         }
+        KeReleaseSpinLock(&c->Lock, irql);
     }
     urb->UrbHeader.Status = USBD_STATUS_SUCCESS;
     WdfRequestComplete(Request, STATUS_SUCCESS);
@@ -313,25 +371,64 @@ static VOID EhciPortTimer(_In_ WDFTIMER Timer)
     EHCI_TIMER_CTX *t = EhciTimerCtx(Timer);
     EHCI_CONTROLLER *c = t->Ctrl;
     ULONG p = t->Port;
-    uint32_t reg = EHCI_OP_PORTSC(p);
-    uint32_t ps = OpRead(c, reg);
+    EHCI_PORT_STATE *port = &c->Port[p];
+    const uint32_t reg = EHCI_OP_PORTSC(p);
+    BOOLEAN resumed = FALSE;
+    KIRQL irql;
+    KeAcquireSpinLock(&c->Lock, &irql);
+    if (!c->Running || port->Op == PortOpNone || port->Op == PortOpResumeFailed) {
+        KeReleaseSpinLock(&c->Lock, irql);
+        return;
+    }
 
-    if (c->PortOp[p] == PortOpReset) {
+    /* A previously queued callback can race a new reset on the same timer. */
+    const uint64_t now = EhciPortTime();
+    if (now < port->Due) {
+        WdfTimerStart(Timer, -(LONGLONG)(port->Due - now));
+        KeReleaseSpinLock(&c->Lock, irql);
+        return;
+    }
+    if (port->Op == PortOpReset) {
+        const uint64_t due = port->Due;
+        uint32_t ps = OpRead(c, reg);
         OpWrite(c, reg, EhciPortWrite(ps, 0u, EHCI_PORT_PR));
+        /* Do not hold up endpoint completions while polling reset. */
+        KeReleaseSpinLock(&c->Lock, irql);
         for (ULONG i = 0; i < 400u; ++i) {
             ps = OpRead(c, reg);
             if (!(ps & EHCI_PORT_PR) && (ps & EHCI_PORT_PE || i >= 200u)) break;
             KeStallExecutionProcessor(10);
         }
+        KeAcquireSpinLock(&c->Lock, &irql);
+        if (!c->Running || port->Op != PortOpReset || port->Due != due) {
+            KeReleaseSpinLock(&c->Lock, irql);
+            return;
+        }
+        ps = OpRead(c, reg);
         if ((ps & EHCI_PORT_CCS) && !(ps & EHCI_PORT_PE)) EhciHandOff(c, p, ps);
         else EhciLog("SUNXI_EHCI: port %lu reset done, PORTSC 0x%08x\n", p + 1u, ps);
-        c->SoftChange[p] |= SOFT_C_RESET;
-    } else if (c->PortOp[p] == PortOpResume) {
-        OpWrite(c, reg, EhciPortWrite(ps, 0u, EHCI_PORT_FPR));
-        c->SoftChange[p] |= SOFT_C_SUSPEND;
+        port->Change |= SOFT_C_RESET;
+        port->Op = PortOpNone;
+    } else {
+        EHCI_HW_IO io = MakeEhciIo(c);
+        const USHORT oldChange = port->Change;
+        if (EhciFinishResume(port, &io, c->OpBase, p, c->Ppc != FALSE, now)) {
+            resumed = (oldChange & SOFT_C_SUSPEND) == 0u;
+            EhciLog("SUNXI_EHCI: port %lu resume completed\n", p + 1u);
+        } else if (port->Op == PortOpResumeCheck) {
+            WdfTimerStart(Timer, WDF_REL_TIMEOUT_IN_MS(EHCI_RESUME_SETTLE_MS));
+        } else if (port->Op == PortOpResumeFailed) {
+            EhciLog("SUNXI_EHCI: port %lu resume failed, PORTSC 0x%08x\n", p + 1u, OpRead(c, reg));
+        }
     }
-    c->PortOp[p] = PortOpNone;
-    EhciRhNotify(c);
+    ULONG mask = EhciPortChangeMaskLocked(c);
+    WDFREQUEST req = mask ? EhciTakeRhIrpLocked(c) : NULL;
+    KeReleaseSpinLock(&c->Lock, irql);
+
+    /* UCX may synchronously call EhciRhInterruptTx. Signal it only on a
+     * fresh C_SUSPEND without a parked request, never on every DPC. */
+    if (req) EhciCompleteRhIrp(req, mask);
+    else if (resumed) UcxRootHubPortChanged(c->RootHub);
 }
 
 static VOID EhciRhClearHubFeature(_In_ UCXROOTHUB Rh, _In_ WDFREQUEST Request)
@@ -355,7 +452,10 @@ static VOID EhciRhGetPortErrorCount(_In_ UCXROOTHUB Rh, _In_ WDFREQUEST Request)
 static VOID EhciRhInterruptTx(_In_ UCXROOTHUB Rh, _In_ WDFREQUEST Request)
 {
     EHCI_CONTROLLER *c = EhciCtrlRef(Rh)->Ctrl;
-    ULONG mask = EhciPortChangeMask(c);
+    KIRQL irql;
+    KeAcquireSpinLock(&c->Lock, &irql);
+    ULONG mask = EhciPortChangeMaskLocked(c);
+    KeReleaseSpinLock(&c->Lock, irql);
     if (mask) {
         EhciCompleteRhIrp(Request, mask);
         return;
@@ -369,14 +469,14 @@ static VOID EhciRhInterruptTx(_In_ UCXROOTHUB Rh, _In_ WDFREQUEST Request)
         return;
     }
     ref->Ctrl = c;
-    KIRQL irql;
     KeAcquireSpinLock(&c->Lock, &irql);
-    if (c->PendingRhIrp) {
+    if (!c->Running || c->PendingRhIrp) {
+        st = c->Running ? STATUS_DEVICE_BUSY : STATUS_CANCELLED;
         KeReleaseSpinLock(&c->Lock, irql);
-        WdfRequestComplete(Request, STATUS_DEVICE_BUSY);
+        WdfRequestComplete(Request, st);
         return;
     }
-    /* Under the lock: EhciTakeRhIrp only unmarks a request it found here. */
+    /* Under the lock: EhciTakeRhIrpLocked only unmarks a request it found here. */
     st = WdfRequestMarkCancelableEx(Request, EhciRhCancel);
     if (!NT_SUCCESS(st)) {
         KeReleaseSpinLock(&c->Lock, irql);
@@ -427,7 +527,7 @@ static BOOLEAN EhciHwStart(EHCI_CONTROLLER *c)
     if (EhciMmioRead32(c, EHCI_CAP_HCCPARAMS) & EHCI_HCC_64BIT) OpWrite(c, EHCI_OP_CTRLDSSEGMENT, 0u);
     OpWrite(c, EHCI_OP_PERIODICLISTBASE, c->PoolPa);
     OpWrite(c, EHCI_OP_ASYNCLISTADDR, c->AsyncHeadPa);
-    OpWrite(c, EHCI_OP_USBINTR, EHCI_INTR_ENABLE);
+    OpWrite(c, EHCI_OP_USBINTR, EHCI_INTR_ENABLE | (c->IsoIntr ? EHCI_STS_FLR : 0u));
     OpWrite(c, EHCI_OP_USBCMD, EHCI_CMD_ITC_1 | EHCI_CMD_ASE | EHCI_CMD_PSE | EHCI_CMD_RS);
     OpWrite(c, EHCI_OP_CONFIGFLAG, 1u);     /* every port to EHCI; full / low speed handed back */
     (void)OpRead(c, EHCI_OP_USBCMD);
@@ -435,7 +535,9 @@ static BOOLEAN EhciHwStart(EHCI_CONTROLLER *c)
         uint32_t ps = OpRead(c, EHCI_OP_PORTSC(p));
         if (c->Ppc && !(ps & EHCI_PORT_PP)) OpWrite(c, EHCI_OP_PORTSC(p), EhciPortWrite(ps, EHCI_PORT_PP, 0u));
     }
+    KeAcquireSpinLock(&c->Lock, &irql);
     c->Running = TRUE;
+    KeReleaseSpinLock(&c->Lock, irql);
     EhciLog("SUNXI_EHCI: running, %lu ports, USBSTS 0x%08x PORTSC1 0x%08x\n", c->NumPorts,
             OpRead(c, EHCI_OP_USBSTS), OpRead(c, EHCI_OP_PORTSC(0)));
     return TRUE;
@@ -444,7 +546,16 @@ static BOOLEAN EhciHwStart(EHCI_CONTROLLER *c)
 /* Stop and return the ports to the companion. */
 static VOID EhciHwStop(EHCI_CONTROLLER *c)
 {
+    KIRQL irql;
+    KeAcquireSpinLock(&c->Lock, &irql);
     c->Running = FALSE;
+    RtlZeroMemory(c->Port, sizeof(c->Port));
+    KeReleaseSpinLock(&c->Lock, irql);
+    /* All callers run at PASSIVE_LEVEL. Drain a reset poll or notification
+     * before resetting the hardware, without holding the DPC lock. */
+    for (ULONG p = 0; p < c->NumPorts; ++p) {
+        if (c->PortTimer[p]) WdfTimerStop(c->PortTimer[p], TRUE);
+    }
     if (!c->Regs) return;
     EHCI_HW_IO io = MakeEhciIo(c);
     (void)EhciHwReset(&io, c->OpBase);
@@ -465,7 +576,11 @@ static NTSTATUS EhciGetFrameNumber(_In_ UCXCONTROLLER UcxController, _Out_ PULON
 {
     EHCI_CONTROLLER *c = EhciCtrlRef(UcxController)->Ctrl;
     if (!FrameNumber) return STATUS_INVALID_PARAMETER;
-    *FrameNumber = (OpRead(c, EHCI_OP_FRINDEX) >> 3) & 0x7FFu;
+    /* Drivers compute the StartFrame of an isochronous transfer from it. */
+    KIRQL irql;
+    KeAcquireSpinLock(&c->Lock, &irql);
+    *FrameNumber = EhciFrameLocked(c);
+    KeReleaseSpinLock(&c->Lock, irql);
     return STATUS_SUCCESS;
 }
 
@@ -537,12 +652,13 @@ static NTSTATUS EhciD0Exit(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STATE Ta
 {
     UNREFERENCED_PARAMETER(Target);
     EHCI_CONTROLLER *c = EhciCtrl(Device);
-    for (ULONG p = 0; p < EHCI_MAX_PORTS; ++p) {
-        if (c->PortTimer[p]) WdfTimerStop(c->PortTimer[p], TRUE);
-        c->PortOp[p] = PortOpNone;
-    }
+    /* EHC1 has a non-wake ACPI IRQ and teardown resets the controller.
+     * D0 port resume does not establish a Dx/Sx wait-wake path. */
     EhciHwStop(c);
-    WDFREQUEST rh = EhciTakeRhIrp(c);
+    KIRQL irql;
+    KeAcquireSpinLock(&c->Lock, &irql);
+    WDFREQUEST rh = EhciTakeRhIrpLocked(c);
+    KeReleaseSpinLock(&c->Lock, irql);
     if (rh) WdfRequestComplete(rh, STATUS_CANCELLED);
     return STATUS_SUCCESS;
 }
@@ -572,6 +688,21 @@ static NTSTATUS EhciRelease(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST Translated)
 static EVT_WDF_DRIVER_DEVICE_ADD EhciDeviceAdd;
 static EVT_WDF_DRIVER_UNLOAD EhciUnload;
 
+/* A DWORD under the service's Parameters key, or fallback. */
+static ULONG EhciReadParameter(PCWSTR valueName, ULONG fallback)
+{
+    ULONG result = fallback;
+    WDFKEY key = NULL;
+    if (NT_SUCCESS(WdfDriverOpenParametersRegistryKey(WdfGetDriver(), KEY_READ, WDF_NO_OBJECT_ATTRIBUTES, &key))) {
+        UNICODE_STRING name;
+        RtlInitUnicodeString(&name, valueName);
+        ULONG value = 0u;
+        if (NT_SUCCESS(WdfRegistryQueryULong(key, &name, &value))) result = value;
+        WdfRegistryClose(key);
+    }
+    return result;
+}
+
 static NTSTATUS EhciDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT DeviceInit)
 {
     UNREFERENCED_PARAMETER(Driver);
@@ -596,9 +727,12 @@ static NTSTATUS EhciDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT Dev
     RtlZeroMemory(c, sizeof(*c));
     c->Device = device;
     KeInitializeSpinLock(&c->Lock);
+    c->BulkQueue = EhciReadParameter(L"BulkQueue", 1u) != 0u;
+    c->FullSpeed = EhciReadParameter(L"FullSpeed", 0u) != 0u;
     InitializeListHead(&c->Endpoints);
     InitializeListHead(&c->AsyncList);
     InitializeListHead(&c->PeriodicList);
+    InitializeListHead(&c->IsoList);
     InitializeListHead(&c->FreeBufs);
 
     WDF_INTERRUPT_CONFIG icfg;
@@ -609,6 +743,8 @@ static NTSTATUS EhciDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT Dev
     for (ULONG p = 0; p < EHCI_MAX_PORTS; ++p) {
         WDF_TIMER_CONFIG tcfg;
         WDF_TIMER_CONFIG_INIT(&tcfg, EhciPortTimer);
+        tcfg.UseHighResolutionTimer = TRUE;
+        tcfg.TolerableDelay = 0;
         WDF_OBJECT_ATTRIBUTES tattr;
         WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&tattr, EHCI_TIMER_CTX);
         tattr.ParentObject = device;
@@ -617,6 +753,15 @@ static NTSTATUS EhciDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT Dev
         EhciTimerCtx(c->PortTimer[p])->Ctrl = c;
         EhciTimerCtx(c->PortTimer[p])->Port = p;
     }
+
+    WDF_TIMER_CONFIG tcfg;
+    WDF_TIMER_CONFIG_INIT(&tcfg, EhciIsoTimer);
+    tcfg.AutomaticSerialization = FALSE;
+    WDF_OBJECT_ATTRIBUTES tattr;
+    WDF_OBJECT_ATTRIBUTES_INIT(&tattr);
+    tattr.ParentObject = device;
+    status = WdfTimerCreate(&tcfg, &tattr, &c->IsoTimer);
+    if (!NT_SUCCESS(status)) return status;
 
     UCX_CONTROLLER_CONFIG ucfg;
     UCX_CONTROLLER_CONFIG_INIT(&ucfg, "sunxi_ehci");
