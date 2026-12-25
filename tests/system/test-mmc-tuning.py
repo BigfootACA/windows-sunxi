@@ -35,21 +35,28 @@ typedef void VOID;
 #define STATUS_IO_DEVICE_ERROR -3
 #define STATUS_NO_MEDIA_IN_DEVICE -4
 #define STATUS_IO_TIMEOUT -5
+#define STATUS_INVALID_DEVICE_STATE -6
+#define STATUS_NOT_FOUND -7
+#define STATUS_INVALID_PARAMETER -8
+#define PASSIVE_LEVEL 0
+#define KernelMode 0
 #define NT_SUCCESS(x) ((x)>=0)
 #define RTL_NUMBER_OF(a) (sizeof(a)/sizeof(*(a)))
 #define MAXULONG UINT32_MAX
 #define TraceLoggingWrite(...) ((void)0)
 #define min(a,b) ((a)<(b)?(a):(b))
-enum { SdBusSpeedHigh=1,SdBusSpeedSDR25,SdBusSpeedDDR50,SdBusSpeedSDR50,SdBusSpeedSDR104,SdBusSpeedHS200 };
+typedef struct { long long QuadPart; } LARGE_INTEGER;
+/* The order of sdport.h: SetSpeed compares these values. */
+enum { SdBusSpeedNormal=1,SdBusSpeedHigh,SdBusSpeedSDR12,SdBusSpeedSDR25,SdBusSpeedSDR50,SdBusSpeedDDR50,SdBusSpeedSDR104,SdBusSpeedHS200 };
 """
 mock = r"""
 typedef struct {
     const MMC_VARIANT *Variant;
     int Speed, Tm4, Tuned, AtIo18, VoltageUnknown, EmmcHs200, EmmcDdr52, HsFallback;
     int UhsSdr50, UhsDdr50, UhsSdr104, NonRemovable, Sdio, HighSpeed;
-    int Current, RequestInterrupts, Stopping, RecoveryRequired;
+    int Current, RequestInterrupts, Stopping, RecoveryRequired, TuningFallback, CardAt18;
     char PmicPath[1], GpioPath[1], RailName[1], Rail18[1];
-    ULONG BusWidth, MaxHz, InputHz, ActualHz, Tm4Sm3[2], Sample, Mmio[256];
+    ULONG BusWidth, MaxHz, InputHz, ActualHz, RequestedHz, Tm4Sm3[2], Sample, Mmio[256];
 } MMC_SLOT;
 static ULONG table[2], missing;
 static int ReadInteger(int dsd,const char *key,ULONG *out,int required) {
@@ -69,9 +76,15 @@ fifo = r"""
 }
 static ULONG pos,lo,hi,bad,seen;
 static int failReset;
+static ULONG broken; /* what a tap outside the window does: 0 wrong data, 1 no end, 2 an error flag */
+static ULONG resets, waits, clock;
 static ULONG MmcRead(MMC_SLOT *s, ULONG reg) {
     assert(reg%4==0 && reg<sizeof(s->Mmio));
-    if (reg==SmRint) return IntCommandDone|IntDataDone;
+    if (reg==SmRint) {
+        ULONG tap=s->Mmio[SmSampleDelay/4]&63u;
+        if (broken && (tap<lo || tap>hi)) return broken==1 ? 0 : MMC_INT_ERROR;
+        return IntCommandDone|IntDataDone;
+    }
     if (reg==s->Variant->FifoOffset) {
         ULONG tap=s->Mmio[SmSampleDelay/4]&63u;
         ULONG i=pos++;
@@ -88,9 +101,34 @@ static void MmcWrite(MMC_SLOT *s, ULONG reg, ULONG v) {
         seen++;
         pos=0;
     }
+    if (reg==SmGctrl && (v&GctrlSoftReset)) {
+        /* What the host loses. */
+        s->Mmio[SmWidth/4]=s->Mmio[SmBlockSize/4]=s->Mmio[SmByteCount/4]=s->Mmio[SmThreshold/4]=0;
+        s->Mmio[SmCrcDetect/4]=s->Mmio[SmDriveDelay/4]=s->Mmio[SmSampleDelay/4]=s->Mmio[SmTiming/4]=0;
+        resets++;
+        v&=~(GctrlSoftReset|GctrlFifoReset|GctrlDmaReset);
+    }
     s->Mmio[reg/4]=v;
 }
-static ULONGLONG KeQueryInterruptTime(void) { static ULONGLONG now; return ++now; }
+static ULONGLONG KeQueryInterruptTimePrecise(ULONGLONG *counter) { static ULONGLONG now; *counter=0; return now+=100; }
+static int KeGetCurrentIrql(void) { return PASSIVE_LEVEL; }
+static int KeDelayExecutionThread(int mode,int alertable,LARGE_INTEGER *wait) {
+    (void)mode;(void)alertable;
+    assert(wait->QuadPart<0);
+    waits++;
+    return 0;
+}
+static void KeStallExecutionProcessor(ULONG us) { (void)us; assert(0); }
+static int MmcUpdateClock(MMC_SLOT *s,int gate) { (void)s; assert(!gate); return 0; }
+static NTSTATUS MmcClock(MMC_SLOT *s,ULONG hertz) { clock=hertz; s->ActualHz=hertz<50000000u?hertz:50000000u; return STATUS_SUCCESS; }
+static int providers, voltageBroken;
+static NTSTATUS MmcPowerVoltage(MMC_SLOT *s,int io18) {
+    assert(io18);
+    if (!providers) return STATUS_NOT_FOUND;
+    if (voltageBroken) { s->VoltageUnknown=1; return STATUS_IO_DEVICE_ERROR; }
+    s->AtIo18=1;
+    return STATUS_SUCCESS;
+}
 #define MediaAbsent(s) 0
 #define SunxiPoll32(...) (failReset && seen ? -1:0)
 """
@@ -156,22 +194,80 @@ int main(void) {
     failReset=0;
     s=base;s.Variant=&Vendor53;s.Speed=SdBusSpeedSDR104;
     MmcWrite(&s,SmWidth,1);
+    MmcWrite(&s,SmBlockSize,512);MmcWrite(&s,SmByteCount,1024);
     lo=0;hi=11;bad=15;
     assert(TuneSd(&s)==0 && s.Sample==6);
-    puts("PASS TM4 table, phases, CMD21 every word, narrow window rejection, failed FIFO recovery, SD CMD19");
+    /* A block that does not end, or ends with an error: the host is reset, keeps its
+     * settings, and the window is found all the same. */
+    for (broken=1;broken<=2;broken++) {
+        MMC_SLOT t=s;
+        t.Tuned=0;resets=waits=0;
+        MmcWrite(&t,SmDriveDelay,BIT32(16));
+        assert(TuneSd(&t)==0 && t.Tuned && t.Sample==6 && !t.TuningFallback);
+        assert(resets==52 && waits==52);
+        assert(MmcRead(&t,SmWidth)==1 && MmcRead(&t,SmDriveDelay)==BIT32(16));
+        assert(MmcRead(&t,SmBlockSize)==512 && MmcRead(&t,SmByteCount)==1024);
+    }
+    broken=0;
+    /* No window: an SD card goes on at 50 MHz, and is not tuned again. */
+    hi=10;s.RequestedHz=208000000;clock=0;
+    assert(TuneSd(&s)==0 && !s.Tuned && s.TuningFallback && s.Speed==SdBusSpeedSDR25 && clock==208000000u);
+    seen=0;
+    assert(TuneSd(&s)==0 && !seen);
+    /* The PMIC driver may start after this one. The first look at a card that is
+     * already at 1.8 V must not fail for it: sdport would start the card with clock 0. */
+    s=base;s.Variant=&Vendor53;s.UhsSdr50=s.UhsDdr50=s.UhsSdr104=s.CardAt18=1;s.AtIo18=0;
+    s.Speed=SdBusSpeedNormal;s.RequestedHz=400000;providers=0;clock=0;
+    MmcWrite(&s,SmWidth,1);
+    for (int speed=SdBusSpeedSDR50;speed<=SdBusSpeedSDR104;speed+=2) {
+        MMC_SLOT t=s;
+        assert(SetSpeed(&t,speed)==0 && t.TuningFallback && t.Speed==SdBusSpeedSDR25 && !t.AtIo18 && clock==400000u);
+        assert(SetClock(&t,208000)==0 && clock==208000000u);
+        seen=0;
+        assert(TuneSd(&t)==0 && !seen);
+        /* It is there when sdport starts the card. */
+        providers=1;
+        assert(SetSpeed(&t,speed)==0 && !t.TuningFallback && t.Speed==speed && t.AtIo18);
+        lo=0;hi=11;bad=15;
+        assert(TuneSd(&t)==0 && t.Tuned && t.Sample==6);
+        providers=0;
+    }
+    /* DDR50 samples both edges, so 50 MHz SDR is no way out, and neither is it with the IO in between. */
+    {
+        MMC_SLOT t=s;
+        assert(SetSpeed(&t,SdBusSpeedDDR50)==STATUS_NOT_FOUND && !t.TuningFallback && t.Speed==SdBusSpeedNormal);
+        providers=voltageBroken=1;
+        assert(SetSpeed(&t,SdBusSpeedSDR104)==STATUS_IO_DEVICE_ERROR && !t.TuningFallback);
+        voltageBroken=0;
+    }
+    /* sdport starts a card with clock 0 after a failed first look. */
+    s.AtIo18=1;
+    assert(SetSpeed(&s,SdBusSpeedSDR104)==0);
+    assert(SetClock(&s,0)==0 && s.RequestedHz==208000000u && clock==208000000u);
+    assert(SetSpeed(&s,SdBusSpeedNormal)==0 && SetClock(&s,0)==0 && clock==25000000u);
+    assert(SetClock(&s,400)==0 && clock==400000u);
+    assert(SetClock(&s,MAXULONG)==STATUS_INVALID_PARAMETER);
+    puts("PASS TM4 table, phases, CMD21 every word, narrow window rejection, failed FIFO recovery, host reset, SD CMD19 and its fallback, late voltage providers, clock 0");
 }
 """
+# The SdSetClock case of BusOperationImpl as a function.
+setclock = ("""
+typedef struct { struct { ULONG FrequencyKhz; } Parameters; } SDPORT_BUS_OPERATION;
+static NTSTATUS SetClock(MMC_SLOT *slot, ULONG khz) {
+    SDPORT_BUS_OPERATION op = {{khz}}, *Op = &op;
+""", "}\n")
 source = ''.join([preamble, part(regs, '#define BIT32', '} MMC_VARIANT;'), '} MMC_VARIANT;',
                   part(platform, 'static const MMC_VARIANT Vendor46', 'static const MMC_VARIANT Vendor56'),
-                  part(uhs, 'static const ULONG SdPattern', 'static BOOLEAN ReadTuningBlock'), mock,
+                  part(uhs, 'static const ULONG SdPattern', '// The card still works on'), mock,
                   part(platform, '        const BOOLEAN io18 =', '    }\n    Slot->AtIo18'), fifo,
-                  part(uhs, 'static BOOLEAN NeedsTuning', '// sdport may probe'),
-                  part(uhs, 'static ULONG SpeedLimit', 'static NTSTATUS SetSpeed'),
-                  uhs[uhs.index('static BOOLEAN ReadTuningBlock'):],
+                  part(uhs, 'static BOOLEAN MmcUhsCapable', '// sdport may probe'),
+                  part(uhs, 'static ULONG SpeedLimit', '// SD Physical Layer'),
+                  setclock[0], part(driver, '        if (Op->Parameters.FrequencyKhz', '    case SdSetVoltage:'), setclock[1],
+                  uhs[uhs.index('static VOID TuningSettle'):],
                   part(driver, 'static ULONG ReportedBusHz', 'static VOID TraceBusState'), main])
 with tempfile.TemporaryDirectory() as tmp:
     test = Path(tmp) / "tuning"
-    subprocess.run(['cc', '-x', 'c', '-std=c11', '-Wall', '-Wextra', '-Werror', '-O1',
+    subprocess.run(['cc', '-x', 'c', '-std=c11', '-Wall', '-Wextra', '-Werror', '-Wno-unused-variable', '-O1',
                     '-fsanitize=address,undefined', '-fno-sanitize-recover=all', '-', '-o', test],
                    input=source, text=True, check=True)
     subprocess.run([test], check=True)

@@ -5,7 +5,7 @@ Class=SDHost
 ClassGuid={a0a588a4-c46f-4b37-b7ea-c82fe89870c6}
 Provider=%ProviderName%
 CatalogFile=sunxi_mmc.cat
-DriverVer=12/22/2026,24.1.0.17
+DriverVer=12/24/2026,24.1.0.25
 PnpLockdown=1
 
 [Manufacturer]

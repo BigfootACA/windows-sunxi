@@ -10,13 +10,15 @@ static BOOLEAN NeedsTuning(const MMC_SLOT *s)
 }
 
 // sdport may probe at 1.8 V, cycle the slot, then replay its cached CMD6
-// selection without another check or CMD11. Translate only group 1 for
-// a memory card at known 3.3 V. This excludes ACMD6, SDIO and MMC.
+// selection without another check or CMD11. The supply of the card stays on
+// (it also feeds VCC-IO), so a card that took CMD11 is still at 1.8 V then:
+// CardAt18, and SetSpeed brings the IO to 1.8 V as well. For a memory card at
+// known 3.3 V translate group 1. This excludes ACMD6, SDIO and MMC.
 static BOOLEAN StaleUhsSwitch(const MMC_SLOT *s, const SDPORT_COMMAND *cmd)
 {
     ULONG function = cmd->Argument & 15;
     return MmcUhsCapable(s) && s->HighSpeed && !s->AtIo18 && !s->VoltageUnknown &&
-        cmd->Index == 6 && cmd->Class != SdCommandClassApp && (cmd->Argument & BIT32(31)) &&
+        !s->CardAt18 && cmd->Index == 6 && cmd->Class != SdCommandClassApp && (cmd->Argument & BIT32(31)) &&
         function >= 2 && function <= 4 && cmd->TransferDirection == SdTransferDirectionRead &&
         cmd->Length == 64 && cmd->TransferMethod == SdTransferMethodPio && cmd->DataBuffer;
 }
@@ -103,11 +105,32 @@ static NTSTATUS SetSpeed(MMC_SLOT *s, SDPORT_BUS_SPEED speed)
     default: return STATUS_NOT_SUPPORTED;
     }
     if (!MmcUhsCapable(s)) return STATUS_SUCCESS;
+    if (speed >= SdBusSpeedSDR50 && s->CardAt18 && !s->AtIo18 && !s->HsFallback) {
+        // CMD6 has just selected the mode. No CMD11: the card is at 1.8 V.
+        NTSTATUS status = MmcPowerVoltage(s, TRUE);
+        ULONG requested = (ULONG)speed;
+        TraceLoggingWrite(SunxiTrace,"SdCardAt18",TraceLoggingUInt32(requested,"Speed"),
+            TraceLoggingHexInt32(status,"Status"));
+        if (!NT_SUCCESS(status)) {
+            // Windows does not know that the slot needs the PMIC: at boot its
+            // driver may start after this one.
+            // While it is not there the IO stays as it is, and the card
+            // works at 50 MHz as after a failed tuning. sdport sets the speed
+            // again when it starts the card: the next try. An error here would
+            // leave sdport without the clock of the card.
+            if (s->VoltageUnknown || speed == SdBusSpeedDDR50) return status;
+            s->Tuned = FALSE;
+            s->TuningFallback = TRUE;
+            s->Speed = SdBusSpeedSDR25;
+            return s->RequestedHz ? MmcClock(s, s->RequestedHz) : STATUS_SUCCESS;
+        }
+    }
     if (speed >= SdBusSpeedSDR50 && (!s->AtIo18 || s->VoltageUnknown)) {
         if (!s->HsFallback || s->VoltageUnknown) return STATUS_INVALID_DEVICE_STATE;
         speed = SdBusSpeedHigh;
     }
     if (speed != s->Speed) s->Tuned = FALSE;
+    s->TuningFallback = FALSE;
     s->Speed = speed;
     return s->RequestedHz ? MmcClock(s, s->RequestedHz) : STATUS_SUCCESS;
 }
@@ -132,7 +155,58 @@ static const ULONG MmcPattern[] = {
     0xffffbbbb, 0xffff77ff, 0xff7777ff, 0xeeddbb77
 };
 
-static BOOLEAN ReadTuningBlock(MMC_SLOT *s, BOOLEAN emmc8)
+typedef struct _MMC_TUNING_FAILURES {
+    ULONG Late;         // Blocks that ended by the deadline
+    ULONG Errors;       // Blocks that ended by an error flag
+    ULONG FirstRaw;     // RINT of the first failed block
+    ULONG FirstWords;   // Words the first failed block delivered
+    ULONG LastRaw;
+    ULONG LastWords;
+} MMC_TUNING_FAILURES;
+
+// The card still works on a tuning command that failed at the host, and it
+// ignores the next command until its block is out (0.3 ms on a tested card,
+// 150 ms / 40 at most).
+static VOID TuningSettle(VOID)
+{
+    LARGE_INTEGER wait;
+    if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
+        wait.QuadPart = -40000;
+        (void)KeDelayExecutionThread(KernelMode, FALSE, &wait);
+    } else {
+        for (ULONG i = 0; i < 80; ++i) KeStallExecutionProcessor(50);
+    }
+}
+
+// A block that failed can leave the data state machine busy, and a FIFO reset
+// alone does not end that: every later sample point then fails too. Reset the
+// host and put back what the reset loses, as SunxiSmhcDxe does. The clock of
+// the card runs on, so the card can finish.
+static VOID TuningReset(MMC_SLOT *s, ULONG raw, ULONG words, MMC_TUNING_FAILURES *f)
+{
+    static const ULONG Kept[] = {
+        SmWidth, SmBlockSize, SmByteCount, SmThreshold, SmCrcDetect,
+        SmDriveDelay, SmSampleDelay, SmTiming
+    };
+    ULONG value[RTL_NUMBER_OF(Kept)];
+    const ULONG bits = GctrlSoftReset | GctrlFifoReset | GctrlDmaReset;
+    if (f->Late + f->Errors == 0) {
+        f->FirstRaw = raw;
+        f->FirstWords = words;
+    }
+    f->LastRaw = raw;
+    f->LastWords = words;
+    if (raw & MMC_INT_ERROR) ++f->Errors; else ++f->Late;
+    for (ULONG i = 0; i < RTL_NUMBER_OF(Kept); ++i) value[i] = MmcRead(s, Kept[i]);
+    MmcWrite(s, SmGctrl, MmcRead(s, SmGctrl) | bits);
+    (void)SunxiPoll32(&s->Mmio, SmGctrl, bits, 0, 10000);
+    for (ULONG i = 0; i < RTL_NUMBER_OF(Kept); ++i) MmcWrite(s, Kept[i], value[i]);
+    (void)MmcUpdateClock(s, FALSE);
+    TuningSettle();
+    MmcWrite(s, SmRint, MAXULONG & ~(IntSdio | MMC_INT_CARD));
+}
+
+static BOOLEAN ReadTuningBlock(MMC_SLOT *s, BOOLEAN emmc8, MMC_TUNING_FAILURES *f)
 {
     ULONG i = 0;
     const ULONG *pattern = emmc8 ? MmcPattern : SdPattern;
@@ -145,13 +219,14 @@ static BOOLEAN ReadTuningBlock(MMC_SLOT *s, BOOLEAN emmc8)
     MmcWrite(s, SmArgument, 0);
     MmcWrite(s, SmCommand, CmdStart | CmdWaitData | CmdResponse | CmdCrc | CmdData | cmdIdx);
     BOOLEAN match = TRUE;
-    ULONGLONG deadline = KeQueryInterruptTime() + 10000; // 1 ms at UHS/HS200 speeds
+    // 40 blocks take at most 150 ms. KeQueryInterruptTime moves in clock ticks
+    // that are longer than this limit, so use the precise time.
+    ULONGLONG counter, start = KeQueryInterruptTimePrecise(&counter);
+    ULONG raw;
     do {
-        ULONG raw = MmcRead(s, SmRint);
+        raw = MmcRead(s, SmRint);
         if (raw & MMC_INT_ERROR) {
-            MmcWrite(s, SmGctrl, ctrl | GctrlFifoReset);
-            (void)SunxiPoll32(&s->Mmio, SmGctrl, GctrlFifoReset, 0, 100);
-            MmcWrite(s, SmRint, MAXULONG & ~(IntSdio | MMC_INT_CARD));
+            TuningReset(s, raw, i, f);
             return FALSE;
         }
         if (i < words && !(MmcRead(s, SmStatus) & StatusFifoEmpty)) {
@@ -162,10 +237,8 @@ static BOOLEAN ReadTuningBlock(MMC_SLOT *s, BOOLEAN emmc8)
         if (i == words &&
             (raw & (IntCommandDone | IntDataDone)) == (IntCommandDone | IntDataDone))
             return match;
-    } while (KeQueryInterruptTime() < deadline);
-    MmcWrite(s, SmGctrl, ctrl | GctrlFifoReset);
-    (void)SunxiPoll32(&s->Mmio, SmGctrl, GctrlFifoReset, 0, 100);
-    MmcWrite(s, SmRint, MAXULONG & ~(IntSdio | MMC_INT_CARD));
+    } while (KeQueryInterruptTimePrecise(&counter) - start < 40000u);
+    TuningReset(s, raw, i, f);
     return FALSE;
 }
 
@@ -173,6 +246,7 @@ static NTSTATUS TuneSd(MMC_SLOT *s)
 {
     if (s->HsFallback && !s->AtIo18 && !s->VoltageUnknown && s->Speed == SdBusSpeedHigh)
         return STATUS_SUCCESS; // The negotiated HS mode does not use CMD19.
+    if (s->TuningFallback) return STATUS_SUCCESS;
     const BOOLEAN emmc8 = (s->Speed == SdBusSpeedHS200) ||
         (s->EmmcHs200 && s->AtIo18 && !s->VoltageUnknown && MmcRead(s, SmWidth) == 2u && s->ActualHz > 52000000u);
     const ULONG wantWidth = emmc8 ? 2u : 1u;
@@ -188,6 +262,7 @@ static NTSTATUS TuneSd(MMC_SLOT *s)
     ULONG threshold = MmcRead(s, SmThreshold);
     ULONG block = MmcRead(s, SmBlockSize), count = MmcRead(s, SmByteCount);
     ULONG best = 0, width = 0, run = 0;
+    MMC_TUNING_FAILURES failures = { 0 };
     NTSTATUS status = STATUS_IO_DEVICE_ERROR;
     s->Tuned = FALSE;
     MmcWrite(s, SmBlockSize, blkBytes);
@@ -199,7 +274,7 @@ static NTSTATUS TuneSd(MMC_SLOT *s)
             break;
         }
         SampleDelay(s, tap);
-        if (ReadTuningBlock(s, emmc8) && ReadTuningBlock(s, emmc8)) {
+        if (ReadTuningBlock(s, emmc8, &failures) && ReadTuningBlock(s, emmc8, &failures)) {
             if (++run > width) {
                 width = run;
                 best = tap + 1 - run;
@@ -211,7 +286,7 @@ static NTSTATUS TuneSd(MMC_SLOT *s)
     ULONG center = best + width / 2;
     if (status != STATUS_NO_MEDIA_IN_DEVICE && width >= 12) {
         SampleDelay(s, center);
-        if (ReadTuningBlock(s, emmc8)) status = STATUS_SUCCESS;
+        if (ReadTuningBlock(s, emmc8, &failures)) status = STATUS_SUCCESS;
     }
     MmcWrite(s, SmThreshold, threshold);
     MmcWrite(s, SmGctrl, ctrl | GctrlFifoReset);
@@ -232,8 +307,20 @@ static NTSTATUS TuneSd(MMC_SLOT *s)
         MmcWrite(s, SmCrcDetect, crc);
         MmcWrite(s, SmSampleDelay, sample);
     }
+    if (status == STATUS_IO_DEVICE_ERROR && !emmc8) {
+        // sdport gives the card up when tuning fails. SDR50 and SDR104 work
+        // from 0 Hz on, and up to 50 MHz the fixed phases do: go on there.
+        s->TuningFallback = TRUE;
+        s->Speed = SdBusSpeedSDR25;
+        status = MmcClock(s, s->RequestedHz);
+        if (!NT_SUCCESS(status)) s->TuningFallback = FALSE;
+    }
     TraceLoggingWrite(SunxiTrace,"SdTuning",TraceLoggingUInt32(best,"First"),
         TraceLoggingUInt32(width,"Width"),TraceLoggingUInt32(center,"Tap"),
+        TraceLoggingUInt32(failures.Late,"Late"),TraceLoggingUInt32(failures.Errors,"Errors"),
+        TraceLoggingHexUInt32(failures.FirstRaw,"FirstRaw"),TraceLoggingUInt32(failures.FirstWords,"FirstWords"),
+        TraceLoggingHexUInt32(failures.LastRaw,"LastRaw"),TraceLoggingUInt32(failures.LastWords,"LastWords"),
+        TraceLoggingUInt32(s->TuningFallback,"Fallback"),
         TraceLoggingHexInt32(status,"Status"));
     return status;
 }

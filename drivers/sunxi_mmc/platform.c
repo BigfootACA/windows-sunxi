@@ -394,6 +394,7 @@ static NTSTATUS SwitchVoltage(MMC_SLOT *slot, BOOLEAN io18)
     if (NT_SUCCESS(status)) {
         slot->VoltageUnknown = FALSE;
         slot->AtIo18 = io18;
+        if (io18 && command11) slot->CardAt18 = TRUE;
     } else {
         MmcWrite(slot, SmClock, clock & ~ClockEnable);
         (void)MmcUpdateClock(slot,command11);

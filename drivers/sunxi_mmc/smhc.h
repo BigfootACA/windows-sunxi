@@ -99,6 +99,8 @@ typedef struct {
     BOOLEAN FixedIo18;
     BOOLEAN AtIo18;
     BOOLEAN VoltageUnknown;
+    BOOLEAN CardAt18;                   // the card signals at 1.8 V, whatever the IO is at
+    BOOLEAN TuningFallback;             // no sample point found: SDR50/SDR104 at 50 MHz
     BOOLEAN VoltageArmed;
     BOOLEAN TransferDone;
     BOOLEAN Dma;

@@ -10,7 +10,7 @@
 | **Hardware ID / Binding** | `ACPI\RADXA210` |
 | **Windows Setup Class** | SDHost (`{a0a588a4-c46f-4b37-b7ea-c82fe89870c6}`) |
 | **Driver Model** | sdport Miniport (SD, eMMC & SDIO protocol and child device enumeration) |
-| **Verification** | Radxa Cubie A7Z & CM-A7 (SD boot, I/O & hotplug verified on hardware) |
+| **Verification** | Verified on Radxa Cubie A7Z (SD boot, I/O, hotplug) and CM-A7 (SD reads, controller restart) |
 
 Legend: ✅ Board-verified · 🟡 Build-only / Partial · 🚧 In progress · ⏳ Planned · ⏸️ Paused
 
@@ -19,9 +19,11 @@ Legend: ✅ Board-verified · 🟡 Build-only / Partial · 🚧 In progress · �
 | Feature | Status | Notes |
 |---|---|---|
 | SD / eMMC Basic I/O & Boot | ✅ | Verified on both A7Z & CM-A7; sync 4K write improved `21.8×` (`24.6 → 535.4 IOPS`); `24.1.0.17` fixes non-UHS timing/IDMA reset with 160 MB 4-worker mixed-block stress passing SHA256 and zero storage warnings on CM-A7 |
-| SD Card Runtime Hotplug | ✅ | Verified drive recovery after hot-unplug/replug with 4 MiB readback verification |
-| 1.8 V Signaling (UHS-I SDR50/SDR104/DDR50 & eMMC HS200) | 🚧 | CMD11 & 400 MHz handoff tested; second-pass 1.8 V retention and `SDC2` `tm4` delay calibration in progress |
+| SD Card Runtime Hotplug | ✅ | On the A7Z the drive returns after unplug and replug, with a matching 4 MiB readback. Needs a card-detect pin (`cd-gpios`); the CM-A7 slot has none, so removal is not detected there |
+| SD Card UHS-I (1.8 V, SDR104 at 200 MHz) | 🚧 | `24.1.0.23` and `24.1.0.24` pass on the A7Z: sequential read `22.4 → 81 MB/s`, 1.4 GB read without errors, slot restart works; if no sample point is found, the card goes on at 50 MHz. `24.1.0.25` fixes a card that does not start (Code 10, `STATUS_IO_TIMEOUT`) after the first switch to 1.8 V fails: it works at 50 MHz first and goes to 1.8 V when the speed is set the next time. Verified against the old code with a forced failure; the same error was seen once at boot without a trace, probably because the PMIC driver started late; SDR104 at about 82 MB/s after a cold boot of the A7Z. UHS writes are not tested yet. The CM-A7 device tree sets `no-1-8-v`, so its slot stays in high-speed mode: `24.1.0.24` reads 2.25 GiB there at 21 MB/s, two passes over the same 1 GiB match, no storage warnings |
+| eMMC HS200 | 🚧 | `SDC2` (`v4p6x`) `tm4` delay calibration in progress |
 
 ## Known Limitations & Notes
 
-- Runs stably in standard/high-speed modes; full UHS-I SDR104 and eMMC HS200 tuning is ongoing.
+- The SD card supply also feeds other parts of the board and must stay on. A card that was switched to 1.8 V stays there until the board loses power; the driver recognizes it through CMD6 and brings the host IO to 1.8 V without CMD11.
+- eMMC runs in high-speed mode; HS200 tuning is ongoing.

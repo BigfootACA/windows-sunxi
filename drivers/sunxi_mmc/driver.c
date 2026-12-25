@@ -228,7 +228,6 @@ static NTSTATUS Initialize(_In_ PVOID Extension, _In_ PHYSICAL_ADDRESS PhysicalB
     if (NT_SUCCESS(status)) status = ResetController(slot, GctrlSoftReset | GctrlFifoReset | GctrlDmaReset);
 
     TraceLoggingWrite(SunxiTrace,"DbgStatus",TraceLoggingHexUInt32(MmcRead(slot, SmStatus),"Status"));
-    if (!slot->CdPath[0]) slot->NativeCardDetect = TRUE;
     if (!NT_SUCCESS(status)) {
         FreeDescriptors(slot);
         if (slot->BusyTimer) {
@@ -359,6 +358,7 @@ static BOOLEAN MmcCardPresent(_In_ PVOID Extension)
                     slot->TransferDone = FALSE;
                     slot->Tuned = FALSE;
                     slot->HsFallback = FALSE;
+                    slot->CardAt18 = FALSE;          // no contact, no power
                     slot->VoltageArmed = FALSE;
                     if (slot->Current && NT_SUCCESS(slot->ResetStatus)) {
                         slot->ResetStatus = STATUS_NO_MEDIA_IN_DEVICE;
@@ -373,7 +373,9 @@ static BOOLEAN MmcCardPresent(_In_ PVOID Extension)
         }
         return slot->CdPresent;
     }
-    p = slot->NativeCardDetect && (MmcRead(slot, SmStatus) & StatusCardPresent) != 0;
+    // A slot without any card detect (broken-cd) always counts as occupied.
+    // DAT3 is no substitute: it carries data once the card uses four bits.
+    p = !slot->NativeCardDetect || (MmcRead(slot, SmStatus) & StatusCardPresent) != 0;
     TraceLoggingWrite(SunxiTrace,"DbgCd",TraceLoggingUInt32(p,"Present"));
     if (MMC_DBG_OK()) {
         ULONG slotNo = MMC_DBG_SLOT, present = p, nonRem = FALSE, native = slot->NativeCardDetect;
@@ -497,7 +499,12 @@ static NTSTATUS BusOperationImpl(_In_ PVOID Extension, _In_ PSDPORT_BUS_OPERATIO
     }
     case SdSetClock:
         if (Op->Parameters.FrequencyKhz > MAXULONG / 1000) return STATUS_INVALID_PARAMETER;
-        slot->RequestedHz = Op->Parameters.FrequencyKhz * 1000;
+        // sdport asks for 0 when an error ended its first look at the card
+        // before it had worked out the clock. It then starts the card with
+        // that 0 and never sets another one; it turns the card off with
+        // SdSetPower. Use what the selected bus speed allows.
+        slot->RequestedHz = Op->Parameters.FrequencyKhz ? Op->Parameters.FrequencyKhz * 1000 :
+            SpeedLimit(slot->Speed);
         return MmcClock(slot, slot->RequestedHz);
     case SdSetVoltage:
         return Op->Parameters.Voltage == SdBusVoltage33 ||

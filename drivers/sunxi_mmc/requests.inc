@@ -390,10 +390,11 @@ static PSDPORT_REQUEST TakeRequest(MMC_SLOT *slot, NTSTATUS status)
     slot->Current = NULL;
     slot->BusyWait = FALSE;
     slot->TransferDone = NT_SUCCESS(status) && request->Type == SdRequestTypeCommandWithTransfer;
-    // A warm rebind can get S18A=0. Some SD cards still list all UHS
-    // functions in CMD6 check mode. sdport then selects function 3 without
-    // issuing CMD11. Expose only the functions usable at the current voltage
-    // in group 1 of the 64-byte SD switch status (bits 415:400).
+    // A card left at 1.8 V (warm reset, slot restart) answers S18A=0, and
+    // CMD11 is not for it. It lists SDR50, SDR104 and DDR50 in CMD6 check mode
+    // only while it signals at 1.8 V, in group 1 of the 64-byte switch status
+    // (bits 415:400). sdport then selects such a function without CMD11. Hide
+    // them when the IO cannot follow the card to 1.8 V.
     const SDPORT_COMMAND *cmd = &request->Command;
     if (slot->TransferDone && StaleUhsSwitch(slot, cmd)) {
         // Report the card's real selection. Never raise the clock to UHS.
@@ -406,8 +407,12 @@ static PSDPORT_REQUEST TakeRequest(MMC_SLOT *slot, NTSTATUS status)
         cmd->Index == 6 && cmd->Class != SdCommandClassApp && !(cmd->Argument & BIT32(31)) &&
         cmd->TransferDirection == SdTransferDirectionRead && cmd->Length == 64 &&
         cmd->TransferMethod == SdTransferMethodPio && cmd->DataBuffer) {
-        cmd->DataBuffer[12] = 0;
-        cmd->DataBuffer[13] &= 3;
+        slot->CardAt18 = (cmd->DataBuffer[13] & 0x1c) != 0 && !slot->VoltageUnknown &&
+            slot->PmicPath[0] && slot->GpioPath[0] && (slot->RailName[0] || slot->Rail18[0]);
+        if (!slot->CardAt18) {
+            cmd->DataBuffer[12] = 0;
+            cmd->DataBuffer[13] &= 3;
+        }
     }
     if (slot->VoltageCommand) slot->VoltageArmed = NT_SUCCESS(status);
     request->RequiredEvents = 0;
