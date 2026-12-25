@@ -24,6 +24,9 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Install libjpeg (reference decoder of the JPEG encoder test)
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libjpeg-dev
+
       - name: Run kernel host C/Python unit tests and script syntax checks
         run: bash tools/ci/run-host-tests.sh
 
