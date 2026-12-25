@@ -9,8 +9,7 @@
  * Build (llvm-mingw): aarch64-w64-mingw32-clang -O2 -o deinterlacer-ioctl-test.exe
  *   deinterlacer-ioctl-test.c -I../../drivers/sunxi_deinterlacer -lcfgmgr32
  *
- * What the cases expect (to be confirmed on the board, see
- * drivers/sunxi_deinterlacer/PLAN.md "Board checks"):
+ * What the cases expect (docs/en/status/sunxi_deinterlacer.md has the results):
  *   weave    the two fields woven back: output == input
  *   bob      one field kept, the other interpolated: on a vertical ramp
  *            the interpolated lines are within a few codes of the input
