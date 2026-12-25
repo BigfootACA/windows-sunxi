@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-2.0-or-later
-# Linux-hosted ARM64X build of the 64-bit user mode libraries of sunxi_gpu.
+# Linux-hosted ARM64X build of the 64-bit user mode libraries of sunxi_gpu and
+# of the video encoder MFT of sunxi_cedar_ve.
 #
 # Windows loads the same 64-bit driver libraries into ARM64 processes and into
 # emulated x64 processes. An ARM64 library cannot be loaded by the latter, so
@@ -10,7 +11,8 @@
 # Run tools/mesa-g1-arm64.sh first (or have its two build trees up to date).
 # Output in $root/out/umd-arm64x:
 #   sunxi_gpu_umd.dll, sunxi_gpu_wgl.dll, vulkan_powervr_mesa.dll,
-#   sunxi_gpu_opencl.dll, sunxi_gpu_d3d12.dll, sunxi_video_mft.dll
+#   sunxi_gpu_opencl.dll, sunxi_gpu_d3d12.dll, sunxi_video_mft.dll,
+#   sunxi_ve_encoder.dll (part of the sunxi_cedar_ve package)
 # Environment: WDK_INCLUDE, MESA_PRECOMP_BIN, LLVM_MINGW_BIN, G1_JOBS as there.
 set -euo pipefail
 
@@ -97,6 +99,8 @@ halves sunxi_video_mft clang -O2 -std=c11 -I"$p" -Idrivers/sunxi_cedar_ve -- "$p
 halves sunxi_video_mft clang++ -O2 -std=c++17 -fno-exceptions -fno-rtti -I"$p" -Idrivers/sunxi_cedar_ve -- \
     "$d"/{sunxi_video_mft,video_mft_decode,video_mft_output}.cpp
 link sunxi_video_mft "$d/sunxi_video_mft.def" -ld3d11 -ldxgi -lmfplat -lmfuuid -luuid -lole32 -ladvapi32
+halves sunxi_ve_encoder clang++ -O2 -std=c++17 -Wall -Wextra -Werror -Idrivers/sunxi_cedar_ve -- "$d"/{sunxi_ve_encoder,ve_encoder_slot}.cpp
+link sunxi_ve_encoder "$d/sunxi_ve_encoder.def" -lmfplat -lmfuuid -ldxgi -ld3d11 -lcfgmgr32 -lstrmiids -lole32 -luuid -ladvapi32
 
 for f in "$out"/*.dll; do
     llvm-strip --strip-unneeded "$f"

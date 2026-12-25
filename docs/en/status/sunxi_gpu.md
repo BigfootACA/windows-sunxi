@@ -64,7 +64,7 @@ Legend: ✅ Board-verified · 🟡 Partial / Hardware- or scope-limited · 🚧 
 | **OpenGL (WGL)** | **OpenGL `4.0` Core & Compatibility** (+ GL 4.2–4.4 ARB) | ✅ | ✅ | Native PowerVR WGL ICD with software FP64/INT64, `ARB_tessellation_shader`, `ARB_draw_indirect`, `ARB_base_instance`, `ARB_texture_query_lod`, SSBO/ImageStore/Atomic, `ARB_timer_query`, and persistent shader cache |
 | **OpenCL** | **OpenCL `3.0` / `1.2`** (PowerVR CDM) | ✅ | ✅ | Universal DCH OpenCL ICD with OpenCL C → NIR & SPIR-V 1.5 IL, 2D/3D Images, `cl_khr_d3d11_sharing`, and `cl_khr_gl_sharing` |
 
-Emulated x64 programs (`1.0.0.817`, A7Z): D3D9, D3D11, D3D12, OpenGL and OpenCL create a hardware device and draw or compute correctly; Vulkan passes compute, clear, HDR and zero-copy window output tests, drawing with a graphics pipeline has not been tested on its own; the D3D12 and D3D11 edge tests pass in full. D3D11 DXVA H.264 hardware decoding in x64 programs (3 clips, 800 frames) matches ARM64 frame by frame; other video formats, video encode and speed have not been tested.
+Emulated x64 programs (`1.0.0.817`, A7Z): D3D9, D3D11, D3D12, OpenGL and OpenCL create a hardware device and draw or compute correctly; Vulkan passes compute, clear, HDR and zero-copy window output tests, drawing with a graphics pipeline has not been tested on its own; the D3D12 and D3D11 edge tests pass in full. Hardware video decoding in x64 programs matches ARM64 frame by frame: H.264 (3 clips, 800 frames), HEVC, VP8, VP9, MPEG-1/2, MJPEG, MPEG-4 and H.263 (60 frames each); hardware video encoding needs `sunxi_cedar_ve` `22.0.0.117`; speed has not been measured systematically.
 
 ---
 

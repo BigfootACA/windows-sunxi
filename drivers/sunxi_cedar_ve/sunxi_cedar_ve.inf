@@ -5,7 +5,7 @@ Class=Media
 ClassGuid={4d36e96c-e325-11ce-bfc1-08002be10318}
 Provider=%Provider%
 CatalogFile=sunxi_cedar_ve.cat
-DriverVer=12/23/2026,22.0.0.116
+DriverVer=12/26/2026,22.0.0.117
 PnpLockdown=1
 
 [Manufacturer]
