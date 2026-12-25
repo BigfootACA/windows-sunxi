@@ -39,14 +39,14 @@
 #define IOMMU_FIRST_USED_MASTER     (IOMMU_USED_INSTANCE * 6u)
 /*
  * Instance 0. SetTranslation may switch VE_ENC (3), the encoder asks when it
- * finds no contiguous memory, and CSI (1), the camera: both verified on boards.
- * ISP (2) was never tried. It needs Parameters\Instance0 = 1,
- * or Parameters\Instance0Once = 1 (cleared and flushed before the first
- * instance-0 register is written, as EnableOnce). Parameters\Instance0 = 0
- * refuses all three. A refused master gets STATUS_NOT_SUPPORTED, and
- * instance 0 is not touched at all.
+ * finds no contiguous memory, and CSI (1) / ISP (2), the camera: all three
+ * verified on boards and enabled by default. Parameters\Instance0 = 1 or
+ * Parameters\Instance0Once = 1 (cleared and flushed before the first
+ * instance-0 register is written, as EnableOnce) also permits them explicitly;
+ * Parameters\Instance0 = 0 refuses all three. A refused master gets
+ * STATUS_NOT_SUPPORTED, and instance 0 is not touched at all.
  *
- * Preconditions, all the caller's (sunxi_vin_camera for CSI):
+ * Preconditions, all the caller's (sunxi_vin_camera for CSI/ISP):
  *  - the master's power domain (PCK_VI for CSI/ISP, PCK_VE_ENC) is on and its
  *    clocks run for the whole time it is switched, and the master is idle at
  *    each SetTranslation; it is switched back before the domain goes off;
@@ -70,7 +70,8 @@
 #define IOMMU_INST0_ALLOWED         1u
 #define IOMMU_INST0_REFUSED         2u
 #define IOMMU_INST0_DEFAULT         3u      /* IOMMU_INST0_DEFAULT_MASTERS only */
-#define IOMMU_INST0_DEFAULT_MASTERS ((1u << SUNXI_IOMMU_MASTER_CSI) | (1u << SUNXI_IOMMU_MASTER_VE_ENC))
+#define IOMMU_INST0_DEFAULT_MASTERS ((1u << SUNXI_IOMMU_MASTER_CSI) | (1u << SUNXI_IOMMU_MASTER_ISP) | \
+                                     (1u << SUNXI_IOMMU_MASTER_VE_ENC))
 #define IOMMU_INSTANCE_BYTES        0x10000u
 #define IOMMU_MASTERS_PER_INSTANCE  6u
 

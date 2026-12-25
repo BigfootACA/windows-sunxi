@@ -173,7 +173,7 @@ int main(void) {
     set(0, DWORD, 0); set(1, MISSING, 0); assert(!IommuMayEnable());
     open_status = -1; assert(!IommuMayEnable()); open_status = 0;
     assert(Instance0OptIn() == IOMMU_INST0_DEFAULT);
-    assert(IOMMU_INST0_DEFAULT_MASTERS == ((1u << 1) | (1u << 3)));     /* camera, encoder; not the ISP */
+    assert(IOMMU_INST0_DEFAULT_MASTERS == ((1u << 1) | (1u << 2) | (1u << 3)));     /* camera, ISP, encoder */
     set(2, DWORD, 0); assert(Instance0OptIn() == IOMMU_INST0_REFUSED);
     set(2, DWORD, 1); assert(Instance0OptIn() == IOMMU_INST0_ALLOWED);
     set(2, MISSING, 0); set(3, DWORD, 1);

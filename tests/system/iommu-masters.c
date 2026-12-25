@@ -228,6 +228,7 @@ static void checkOrders(void) {
 static void checkPolicyAndBypass(void) {
     reset(IOMMU_INST0_REFUSED);
     assert(set(CSI, TRUE) == STATUS_NOT_SUPPORTED && !writes);
+    assert(set(ISP, TRUE) == STATUS_NOT_SUPPORTED && !writes);
     policy = IOMMU_INST0_ALLOWED; /* cached policy for this device */
     assert(set(ENC, TRUE) == STATUS_NOT_SUPPORTED && decisions == 1 && !writes);
     reset(IOMMU_INST0_DEFAULT);
@@ -237,7 +238,8 @@ static void checkPolicyAndBypass(void) {
     irql = 2;
     assert(set(CSI, TRUE) == STATUS_INVALID_DEVICE_STATE);
     irql = 0;
-    assert(set(ISP, TRUE) == STATUS_NOT_SUPPORTED && !writes);
+    step(ISP, TRUE, 4);
+    step(ISP, FALSE, 0);
     step(CSI, TRUE, 2);
     dropReg = MIC(ENC, MIC_BYP);
     dropValue = 0;
