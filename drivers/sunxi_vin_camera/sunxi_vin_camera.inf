@@ -5,7 +5,7 @@ Class=Camera
 ClassGuid={ca3e7ab9-b4c3-4ae6-8251-579ef933890f}
 Provider=%Provider%
 CatalogFile=sunxi_vin_camera.cat
-DriverVer=12/25/2026,1.0.0.11
+DriverVer=12/26/2026,1.0.0.13
 PnpLockdown=1
 
 [Manufacturer]

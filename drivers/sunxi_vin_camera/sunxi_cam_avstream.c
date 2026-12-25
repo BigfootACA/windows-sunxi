@@ -398,8 +398,9 @@ static NTSTATUS AvsPinProcess(_In_ PKSPIN Pin)
             d->Cam.Header.Context, 200u,
             &slotIdx, &rawPtr, &rawStride, &bytesUsed, &seq, &qpc, &driverDrops);
         if (NT_SUCCESS(st)) {
-            const ULONG minBytes = rawStride * p->RawHeight;
-            if (rawPtr && rawStride >= p->RawWidth * 2u && bytesUsed >= minBytes) {
+            const ULONG minStride = p->UseHwIsp ? p->OutWidth : (p->RawWidth * 2u);
+            const ULONG minBytes = p->UseHwIsp ? p->FrameBytes : (rawStride * p->RawHeight);
+            if (rawPtr && rawStride >= minStride && bytesUsed >= minBytes) {
                 haveRaw = TRUE;
             } else {
                 d->Cam.ReleaseFrame(d->Cam.Header.Context, slotIdx);
@@ -414,19 +415,36 @@ static NTSTATUS AvsPinProcess(_In_ PKSPIN Pin)
 
     PUCHAR dstUv = dstY + ((SIZE_T)p->OutWidth * p->OutHeight);
     if (haveRaw) {
-        SUNXI_ISP_PARAMS ispLocal;
-        KIRQL irql;
-        KeAcquireSpinLock(&d->CtrlLock, &irql);
-        d->Isp.AnalogGain16 = d->Ae.Gain16;
-        ispLocal = d->Isp;
-        KeReleaseSpinLock(&d->CtrlLock, irql);
-
         SUNXI_ISP_STATS stats;
-        ispOk = AvsProcessIspFrame(
-            p, (const uint8_t *)rawPtr, rawStride, dstY, dstUv, &ispLocal, &stats);
+        KIRQL irql;
+        if (p->UseHwIsp) {
+            /* Hardware ISP0 + VIPP0 already produced packed NV12 in the DMA slot. */
+            if (rawStride == p->OutWidth) {
+                RtlCopyMemory(dstY, rawPtr, p->FrameBytes);
+            } else {
+                const PUCHAR srcY = (const PUCHAR)rawPtr;
+                const PUCHAR srcUv = srcY + ((SIZE_T)rawStride * p->OutHeight);
+                for (ULONG r = 0u; r < p->OutHeight; ++r)
+                    RtlCopyMemory(dstY + (SIZE_T)r * p->OutWidth, srcY + (SIZE_T)r * rawStride, p->OutWidth);
+                for (ULONG r = 0u; r < p->OutHeight / 2u; ++r)
+                    RtlCopyMemory(dstUv + (SIZE_T)r * p->OutWidth, srcUv + (SIZE_T)r * rawStride, p->OutWidth);
+            }
+            d->Cam.ReleaseFrame(d->Cam.Header.Context, slotIdx);
+            SunxiIspMeterNv12(dstY, dstUv, p->OutWidth, p->OutHeight, p->OutWidth, p->OutWidth, &stats);
+            ispOk = TRUE;
+        } else {
+            SUNXI_ISP_PARAMS ispLocal;
+            KeAcquireSpinLock(&d->CtrlLock, &irql);
+            d->Isp.AnalogGain16 = d->Ae.Gain16;
+            ispLocal = d->Isp;
+            KeReleaseSpinLock(&d->CtrlLock, irql);
 
-        /* Release borrowed DMA slot immediately after all ISP bands complete. */
-        d->Cam.ReleaseFrame(d->Cam.Header.Context, slotIdx);
+            ispOk = AvsProcessIspFrame(
+                p, (const uint8_t *)rawPtr, rawStride, dstY, dstUv, &ispLocal, &stats);
+
+            /* Release borrowed DMA slot immediately after all ISP bands complete. */
+            d->Cam.ReleaseFrame(d->Cam.Header.Context, slotIdx);
+        }
 
         if (ispOk) {
             uint32_t nextExp = 0u, nextGain = 0u;
@@ -615,18 +633,18 @@ static NTSTATUS AvsPinSetDeviceState(_In_ PKSPIN Pin, _In_ KSSTATE ToState, _In_
 
     if (ToState == KSSTATE_RUN && !p->Running) {
         p->FrameIndex = 0u;
-        p->BaseQpc = 0ULL;
-        p->HaveBaseQpc = FALSE;
-        p->LastPts = 0LL;
-        p->LastSequence = 0u;
-        p->HaveLastSequence = FALSE;
-        p->TotalSeqDrops = 0ULL;
-        p->BaseDriverDrops = 0u;
-        p->HaveBaseDriverDrops = FALSE;
+        p->BaseQpc = 0ULL; p->HaveBaseQpc = FALSE; p->LastPts = 0LL;
+        p->LastSequence = 0u; p->HaveLastSequence = FALSE;
+        p->TotalSeqDrops = 0ULL; p->BaseDriverDrops = 0u; p->HaveBaseDriverDrops = FALSE;
         (VOID)KeQueryPerformanceCounter(&p->QpcFreq);
 
         ULONG vts = (d->Caps.NativeVts > 16u) ? d->Caps.NativeVts : 2128u;
         ULONG lineTimeNs = (d->Caps.NativeLineTimeNs > 0u) ? d->Caps.NativeLineTimeNs : 15650u;
+        p->UseHwIsp = FALSE;
+
+        if (d->HaveCam && d->Cam.QueryCaps) {
+            d->Cam.QueryCaps(d->Cam.Header.Context, &d->Caps);
+        }
 
         if (d->HaveCam && d->Caps.HasSensor) {
             SUNXI_CAMERA_MODE_INFO modeInfo;
@@ -636,10 +654,20 @@ static NTSTATUS AvsPinSetDeviceState(_In_ PKSPIN Pin, _In_ KSSTATE ToState, _In_
                 if (modeInfo.Vts > 16u) vts = modeInfo.Vts;
                 if (modeInfo.LineTimeNs > 0u) lineTimeNs = modeInfo.LineTimeNs;
             }
-            NTSTATUS st = d->Cam.StartStreamEx
-                ? d->Cam.StartStreamEx(d->Cam.Header.Context, p->RawWidth, p->RawHeight, p->TargetFps, AVS_FMT_RAW10)
-                : d->Cam.StartStream(d->Cam.Header.Context, p->RawWidth, p->RawHeight, AVS_FMT_RAW10);
-            if (!NT_SUCCESS(st)) return st;
+            NTSTATUS st = STATUS_NOT_SUPPORTED;
+            if (d->Caps.HwIspEnabled && d->Cam.StartStreamEx) {
+                st = d->Cam.StartStreamEx(
+                    d->Cam.Header.Context, p->OutWidth, p->OutHeight, p->TargetFps, AVS_FMT_NV12);
+                if (NT_SUCCESS(st)) {
+                    p->UseHwIsp = TRUE;
+                }
+            }
+            if (!p->UseHwIsp) {
+                st = d->Cam.StartStreamEx
+                    ? d->Cam.StartStreamEx(d->Cam.Header.Context, p->RawWidth, p->RawHeight, p->TargetFps, AVS_FMT_RAW10)
+                    : d->Cam.StartStream(d->Cam.Header.Context, p->RawWidth, p->RawHeight, AVS_FMT_RAW10);
+                if (!NT_SUCCESS(st)) return st;
+            }
         }
 
         /* Reset 3A for new sensor mode while preserving user KS control overrides. */
@@ -697,7 +725,9 @@ static NTSTATUS AvsPinSetDeviceState(_In_ PKSPIN Pin, _In_ KSSTATE ToState, _In_
         }
         KeReleaseSpinLock(&d->CtrlLock, irql);
 
-        AvsStartIspWorkers(p);
+        if (!p->UseHwIsp) {
+            AvsStartIspWorkers(p);
+        }
         ExReInitializeRundownProtection(&p->ProcessRundown);
         p->ProcessRundownArmed = TRUE;
         p->Running = TRUE;

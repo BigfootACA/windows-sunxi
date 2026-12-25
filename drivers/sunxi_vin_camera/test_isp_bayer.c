@@ -564,9 +564,15 @@ static void Test1080pAnd720p(void)
     const uint32_t rowMean360 = rowSum360 / 640u;
     CHECK(rowMean360 > 135u && rowMean360 < 185u);
 
-    /* Test pattern generator */
+    /* Test pattern generator + NV12 metering helper */
     SunxiIspGenerateTestPatternNv12(nv12, nv12 + 1280u * 720u, 1280u, 720u, 1280u, 1280u, 3u);
     CHECK(nv12[0] == 235u);
+    SUNXI_ISP_STATS nv12St;
+    memset(nv12, 126, 1280u * 720u);
+    memset(nv12 + 1280u * 720u, 128, 1280u * 360u);
+    SunxiIspMeterNv12(nv12, nv12 + 1280u * 720u, 1280u, 720u, 1280u, 1280u, &nv12St);
+    CHECK(nv12St.SampledBlocks == 256u && nv12St.MeanY == 126u && nv12St.ClippedPct == 0u);
+    CHECK(nv12St.AwbValidBlocks == 256u && nv12St.MeanR == nv12St.MeanG && nv12St.MeanB == nv12St.MeanG);
 
     free(nv12);
     free(raw);

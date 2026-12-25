@@ -263,3 +263,100 @@ bool SunxiIsp3aStep(
     }
     return changed;
 }
+
+void SunxiIspMeterNv12(
+    const uint8_t *yPlane,
+    const uint8_t *uvPlane,
+    uint32_t width,
+    uint32_t height,
+    uint32_t strideY,
+    uint32_t strideUv,
+    SUNXI_ISP_STATS *statsOut)
+{
+    if (!statsOut) return;
+    statsOut->MeanY = 0u;
+    statsOut->MeanLinearY = 0u;
+    statsOut->MeanR = 0u;
+    statsOut->MeanG = 0u;
+    statsOut->MeanB = 0u;
+    statsOut->ClippedPct = 0u;
+    statsOut->DetectedShift = 0u;
+    statsOut->SampledBlocks = 0u;
+    statsOut->AwbValidBlocks = 0u;
+    statsOut->SumY = 0u;
+    statsOut->SumLinearY = 0u;
+    statsOut->SumWeight = 0u;
+    statsOut->SumR = 0u;
+    statsOut->SumG = 0u;
+    statsOut->SumB = 0u;
+    statsOut->ClippedBlocks = 0u;
+
+    if (!yPlane || width < 32u || height < 32u || strideY < width) return;
+
+    const uint32_t grid = 16u;
+    const uint32_t stepX = width / grid;
+    const uint32_t stepY = height / grid;
+    uint64_t sumY = 0u, sumLin = 0u, sumW = 0u;
+    uint64_t sumR = 0u, sumG = 0u, sumB = 0u;
+    uint32_t sampled = 0u, clipped = 0u, awbValid = 0u;
+
+    for (uint32_t gy = 0u; gy < grid; ++gy) {
+        const uint32_t y = (gy * stepY + stepY / 2u) & ~1u;
+        const bool centerY = (gy >= 4u && gy < 12u);
+        const uint8_t *rowY = yPlane + (size_t)y * strideY;
+        const uint8_t *rowUv = (uvPlane && strideUv >= width)
+            ? (uvPlane + (size_t)(y >> 1) * strideUv) : NULL;
+
+        for (uint32_t gx = 0u; gx < grid; ++gx) {
+            const uint32_t x = (gx * stepX + stepX / 2u) & ~1u;
+            const uint32_t w = (centerY && gx >= 4u && gx < 12u) ? 4u : 1u;
+            const uint32_t luma = rowY[x];
+            /* Map studio-range Y [16..235] to 0..255 for linear AE estimation. */
+            const uint32_t yFull = (luma <= 16u) ? 0u :
+                ((luma >= 235u) ? 255u : ((luma - 16u) * 255u) / 219u);
+            sumY += (uint64_t)luma * w;
+            sumLin += (uint64_t)Srgb8ToLinear10(yFull) * w;
+            sumW += w;
+            ++sampled;
+            if (luma >= 230u) ++clipped;
+
+            if (rowUv && luma >= 24u && luma <= 225u) {
+                const int32_t cY = (int32_t)yFull;
+                const int32_t cU = (int32_t)rowUv[x] - 128;
+                const int32_t cV = (int32_t)rowUv[x + 1u] - 128;
+                int32_t r = cY + ((359 * cV) >> 8);
+                int32_t g = cY - ((88 * cU + 183 * cV) >> 8);
+                int32_t b = cY + ((454 * cU) >> 8);
+                if (r < 0) r = 0; else if (r > 255) r = 255;
+                if (g < 0) g = 0; else if (g > 255) g = 255;
+                if (b < 0) b = 0; else if (b > 255) b = 255;
+                sumR += Srgb8ToLinear10((uint32_t)r);
+                sumG += Srgb8ToLinear10((uint32_t)g);
+                sumB += Srgb8ToLinear10((uint32_t)b);
+                ++awbValid;
+            }
+        }
+    }
+
+    statsOut->SampledBlocks = sampled;
+    statsOut->AwbValidBlocks = awbValid;
+    statsOut->SumY = sumY;
+    statsOut->SumLinearY = sumLin;
+    statsOut->SumWeight = sumW;
+    statsOut->SumR = sumR;
+    statsOut->SumG = sumG;
+    statsOut->SumB = sumB;
+    statsOut->ClippedBlocks = clipped;
+    if (sumW > 0u) {
+        statsOut->MeanY = (uint32_t)(sumY / sumW);
+        statsOut->MeanLinearY = (uint32_t)(sumLin / sumW);
+    }
+    if (sampled > 0u) {
+        statsOut->ClippedPct = (clipped * 100u) / sampled;
+    }
+    if (awbValid > 0u) {
+        statsOut->MeanR = (uint32_t)(sumR / awbValid);
+        statsOut->MeanG = (uint32_t)(sumG / awbValid);
+        statsOut->MeanB = (uint32_t)(sumB / awbValid);
+    }
+}

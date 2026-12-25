@@ -200,6 +200,16 @@ bool SunxiVinTopRoute(const SUNXI_VIN_HW_IO *top, uint32_t dma, uint32_t isp, ui
     return true;
 }
 
+bool SunxiVinTopRouteIsp0(const SUNXI_VIN_HW_IO *top, uint32_t dma, uint32_t ispCh,
+                          uint32_t parser, uint32_t parserCh)
+{
+    if (!top || !top->Write32) return false;
+    if (dma >= CSIC_DMA_COUNT || ispCh > 3u || parser > 3u || parserCh > 3u) return false;
+    Wr(top, CSIC_TOP_ISP_INPUT_SEL_REG(0u, ispCh), (parser * 4u + parserCh) & CSIC_TOP_SEL_MASK);
+    Wr(top, CSIC_TOP_DMA_INPUT_SEL_REG(dma), ispCh & CSIC_TOP_SEL_MASK);
+    return true;
+}
+
 bool SunxiVinDmaIndexFromPhys(uint64_t phys, uint32_t *dma)
 {
     if (!dma || phys < CSIC_DMA0_PHYS) return false;

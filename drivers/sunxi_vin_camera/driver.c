@@ -46,17 +46,22 @@ typedef struct _SUNXI_CAM_STATS_OUT {
 
 typedef struct _CAM_DEVICE {
     WDFDEVICE Device;
-    WDFINTERRUPT Interrupt;
+    WDFINTERRUPT Interrupt;         /* CSIC_DMA0 IRQ (index 0) */
+    WDFINTERRUPT IspInterrupt;      /* optional ISP0 IRQ (index 1) */
+    WDFINTERRUPT VippInterrupt;     /* optional VIPP0 IRQ (index 2) */
     CAM_MMIO Dma;                   /* CSIC_DMAn window (the writer) */
-    CAM_PIPELINE Pipe;              /* CSIC_CCU/TOP, MIPI Combo PHY/Port, CSI Parser, IMX214 sensor */
+    CAM_PIPELINE Pipe;              /* CSIC_CCU/TOP, MIPI, CSI Parser, optional ISP0/VIPP0, IMX214 */
     ULONG DmaIndex;                 /* n of CSIC_DMAn, from the window's physical base */
-    CAM_FRAME_MGR FrameMgr;         /* 4-slot IOMMU / contiguous DMA ring */
+    CAM_FRAME_MGR FrameMgr;         /* 4-slot IOMMU / contiguous DMA ring + optional ISP0 workspace */
     KMUTEX Lock;
     KEVENT DoneEvent;
     EX_RUNDOWN_REF FrameRundown;    /* guards borrowed zero-copy frame VA against StopStream/Free */
     BOOLEAN FrameRundownArmed;      /* Lock */
     volatile LONG BorrowedSlotMask; /* bitmask of slots currently borrowed via AcquireFrame */
     BOOLEAN DmaRunning;             /* SunxiVinHwStart since the last full stop (Lock) */
+    BOOLEAN StreamHwIsp;            /* TRUE while hardware ISP0 + VIPP0 NV12 pipeline is active */
+    SUNXI_VIN_ISP600_ADDRS IspAddrs;
+    ULONG IspLoadIndex;
     /* Under the interrupt lock (WdfInterruptAcquireLock; the ISR holds it): */
     BOOLEAN Streaming;
     CAM_RING Ring;
@@ -71,6 +76,11 @@ typedef struct _CAM_DEVICE {
     volatile LONG FramesCaptured;
     volatile LONG FramesDropped;
     volatile LONG FifoOverflows;
+    volatile LONG IspErrorBits;
+    volatile LONG IspInter0;
+    volatile LONG IspInter2;
+    volatile LONG IspFrames;
+    volatile LONG VippErrorBits;
 } CAM_DEVICE;
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(CAM_DEVICE, CamDev)
 
@@ -112,9 +122,14 @@ static VOID CamHwHalt(_Inout_ CAM_DEVICE *d)
  */
 static VOID CamStopLocked(_Inout_ CAM_DEVICE *d, _In_ BOOLEAN Powered)
 {
-    WdfInterruptAcquireLock(d->Interrupt);
-    d->Streaming = FALSE;
-    WdfInterruptReleaseLock(d->Interrupt);
+    if (d->Interrupt) {
+        WdfInterruptAcquireLock(d->Interrupt);
+        d->Streaming = FALSE;
+        WdfInterruptReleaseLock(d->Interrupt);
+    } else {
+        d->Streaming = FALSE;
+    }
+    d->StreamHwIsp = FALSE;
 
     /* Wake any waiter blocked in AcquireFrame / DequeueFrame, then drain borrowed VA holders. */
     KeSetEvent(&d->DoneEvent, IO_NO_INCREMENT, FALSE);
@@ -123,9 +138,11 @@ static VOID CamStopLocked(_Inout_ CAM_DEVICE *d, _In_ BOOLEAN Powered)
         d->FrameRundownArmed = FALSE;
     }
 
-    WdfInterruptAcquireLock(d->Interrupt);
-    (void)CamRingInit(&d->Ring, 1u);
-    WdfInterruptReleaseLock(d->Interrupt);
+    if (d->Interrupt) {
+        WdfInterruptAcquireLock(d->Interrupt);
+        (void)CamRingInit(&d->Ring, 1u);
+        WdfInterruptReleaseLock(d->Interrupt);
+    }
 
     if (Powered) CamHwHalt(d);
     CamPipelineStop(&d->Pipe, Powered);
@@ -133,6 +150,10 @@ static VOID CamStopLocked(_Inout_ CAM_DEVICE *d, _In_ BOOLEAN Powered)
 
 static EVT_WDF_INTERRUPT_ISR CamIsr;
 static EVT_WDF_INTERRUPT_DPC CamDpc;
+static EVT_WDF_INTERRUPT_ISR CamIspIsr;
+static EVT_WDF_INTERRUPT_DPC CamIspDpc;
+static EVT_WDF_INTERRUPT_ISR CamVippIsr;
+static EVT_WDF_INTERRUPT_DPC CamVippDpc;
 
 /* DIRQL, interrupt lock held by the framework. */
 static BOOLEAN CamIsr(_In_ WDFINTERRUPT Interrupt, _In_ ULONG MessageID)
@@ -197,6 +218,75 @@ static VOID CamDpc(_In_ WDFINTERRUPT Interrupt, _In_ WDFOBJECT AssociatedObject)
         TraceLoggingWrite(SunxiTrace, "SunxiCamDmaErrors", TraceLoggingHexUInt32((ULONG)errors, "IntSta"));
     }
     if (InterlockedExchange(&d->FrameSignal, 0) != 0) KeSetEvent(&d->DoneEvent, IO_NO_INCREMENT, FALSE);
+}
+
+static BOOLEAN CamIspIsr(_In_ WDFINTERRUPT Interrupt, _In_ ULONG MessageID)
+{
+    UNREFERENCED_PARAMETER(MessageID);
+    CAM_DEVICE *d = CamDev(WdfInterruptGetDevice(Interrupt));
+    if (!d || !d->Pipe.Isp0.Va) return FALSE;
+    SUNXI_VIN_HW_IO ispIo = CamMakeIo(&d->Pipe.Isp0);
+    uint32_t i0 = 0u, i1 = 0u, i2 = 0u;
+    const uint32_t sta = SunxiIspAckIrq(&ispIo, &i0, &i1, &i2);
+    if (sta == 0u) return FALSE;
+
+    if (sta & ISP600_INT_PARA_SAVE) {
+        InterlockedIncrement(&d->IspFrames);
+    }
+    if ((sta & ISP600_INT_PARA_LOAD) && d->StreamHwIsp) {
+        SunxiIspRearmParaLoad(&ispIo, d->IspAddrs.LoadWords[d->IspLoadIndex & 1u], 0u);
+    }
+    if (sta & ISP600_INT_ERRORS) {
+        InterlockedOr(&d->IspErrorBits, (LONG)(sta & ISP600_INT_ERRORS));
+        if (i0) InterlockedOr(&d->IspInter0, (LONG)i0);
+        if (i2) InterlockedOr(&d->IspInter2, (LONG)i2);
+        WdfInterruptQueueDpcForIsr(Interrupt);
+    }
+    return TRUE;
+}
+
+static VOID CamIspDpc(_In_ WDFINTERRUPT Interrupt, _In_ WDFOBJECT AssociatedObject)
+{
+    UNREFERENCED_PARAMETER(Interrupt);
+    CAM_DEVICE *d = CamDev(AssociatedObject);
+    if (!d) return;
+    const LONG err = InterlockedExchange(&d->IspErrorBits, 0);
+    const LONG i0 = InterlockedExchange(&d->IspInter0, 0);
+    const LONG i2 = InterlockedExchange(&d->IspInter2, 0);
+    if (err != 0) {
+        TraceLoggingWrite(SunxiTrace, "SunxiCamIspErrors",
+            TraceLoggingHexUInt32((ULONG)err, "IntSta"),
+            TraceLoggingHexUInt32((ULONG)i0, "Inter0"),
+            TraceLoggingHexUInt32((ULONG)i2, "Inter2"));
+    }
+}
+
+static BOOLEAN CamVippIsr(_In_ WDFINTERRUPT Interrupt, _In_ ULONG MessageID)
+{
+    UNREFERENCED_PARAMETER(MessageID);
+    CAM_DEVICE *d = CamDev(WdfInterruptGetDevice(Interrupt));
+    if (!d || !d->Pipe.Vipp0.Va) return FALSE;
+    SUNXI_VIN_HW_IO vippIo = CamMakeIo(&d->Pipe.Vipp0);
+    const uint32_t sta = SunxiVippAckIrq(&vippIo);
+    if (sta == 0u) return FALSE;
+
+    if (sta & VIPP200_INT_CHN0_ERRORS) {
+        InterlockedOr(&d->VippErrorBits, (LONG)(sta & VIPP200_INT_CHN0_ERRORS));
+        WdfInterruptQueueDpcForIsr(Interrupt);
+    }
+    return TRUE;
+}
+
+static VOID CamVippDpc(_In_ WDFINTERRUPT Interrupt, _In_ WDFOBJECT AssociatedObject)
+{
+    UNREFERENCED_PARAMETER(Interrupt);
+    CAM_DEVICE *d = CamDev(AssociatedObject);
+    if (!d) return;
+    const LONG err = InterlockedExchange(&d->VippErrorBits, 0);
+    if (err != 0) {
+        TraceLoggingWrite(SunxiTrace, "SunxiCamVippErrors",
+            TraceLoggingHexUInt32((ULONG)err, "IntSta"));
+    }
 }
 
 static NTSTATUS CamStartStreamInternal(
@@ -417,16 +507,55 @@ static EVT_WDF_DEVICE_RELEASE_HARDWARE CamRelease;
 static EVT_WDF_DEVICE_D0_ENTRY CamD0Entry;
 static EVT_WDF_DEVICE_D0_EXIT CamD0Exit;
 
+static NTSTATUS CamCreateIrq(
+    _In_ WDFDEVICE Device,
+    _In_ WDFCMRESLIST Raw,
+    _In_ WDFCMRESLIST Translated,
+    _In_ ULONG Index,
+    _In_ PFN_WDF_INTERRUPT_ISR Isr,
+    _In_ PFN_WDF_INTERRUPT_DPC Dpc,
+    _Out_ WDFINTERRUPT *OutIrq)
+{
+    *OutIrq = NULL;
+    PCM_PARTIAL_RESOURCE_DESCRIPTOR irqR = SunxiResource(Raw, CmResourceTypeInterrupt, 0, Index);
+    PCM_PARTIAL_RESOURCE_DESCRIPTOR irqT = SunxiResource(Translated, CmResourceTypeInterrupt, 0, Index);
+    if (!irqR || !irqT) return STATUS_NOT_FOUND;
+
+    WDF_INTERRUPT_CONFIG icfg;
+    WDF_INTERRUPT_CONFIG_INIT(&icfg, Isr, Dpc);
+    icfg.InterruptRaw = irqR;
+    icfg.InterruptTranslated = irqT;
+    return WdfInterruptCreate(Device, &icfg, WDF_NO_OBJECT_ATTRIBUTES, OutIrq);
+}
+
 static NTSTATUS CamPrepare(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST Raw, _In_ WDFCMRESLIST Translated)
 {
     CAM_DEVICE *d = CamDev(Device);
     NTSTATUS status = CamPipelinePrepare(Device, Raw, Translated, &d->Pipe, &d->Dma, &d->DmaIndex);
     if (!NT_SUCCESS(status)) return status;
 
+    status = CamCreateIrq(Device, Raw, Translated, 0u, CamIsr, CamDpc, &d->Interrupt);
+    if (!NT_SUCCESS(status)) {
+        CamPipelineRelease(&d->Pipe, &d->Dma);
+        return status;
+    }
+
+    if (d->Pipe.Isp0.Va) {
+        NTSTATUS ist = CamCreateIrq(Device, Raw, Translated, 1u, CamIspIsr, CamIspDpc, &d->IspInterrupt);
+        TraceLoggingWrite(SunxiTrace, "SunxiCamIspIrq", TraceLoggingNTStatus(ist, "Status"));
+    }
+    if (d->Pipe.Vipp0.Va) {
+        NTSTATUS vst = CamCreateIrq(Device, Raw, Translated, 2u, CamVippIsr, CamVippDpc, &d->VippInterrupt);
+        TraceLoggingWrite(SunxiTrace, "SunxiCamVippIrq", TraceLoggingNTStatus(vst, "Status"));
+    }
+
     WDF_DMA_ENABLER_CONFIG dmaCfg;
     WDF_DMA_ENABLER_CONFIG_INIT(&dmaCfg, WdfDmaProfilePacket, CAM_DMA_TOTAL_BYTES);
     status = WdfDmaEnablerCreate(Device, &dmaCfg, WDF_NO_OBJECT_ATTRIBUTES, &d->FrameMgr.DmaEnabler);
     if (!NT_SUCCESS(status)) {
+        if (d->VippInterrupt) { WdfObjectDelete(d->VippInterrupt); d->VippInterrupt = NULL; }
+        if (d->IspInterrupt) { WdfObjectDelete(d->IspInterrupt); d->IspInterrupt = NULL; }
+        if (d->Interrupt) { WdfObjectDelete(d->Interrupt); d->Interrupt = NULL; }
         CamPipelineRelease(&d->Pipe, &d->Dma);
         return status;
     }
@@ -450,6 +579,7 @@ static NTSTATUS CamD0Entry(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STATE Pr
             TraceLoggingHexUInt16(chipId, "ChipId"),
             TraceLoggingNTStatus(pst, "Status"));
     }
+    CamPipelineProbeIsp(&d->Pipe);
     KeReleaseMutex(&d->Lock, FALSE);
     return STATUS_SUCCESS;
 }
@@ -461,6 +591,7 @@ static NTSTATUS CamD0Exit(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STATE Tar
     KeWaitForSingleObject(&d->Lock, Executive, KernelMode, FALSE, NULL);
     CamStopLocked(d, TRUE);
     CamFrameMgrFree(&d->FrameMgr, TRUE);
+    CamFrameMgrFreeIspWorkspace(&d->FrameMgr, TRUE);
     KeReleaseMutex(&d->Lock, FALSE);
     return STATUS_SUCCESS;
 }
@@ -472,8 +603,12 @@ static NTSTATUS CamRelease(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST Translated)
     KeWaitForSingleObject(&d->Lock, Executive, KernelMode, FALSE, NULL);
     CamStopLocked(d, FALSE);
     CamFrameMgrFree(&d->FrameMgr, FALSE);
+    CamFrameMgrFreeIspWorkspace(&d->FrameMgr, FALSE);
     KeReleaseMutex(&d->Lock, FALSE);
     CamFrameMgrDropIommu(&d->FrameMgr);
+    if (d->VippInterrupt) { WdfObjectDelete(d->VippInterrupt); d->VippInterrupt = NULL; }
+    if (d->IspInterrupt) { WdfObjectDelete(d->IspInterrupt); d->IspInterrupt = NULL; }
+    if (d->Interrupt) { WdfObjectDelete(d->Interrupt); d->Interrupt = NULL; }
     CamPipelineRelease(&d->Pipe, &d->Dma);
     if (d->FrameMgr.DmaEnabler) {
         WdfObjectDelete(d->FrameMgr.DmaEnabler);
@@ -499,13 +634,33 @@ static NTSTATUS CamStartStreamInternal(
     }
     const ULONG allocBytes = (FrameBytes > (ULONG)spanBytes) ? FrameBytes : (ULONG)spanBytes;
 
+    const BOOLEAN useHwIsp =
+        ((SUNXI_VIN_FORMAT)Format == SunxiVinFmtNv12) &&
+        (d->Pipe.Isp0.Va != NULL) && (d->Pipe.Vipp0.Va != NULL) &&
+        (CamReadParameter(L"UseHwIsp", 0u) != 0u);
+    const ULONG sensorW = (useHwIsp && Width == 1280u && Height == 720u) ? 1920u : Width;
+    const ULONG sensorH = (useHwIsp && Width == 1280u && Height == 720u) ? 1080u : Height;
+
     SUNXI_VIN_HW_IO io = MakeVinIo(d);
     KeWaitForSingleObject(&d->Lock, Executive, KernelMode, FALSE, NULL);
     CamStopLocked(d, TRUE);
-    NTSTATUS status = CamFrameMgrAlloc(&d->FrameMgr, allocBytes, CAM_RING_BUFFERS);
+    CamFrameMgrFreeIspWorkspace(&d->FrameMgr, TRUE);
+
+    NTSTATUS status = CamFrameMgrAllocEx(&d->FrameMgr, allocBytes, CAM_RING_BUFFERS, useHwIsp);
     if (!NT_SUCCESS(status)) {
         KeReleaseMutex(&d->Lock, FALSE);
         return status;
+    }
+
+    SUNXI_VIN_ISP600_ADDRS ispAddrs;
+    RtlZeroMemory(&ispAddrs, sizeof(ispAddrs));
+    if (useHwIsp) {
+        status = CamPipelinePrepareIspBuffers(&d->FrameMgr, sensorW, sensorH, Width, Height, &ispAddrs);
+        if (!NT_SUCCESS(status)) {
+            CamFrameMgrFree(&d->FrameMgr, TRUE);
+            KeReleaseMutex(&d->Lock, FALSE);
+            return status;
+        }
     }
 
     SUNXI_VIN_CFG cfg = {
@@ -516,10 +671,30 @@ static NTSTATUS CamStartStreamInternal(
     if (!SunxiVinHwConfigure(&io, &cfg) ||
         !SunxiVinHwSetBuffer(&io, slot0, fmtInfo.TwoPlanes ? slot0 + lumaBytes : 0u)) {
         SunxiVinHwStop(&io);
+        CamFrameMgrFreeIspWorkspace(&d->FrameMgr, TRUE);
         CamFrameMgrFree(&d->FrameMgr, TRUE);
         status = STATUS_INVALID_PARAMETER;
     } else {
-        (VOID)CamPipelineStartFront(&d->Pipe, d->DmaIndex, Width, Height, Format, TRUE);
+        if (useHwIsp) {
+            d->IspAddrs = ispAddrs;
+            d->IspLoadIndex = 0u;
+            InterlockedExchange(&d->IspErrorBits, 0);
+            InterlockedExchange(&d->IspInter0, 0);
+            InterlockedExchange(&d->IspInter2, 0);
+            InterlockedExchange(&d->IspFrames, 0);
+            InterlockedExchange(&d->VippErrorBits, 0);
+            status = CamPipelineStartFrontIsp0(&d->Pipe, d->DmaIndex, &ispAddrs, CamFrameMgrVippLoadDma(&d->FrameMgr));
+        } else {
+            status = CamPipelineStartFront(&d->Pipe, d->DmaIndex, Width, Height, Format, TRUE);
+        }
+        if (!NT_SUCCESS(status)) {
+            SunxiVinHwStop(&io);
+            CamFrameMgrFreeIspWorkspace(&d->FrameMgr, TRUE);
+            CamFrameMgrFree(&d->FrameMgr, TRUE);
+            KeReleaseMutex(&d->Lock, FALSE);
+            return status;
+        }
+
         InterlockedExchange(&d->FramesCaptured, 0);
         InterlockedExchange(&d->FramesDropped, 0);
         InterlockedExchange(&d->FifoOverflows, 0);
@@ -534,18 +709,24 @@ static NTSTATUS CamStartStreamInternal(
         d->StreamStrideY = StrideY;
         d->StreamLumaBytes = (ULONG)lumaBytes;
         d->StreamTwoPlanes = fmtInfo.TwoPlanes;
+        d->StreamHwIsp = useHwIsp;
         d->Streaming = TRUE;
         WdfInterruptReleaseLock(d->Interrupt);
 
         KeClearEvent(&d->DoneEvent);
         d->DmaRunning = TRUE;
         SunxiVinHwStart(&io, TRUE);
+        if (useHwIsp) {
+            /* BSP vin.c ONLINE order: MIPI -> ISP0 -> VIPP0 -> DMA0 -> CSI Parser -> Sensor. */
+            CamPipelineStartCsiParser(&d->Pipe, sensorW, sensorH, TRUE);
+        }
         if (d->Pipe.Sensor.I2c) {
-            status = Imx214StartStreamEx(&d->Pipe.Sensor, Width, Height, Fps);
+            status = Imx214StartStreamEx(&d->Pipe.Sensor, sensorW, sensorH, Fps);
             TraceLoggingWrite(SunxiTrace, "SunxiCamSensorStart",
-                TraceLoggingUInt32(Width, "Width"),
-                TraceLoggingUInt32(Height, "Height"),
+                TraceLoggingUInt32(sensorW, "Width"),
+                TraceLoggingUInt32(sensorH, "Height"),
                 TraceLoggingUInt32(Fps, "Fps"),
+                TraceLoggingBoolean(useHwIsp, "HwIsp"),
                 TraceLoggingNTStatus(status, "Status"));
         } else {
             status = STATUS_SUCCESS;
@@ -553,6 +734,7 @@ static NTSTATUS CamStartStreamInternal(
         if (!NT_SUCCESS(status)) {
             CamStopLocked(d, TRUE);
             CamFrameMgrFree(&d->FrameMgr, TRUE);
+            CamFrameMgrFreeIspWorkspace(&d->FrameMgr, TRUE);
         }
     }
     KeReleaseMutex(&d->Lock, FALSE);
@@ -586,6 +768,7 @@ VOID CamInternalStopStream(_In_ PVOID Context)
     KeWaitForSingleObject(&d->Lock, Executive, KernelMode, FALSE, NULL);
     CamStopLocked(d, TRUE);
     CamFrameMgrFree(&d->FrameMgr, TRUE);
+    CamFrameMgrFreeIspWorkspace(&d->FrameMgr, TRUE);
     KeReleaseMutex(&d->Lock, FALSE);
 }
 
@@ -723,6 +906,8 @@ VOID CamInternalQueryCaps(_In_ PVOID Context, _Out_ SUNXI_CAMERA_CAPS *CapsOut)
     CapsOut->NativeHeight = 1080u;
     CapsOut->NativeVts = 2128u;
     CapsOut->NativeLineTimeNs = 15650u;
+    CapsOut->HwIspAvailable = (d->Pipe.Isp0.Va != NULL && d->Pipe.Vipp0.Va != NULL) ? 1u : 0u;
+    CapsOut->HwIspEnabled = (CapsOut->HwIspAvailable && CamReadParameter(L"UseHwIsp", 0u) != 0u) ? 1u : 0u;
 }
 
 NTSTATUS CamInternalQueryModeInfo(
@@ -776,11 +961,6 @@ static NTSTATUS CamAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT Init)
     ExWaitForRundownProtectionRelease(&d->FrameRundown);
     d->FrameRundownArmed = FALSE;
     (void)CamRingInit(&d->Ring, 1u);
-
-    WDF_INTERRUPT_CONFIG icfg;
-    WDF_INTERRUPT_CONFIG_INIT(&icfg, CamIsr, CamDpc);
-    status = WdfInterruptCreate(device, &icfg, WDF_NO_OBJECT_ATTRIBUTES, &d->Interrupt);
-    if (!NT_SUCCESS(status)) return status;
 
     WDF_IO_QUEUE_CONFIG qcfg;
     WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&qcfg, WdfIoQueueDispatchSequential);

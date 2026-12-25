@@ -65,6 +65,12 @@ void SunxiVinCsicEnable(
     uint32_t csiId,
     uint32_t dmaIndex);
 
+/* Enable or disable the F2S0/S2F0 bridge channel clocks & enables required for ISP0. */
+void SunxiVinCsicIspBridgeEnable(
+    const SUNXI_VIN_HW_IO *ccu,
+    const SUNXI_VIN_HW_IO *top,
+    bool enable);
+
 /* Configure and enable MIPI Combo PHY Top + PHY + Port (call while sensor is in LP-11). */
 void SunxiMipiComboStart(
     const SUNXI_VIN_HW_IO *mipiTop,

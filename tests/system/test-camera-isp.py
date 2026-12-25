@@ -10,6 +10,7 @@ CAM_DIR = ROOT / "drivers" / "sunxi_vin_camera"
 
 SUITES = [
     ("test_vin_hw", ["test_vin_hw.c", "vin_hw.c"], []),
+    ("test_isp_hw", ["test_isp_hw.c", "isp_hw.c", "vipp_hw.c", "vin_hw.c", "mipi_csi_hw.c"], []),
     ("test_capture_bounds", ["test_capture_bounds.c", "capture_bounds.c"], []),
     ("test_cam_ring", ["test_cam_ring.c", "cam_ring.c"], []),
     ("test_isp_bayer", ["test_isp_bayer.c", "isp_bayer.c", "isp_bayer_neon.c", "isp_3a.c"], ["-O2"]),

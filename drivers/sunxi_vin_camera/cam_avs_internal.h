@@ -12,6 +12,7 @@
 #define AVS_TAG                 'vAcS'
 #define AVS_FRAME_TIME_30FPS    333333LL    /* 100 ns units -> 30.000 fps */
 #define AVS_FRAME_TIME_60FPS    166666LL    /* 100 ns units -> 60.000 fps */
+#define AVS_FMT_NV12            1u          /* SunxiVinFmtNv12 (HW ISP0 + VIPP0 output) */
 #define AVS_FMT_RAW10           4u          /* SunxiVinFmtRaw10 */
 #define AVS_MAX_WORKERS         6u          /* + calling thread = up to 7 active cores on 8-core A733 */
 #define AVS_MAX_BANDS           (AVS_MAX_WORKERS + 1u)
@@ -76,6 +77,7 @@ typedef struct _AVS_PIN_CTX {
     ULONG FrameBytes;
     ULONG FrameIndex;
     BOOLEAN Running;
+    BOOLEAN UseHwIsp;           /* TRUE when parent streams HW ISP0+VIPP0 NV12 directly */
     EX_RUNDOWN_REF ProcessRundown;
     BOOLEAN ProcessRundownArmed;
     /* Hardware timestamp & drop tracking */

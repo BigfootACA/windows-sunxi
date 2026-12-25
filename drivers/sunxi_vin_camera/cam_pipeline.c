@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 #include "cam_pipeline.h"
+#include "cam_frames.h"
 #include "../../lib/sunxi_common/sunxi_common.h"
 
 /* Default parser/ISP routing when ACPI only provides CSIC_TOP + CSIC_DMA. */
@@ -99,6 +100,12 @@ NTSTATUS CamPipelinePrepare(
             status = CamMap(&Pipe->CsiParser, memT);
             if (!NT_SUCCESS(status)) goto Fail;
             Pipe->CsiId = (ULONG)((phys - CSI_PARSER0_PHYS) / CSI_PARSER_STRIDE);
+        } else if (phys == ISP0_PHYS && len >= ISP0_WINDOW_MIN) {
+            status = CamMap(&Pipe->Isp0, memT);
+            if (!NT_SUCCESS(status)) goto Fail;
+        } else if (phys == VIPP0_PHYS && len >= VIPP0_WINDOW_MIN) {
+            status = CamMap(&Pipe->Vipp0, memT);
+            if (!NT_SUCCESS(status)) goto Fail;
         }
     }
 
@@ -119,6 +126,8 @@ NTSTATUS CamPipelinePrepare(
         TraceLoggingBoolean(Pipe->MipiPhy.Va != NULL, "MipiPhy"),
         TraceLoggingBoolean(Pipe->MipiPort.Va != NULL, "MipiPort"),
         TraceLoggingBoolean(Pipe->CsiParser.Va != NULL, "CsiParser"),
+        TraceLoggingBoolean(Pipe->Isp0.Va != NULL, "Isp0"),
+        TraceLoggingBoolean(Pipe->Vipp0.Va != NULL, "Vipp0"),
         TraceLoggingBoolean(Pipe->Sensor.I2c != NULL, "SensorI2c"));
     return STATUS_SUCCESS;
 
@@ -132,6 +141,8 @@ VOID CamPipelineRelease(
     _Inout_ CAM_MMIO *Dma)
 {
     Imx214CloseResources(&Pipe->Sensor);
+    CamUnmap(&Pipe->Vipp0);
+    CamUnmap(&Pipe->Isp0);
     CamUnmap(&Pipe->CsiParser);
     CamUnmap(&Pipe->MipiPort);
     CamUnmap(&Pipe->MipiPhy);
@@ -140,6 +151,43 @@ VOID CamPipelineRelease(
     CamUnmap(&Pipe->Ccu);
     CamUnmap(Dma);
     Pipe->FrontActive = FALSE;
+    Pipe->IspActive = FALSE;
+}
+
+VOID CamPipelineProbeIsp(_Inout_ CAM_PIPELINE *Pipe)
+{
+    if (!Pipe) return;
+    /* Ensure CSIC internal ISP/POST0 sub-clocks are open before touching ISP0/VIPP0 MMIO. */
+    if (Pipe->Ccu.Va) {
+        SUNXI_VIN_HW_IO ccuIo = CamMakeIo(&Pipe->Ccu);
+        SUNXI_VIN_HW_IO topIo = CamMakeIo(&Pipe->Top);
+        SunxiVinCsicEnable(&ccuIo, Pipe->Top.Va ? &topIo : NULL, Pipe->MipiId, Pipe->CsiId, 0u);
+    }
+    if (Pipe->Isp0.Va) {
+        SUNXI_VIN_HW_IO ispIo = CamMakeIo(&Pipe->Isp0);
+        if (SunxiIspReadVersion(&ispIo, &Pipe->IspVer)) {
+            TraceLoggingWrite(SunxiTrace, "SunxiCamIspProbe",
+                TraceLoggingHexUInt32(Pipe->IspVer.RawVer, "IspVerRaw"),
+                TraceLoggingUInt32(Pipe->IspVer.BigVer, "IspBigVer"),
+                TraceLoggingUInt32(Pipe->IspVer.SmallVer, "IspSmallVer"),
+                TraceLoggingUInt32(Pipe->IspVer.MaxWidth, "IspMaxW"),
+                TraceLoggingUInt32(Pipe->IspVer.MaxHeight, "IspMaxH"),
+                TraceLoggingHexUInt32(Pipe->IspVer.Features, "IspFeatures"));
+        }
+    }
+    if (Pipe->Vipp0.Va) {
+        SUNXI_VIN_HW_IO vippIo = CamMakeIo(&Pipe->Vipp0);
+        uint32_t big = 0u, small = 0u, feat = 0u;
+        if (SunxiVippReadVersion(&vippIo, &big, &small, &feat)) {
+            Pipe->VippVerRaw = (big << 12u) | (small & 0xFFFu);
+            Pipe->VippFeatures = feat;
+            TraceLoggingWrite(SunxiTrace, "SunxiCamVippProbe",
+                TraceLoggingHexUInt32(Pipe->VippVerRaw, "VippVerRaw"),
+                TraceLoggingUInt32(big, "VippBigVer"),
+                TraceLoggingUInt32(small, "VippSmallVer"),
+                TraceLoggingHexUInt32(feat, "VippFeatures"));
+        }
+    }
 }
 
 static uint32_t MipiDtForFormat(ULONG Format)
@@ -192,7 +240,120 @@ NTSTATUS CamPipelineStartFront(
     }
 
     Pipe->FrontActive = TRUE;
+    Pipe->IspActive = FALSE;
     return STATUS_SUCCESS;
+}
+
+NTSTATUS CamPipelinePrepareIspBuffers(
+    _Inout_ CAM_FRAME_MGR *FrameMgr,
+    _In_ ULONG SensorW,
+    _In_ ULONG SensorH,
+    _In_ ULONG OutW,
+    _In_ ULONG OutH,
+    _Out_ SUNXI_VIN_ISP600_ADDRS *IspAddrsOut)
+{
+    RtlZeroMemory(IspAddrsOut, sizeof(*IspAddrsOut));
+    NTSTATUS status = CamFrameMgrAllocIspWorkspace(FrameMgr, VIN_ISP600_WORKSPACE_BYTES);
+    if (!NT_SUCCESS(status) ||
+        !SunxiVinIsp600Addresses(FrameMgr->IspWs.Dma, FrameMgr->IspWs.Bytes, IspAddrsOut)) {
+        CamFrameMgrFreeIspWorkspace(FrameMgr, TRUE);
+        return NT_SUCCESS(status) ? STATUS_INSUFFICIENT_RESOURCES : status;
+    }
+
+    SUNXI_ISP_CFG ispCfg;
+    SunxiIspDefaultCfg(&ispCfg, SensorW, SensorH);
+    PUCHAR wsVa = FrameMgr->IspWs.Va;
+    PUCHAR tmplVa = wsVa + VIN_ISP600_TEMPLATE_OFFSET;
+    PUCHAR load0Va = wsVa + VIN_ISP600_LOAD0_OFFSET;
+    PUCHAR load1Va = wsVa + VIN_ISP600_LOAD1_OFFSET;
+    PUCHAR sharedVa = wsVa + VIN_ISP600_SAVE_BYTES;
+    if (!SunxiIspBuildLoadBuf((uint32_t *)tmplVa, VIN_ISP600_IMAGE_BYTES, &ispCfg) ||
+        !SunxiIspBuildSaveLoadBuf((uint32_t *)sharedVa, VIN_ISP600_SHARED_BYTES, ispCfg.BayerFmt)) {
+        CamFrameMgrFreeIspWorkspace(FrameMgr, TRUE);
+        return STATUS_INVALID_PARAMETER;
+    }
+    RtlCopyMemory(load0Va, tmplVa, VIN_ISP600_IMAGE_BYTES);
+    RtlCopyMemory(load1Va, tmplVa, VIN_ISP600_IMAGE_BYTES);
+    if (FrameMgr->IspWs.Kind == CamFramesIommu) {
+        CamCacheCleanInvalidate(wsVa, FrameMgr->IspWs.Bytes);
+    }
+    KeMemoryBarrier();
+
+    SUNXI_VIPP_CFG vippCfg;
+    SunxiVippDefaultCfg(&vippCfg, SensorW, SensorH, OutW, OutH);
+    PUCHAR vippVa = CamFrameMgrVippLoadVa(FrameMgr);
+    if (!vippVa || !SunxiVippBuildLoadBuf((uint32_t *)vippVa, VIPP200_LOAD_BUF_BYTES, &vippCfg)) {
+        CamFrameMgrFreeIspWorkspace(FrameMgr, TRUE);
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (FrameMgr->Frames.Kind == CamFramesIommu) {
+        CamCacheCleanInvalidate(vippVa, VIPP200_LOAD_BUF_BYTES);
+    }
+    KeMemoryBarrier();
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS CamPipelineStartFrontIsp0(
+    _Inout_ CAM_PIPELINE *Pipe,
+    _In_ ULONG DmaIndex,
+    _In_ const SUNXI_VIN_ISP600_ADDRS *IspAddrs,
+    _In_ ULONGLONG VippLoadDma)
+{
+    if (!Pipe || !Pipe->Isp0.Va || !Pipe->Vipp0.Va || !Pipe->Top.Va || !IspAddrs || !VippLoadDma) {
+        return STATUS_NOT_SUPPORTED;
+    }
+
+    /* 1. Put sensor in standby (LP-11) before arming MIPI/ISP0/VIPP0. */
+    if (Pipe->Sensor.I2c) {
+        (VOID)Imx214Standby(&Pipe->Sensor);
+    }
+
+    /* 2. Enable CSIC internal CCU sub-clocks, CSIC_TOP, ISP0 route, and F2S0/S2F0 bridge. */
+    SUNXI_VIN_HW_IO ccuIo = CamMakeIo(&Pipe->Ccu);
+    SUNXI_VIN_HW_IO topIo = CamMakeIo(&Pipe->Top);
+    SunxiVinCsicEnable(Pipe->Ccu.Va ? &ccuIo : NULL, &topIo, Pipe->MipiId, Pipe->CsiId, DmaIndex);
+    if (!SunxiVinTopRouteIsp0(&topIo, DmaIndex, 0u, Pipe->CsiId, 0u)) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    SunxiVinCsicIspBridgeEnable(Pipe->Ccu.Va ? &ccuIo : NULL, &topIo, true);
+
+    /* 3. Enable MIPI Combo Top + PHY + Port (4-lane D-PHY, sensor always emits RAW10). */
+    if (Pipe->MipiPhy.Va && Pipe->MipiPort.Va) {
+        SUNXI_VIN_HW_IO mtopIo = CamMakeIo(&Pipe->MipiTop);
+        SUNXI_VIN_HW_IO mphyIo = CamMakeIo(&Pipe->MipiPhy);
+        SUNXI_VIN_HW_IO mprtIo = CamMakeIo(&Pipe->MipiPort);
+        SunxiMipiComboStart(Pipe->MipiTop.Va ? &mtopIo : NULL,
+                            &mphyIo, &mprtIo,
+                            Pipe->MipiId, 4u, MIPI_CSI2_DT_RAW10, 0x28u);
+    }
+
+    /* 4. Start ISP0 (ONLINE) and VIPP0 (ONLINE) before DMA0 and CSI Parser. */
+    SUNXI_VIN_HW_IO ispIo = CamMakeIo(&Pipe->Isp0);
+    SUNXI_VIN_HW_IO vippIo = CamMakeIo(&Pipe->Vipp0);
+    if (!SunxiIspStart(&ispIo, IspAddrs, 0u)) {
+        SunxiVinCsicIspBridgeEnable(Pipe->Ccu.Va ? &ccuIo : NULL, &topIo, false);
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (!SunxiVippStart(&vippIo, VippLoadDma)) {
+        SunxiIspStop(&ispIo);
+        SunxiVinCsicIspBridgeEnable(Pipe->Ccu.Va ? &ccuIo : NULL, &topIo, false);
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    Pipe->FrontActive = TRUE;
+    Pipe->IspActive = TRUE;
+    return STATUS_SUCCESS;
+}
+
+VOID CamPipelineStartCsiParser(
+    _Inout_ CAM_PIPELINE *Pipe,
+    _In_ ULONG Width,
+    _In_ ULONG Height,
+    _In_ BOOLEAN Continuous)
+{
+    if (!Pipe || !Pipe->CsiParser.Va) return;
+    SUNXI_VIN_HW_IO csiIo = CamMakeIo(&Pipe->CsiParser);
+    SunxiCsiParserStart(&csiIo, Width, Height, 0u, Continuous ? true : false);
 }
 
 NTSTATUS CamPipelineStartSensor(
@@ -216,19 +377,36 @@ VOID CamPipelineStop(
     if (Pipe->Sensor.I2c && Pipe->Sensor.Streaming) {
         (VOID)Imx214Standby(&Pipe->Sensor);
     }
+    if (Powered && Pipe->IspActive) {
+        if (Pipe->Vipp0.Va) {
+            SUNXI_VIN_HW_IO vippIo = CamMakeIo(&Pipe->Vipp0);
+            SunxiVippStop(&vippIo);
+        }
+        if (Pipe->Isp0.Va) {
+            SUNXI_VIN_HW_IO ispIo = CamMakeIo(&Pipe->Isp0);
+            SunxiIspStop(&ispIo);
+        }
+    }
     if (Powered && Pipe->FrontActive) {
+        if (Pipe->CsiParser.Va) {
+            SUNXI_VIN_HW_IO csiIo = CamMakeIo(&Pipe->CsiParser);
+            SunxiCsiParserStop(&csiIo);
+        }
         if (Pipe->MipiPhy.Va || Pipe->MipiPort.Va) {
             SUNXI_VIN_HW_IO mphyIo = CamMakeIo(&Pipe->MipiPhy);
             SUNXI_VIN_HW_IO mprtIo = CamMakeIo(&Pipe->MipiPort);
             SunxiMipiComboStop(Pipe->MipiPhy.Va ? &mphyIo : NULL,
                                Pipe->MipiPort.Va ? &mprtIo : NULL);
         }
-        if (Pipe->CsiParser.Va) {
-            SUNXI_VIN_HW_IO csiIo = CamMakeIo(&Pipe->CsiParser);
-            SunxiCsiParserStop(&csiIo);
-        }
+    }
+    if (Powered && Pipe->IspActive) {
+        SUNXI_VIN_HW_IO ccuIo = CamMakeIo(&Pipe->Ccu);
+        SUNXI_VIN_HW_IO topIo = CamMakeIo(&Pipe->Top);
+        SunxiVinCsicIspBridgeEnable(Pipe->Ccu.Va ? &ccuIo : NULL,
+                                    Pipe->Top.Va ? &topIo : NULL, false);
     }
     Pipe->FrontActive = FALSE;
+    Pipe->IspActive = FALSE;
 }
 
 VOID CamPipelineReadDiag(
@@ -249,7 +427,9 @@ VOID CamPipelineReadDiag(
         (Pipe->MipiPhy.Va ? 4u : 0u) |
         (Pipe->MipiPort.Va ? 8u : 0u) |
         (Pipe->CsiParser.Va ? 16u : 0u) |
-        (Pipe->Sensor.I2c ? 32u : 0u);
+        (Pipe->Sensor.I2c ? 32u : 0u) |
+        (Pipe->Isp0.Va ? 64u : 0u) |
+        (Pipe->Vipp0.Va ? 128u : 0u);
 
     if (Pipe->Sensor.I2c) {
         USHORT id = 0u;
@@ -278,5 +458,21 @@ VOID CamPipelineReadDiag(
         Out->DmaCh0IntSta = CamMmioRead32(Dma, CSIC_DMA_CH0_INT_STA_REG);
         Out->DmaCh0LineCnt = CamMmioRead32(Dma, CSIC_DMA_CH0_LINE_CNT_REG);
         Out->DmaCh0F0Bufa = CamMmioRead32(Dma, CSIC_DMA_CH0_F0_BUFA_REG);
+    }
+
+    Out->HwIspActive = Pipe->IspActive ? 1u : 0u;
+    if (Pipe->Isp0.Va) {
+        Out->IspVerRaw = Pipe->IspVer.RawVer;
+        Out->IspMaxSize = (Pipe->IspVer.MaxHeight << 16u) | Pipe->IspVer.MaxWidth;
+        Out->IspFeatures = Pipe->IspVer.Features;
+        Out->IspIntSta = CamMmioRead32(&Pipe->Isp0, ISP600_AHB0_INT_STATUS_REG);
+        Out->IspInter0 = CamMmioRead32(&Pipe->Isp0, ISP600_AHB0_INTER_STATUS0_REG);
+        Out->IspInter1 = CamMmioRead32(&Pipe->Isp0, ISP600_AHB0_INTER_STATUS1_REG);
+        Out->IspInter2 = CamMmioRead32(&Pipe->Isp0, ISP600_AHB0_INTER_STATUS2_REG);
+    }
+    if (Pipe->Vipp0.Va) {
+        Out->VippVerRaw = Pipe->VippVerRaw;
+        Out->VippFeatures = Pipe->VippFeatures;
+        Out->VippIntSta = CamMmioRead32(&Pipe->Vipp0, VIPP200_INT_STATUS_REG);
     }
 }

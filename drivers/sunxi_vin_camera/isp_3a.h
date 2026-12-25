@@ -63,3 +63,16 @@ bool SunxiIsp3aStep(
     SUNXI_ISP_PARAMS *ispParams,
     uint32_t *outExpLines,
     uint32_t *outGain16);
+
+/*
+ * Lightweight center-weighted metering on an NV12 frame produced by hardware
+ * ISP0 + VIPP0 (subsampled 16x16 grid = 256 samples, pure integer).
+ */
+void SunxiIspMeterNv12(
+    const uint8_t *yPlane,
+    const uint8_t *uvPlane,
+    uint32_t width,
+    uint32_t height,
+    uint32_t strideY,
+    uint32_t strideUv,
+    SUNXI_ISP_STATS *statsOut);

@@ -247,6 +247,12 @@ uint32_t SunxiVinHwAckIrq(const SUNXI_VIN_HW_IO *io);
  */
 bool SunxiVinTopRoute(const SUNXI_VIN_HW_IO *top, uint32_t dma, uint32_t isp, uint32_t ispCh,
                       uint32_t parser, uint32_t parserCh);
+/*
+ * CSIC_TOP: Route parser channel parserCh -> real hardware ISP0 channel ispCh ->
+ * VIPP/DMA dma. false (nothing written) on an index out of range.
+ */
+bool SunxiVinTopRouteIsp0(const SUNXI_VIN_HW_IO *top, uint32_t dma, uint32_t ispCh,
+                          uint32_t parser, uint32_t parserCh);
 /* DMA index (0..5) of a CSIC_DMA window from its physical base; false if it is none. */
 bool SunxiVinDmaIndexFromPhys(uint64_t phys, uint32_t *dma);
 

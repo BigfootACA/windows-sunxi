@@ -23,6 +23,8 @@ typedef struct _SUNXI_CAMERA_CAPS {
     ULONG NativeHeight;
     ULONG NativeVts;
     ULONG NativeLineTimeNs;
+    ULONG HwIspAvailable;       /* 1 if ISP0 + VIPP0 ACPI resources mapped */
+    ULONG HwIspEnabled;         /* 1 if HwIspAvailable and registry UseHwIsp != 0 */
 } SUNXI_CAMERA_CAPS;
 
 typedef struct _SUNXI_CAMERA_MODE_INFO {

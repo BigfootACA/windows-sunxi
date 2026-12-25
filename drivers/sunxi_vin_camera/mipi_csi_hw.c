@@ -99,6 +99,30 @@ void SunxiVinCsicEnable(
     }
 }
 
+void SunxiVinCsicIspBridgeEnable(
+    const SUNXI_VIN_HW_IO *ccu,
+    const SUNXI_VIN_HW_IO *top,
+    bool enable)
+{
+    /* BSP vin.c vin_bridge_ch_en + top_reg.c: channel 0 F2S0 (bit 12) & S2F0/S0F2 (bit 16). */
+    const uint32_t bridgeBits = (1u << 12) | (1u << 16);
+    if (enable) {
+        if (ccu && ccu->Write32) {
+            ClrSet(ccu, CSIC_CCU_ISP_CLK_EN_REG, bridgeBits, bridgeBits);
+        }
+        if (top && top->Write32) {
+            ClrSet(top, CSIC_TOP_EN_REG, bridgeBits, bridgeBits);
+        }
+    } else {
+        if (top && top->Write32) {
+            ClrSet(top, CSIC_TOP_EN_REG, bridgeBits, 0u);
+        }
+        if (ccu && ccu->Write32) {
+            ClrSet(ccu, CSIC_CCU_ISP_CLK_EN_REG, bridgeBits, 0u);
+        }
+    }
+}
+
 void SunxiMipiComboStart(
     const SUNXI_VIN_HW_IO *mipiTop,
     const SUNXI_VIN_HW_IO *mipiPhy,

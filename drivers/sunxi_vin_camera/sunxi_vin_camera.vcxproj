@@ -14,6 +14,8 @@
 <ClCompile Include="cam_frames.c"/>
 <ClCompile Include="capture_bounds.c"/>
 <ClCompile Include="vin_hw.c"/>
+<ClCompile Include="isp_hw.c"/>
+<ClCompile Include="vipp_hw.c"/>
 <ClCompile Include="cam_ring.c"/>
 <ClCompile Include="mipi_csi_hw.c"/>
 <ClCompile Include="imx214.c"/>

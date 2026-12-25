@@ -5,6 +5,8 @@
 #include <wdf.h>
 #include "vin_hw.h"
 #include "mipi_csi_hw.h"
+#include "isp_hw.h"
+#include "vipp_hw.h"
 #include "imx214.h"
 
 #define FILE_DEVICE_SUNXI_CAM           0x802Bu
@@ -21,7 +23,7 @@ typedef struct _SUNXI_CAM_DIAG_OUT {
     ULONG MipiId;
     ULONG CsiId;
     ULONG DmaIndex;
-    ULONG HasFrontEnd;          /* bit0=CCU, bit1=MipiTop, bit2=MipiPhy, bit3=MipiPort, bit4=Csi, bit5=I2c */
+    ULONG HasFrontEnd;          /* bit0=CCU, bit1=MipiTop, bit2=MipiPhy, bit3=MipiPort, bit4=Csi, bit5=I2c, bit6=Isp0, bit7=Vipp0 */
     ULONG IommuActive;
     SUNXI_MIPI_CSI_DIAG Front;
     ULONG DmaTop;
@@ -31,6 +33,18 @@ typedef struct _SUNXI_CAM_DIAG_OUT {
     ULONG DmaCh0IntSta;
     ULONG DmaCh0LineCnt;
     ULONG DmaCh0F0Bufa;
+    /* Hardware ISP0 + VIPP0 diagnostics (zero if absent) */
+    ULONG IspVerRaw;
+    ULONG IspMaxSize;
+    ULONG IspFeatures;
+    ULONG IspIntSta;
+    ULONG IspInter0;
+    ULONG IspInter1;
+    ULONG IspInter2;
+    ULONG VippVerRaw;
+    ULONG VippFeatures;
+    ULONG VippIntSta;
+    ULONG HwIspActive;
 } SUNXI_CAM_DIAG_OUT;
 
 typedef struct _SUNXI_CAM_SENSOR_CTRL_REQ {
@@ -55,10 +69,16 @@ typedef struct _CAM_PIPELINE {
     CAM_MMIO MipiPhy;
     CAM_MMIO MipiPort;
     CAM_MMIO CsiParser;
+    CAM_MMIO Isp0;
+    CAM_MMIO Vipp0;
     ULONG MipiId;
     ULONG CsiId;
     IMX214_SENSOR Sensor;
     BOOLEAN FrontActive;
+    BOOLEAN IspActive;
+    SUNXI_ISP_VERSION IspVer;
+    ULONG VippVerRaw;
+    ULONG VippFeatures;
 } CAM_PIPELINE;
 
 uint32_t CamMmioRead32(void *ctx, uint32_t off);
@@ -82,12 +102,36 @@ VOID CamPipelineRelease(
     _Inout_ CAM_PIPELINE *Pipe,
     _Inout_ CAM_MMIO *Dma);
 
+VOID CamPipelineProbeIsp(_Inout_ CAM_PIPELINE *Pipe);
+
 NTSTATUS CamPipelineStartFront(
     _Inout_ CAM_PIPELINE *Pipe,
     _In_ ULONG DmaIndex,
     _In_ ULONG Width,
     _In_ ULONG Height,
     _In_ ULONG Format,
+    _In_ BOOLEAN Continuous);
+
+struct _CAM_FRAME_MGR;
+
+NTSTATUS CamPipelinePrepareIspBuffers(
+    _Inout_ struct _CAM_FRAME_MGR *FrameMgr,
+    _In_ ULONG SensorW,
+    _In_ ULONG SensorH,
+    _In_ ULONG OutW,
+    _In_ ULONG OutH,
+    _Out_ SUNXI_VIN_ISP600_ADDRS *IspAddrsOut);
+
+NTSTATUS CamPipelineStartFrontIsp0(
+    _Inout_ CAM_PIPELINE *Pipe,
+    _In_ ULONG DmaIndex,
+    _In_ const SUNXI_VIN_ISP600_ADDRS *IspAddrs,
+    _In_ ULONGLONG VippLoadDma);
+
+VOID CamPipelineStartCsiParser(
+    _Inout_ CAM_PIPELINE *Pipe,
+    _In_ ULONG Width,
+    _In_ ULONG Height,
     _In_ BOOLEAN Continuous);
 
 NTSTATUS CamPipelineStartSensor(
