@@ -88,7 +88,11 @@ Project("{BC8A1FFA-BEE3-4634-8014-F334798102B3}") = "sunxi_rgb_led", "drivers\su
 EndProject
 Project("{BC8A1FFA-BEE3-4634-8014-F334798102B3}") = "sunxi_vin_camera", "drivers\sunxi_vin_camera\sunxi_vin_camera.vcxproj", "{C930C014-1B12-4A42-9093-43414D560930}"
 EndProject
+Project("{BC8A1FFA-BEE3-4634-8014-F334798102B3}") = "sunxi_cam_avstream", "drivers\sunxi_vin_camera\sunxi_cam_avstream.vcxproj", "{C930C015-1B12-4A42-9093-43414D415653}"
+EndProject
 Project("{BC8A1FFA-BEE3-4634-8014-F334798102B3}") = "sunxi_msgbox", "drivers\sunxi_msgbox\sunxi_msgbox.vcxproj", "{D010C015-1B12-4A42-9010-4D5347420010}"
+EndProject
+Project("{BC8A1FFA-BEE3-4634-8014-F334798102B3}") = "sunxi_gt911_touch", "drivers\sunxi_gt911_touch\sunxi_gt911_touch.vcxproj", "{D4E7B3A1-9C2F-4E81-B652-4F911C630A7A}"
 EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
@@ -268,6 +272,10 @@ Global
 		{C930C014-1B12-4A42-9093-43414D560930}.Debug|ARM64.Build.0 = Debug|ARM64
 		{C930C014-1B12-4A42-9093-43414D560930}.Release|ARM64.ActiveCfg = Release|ARM64
 		{C930C014-1B12-4A42-9093-43414D560930}.Release|ARM64.Build.0 = Release|ARM64
+		{C930C015-1B12-4A42-9093-43414D415653}.Debug|ARM64.ActiveCfg = Debug|ARM64
+		{C930C015-1B12-4A42-9093-43414D415653}.Debug|ARM64.Build.0 = Debug|ARM64
+		{C930C015-1B12-4A42-9093-43414D415653}.Release|ARM64.ActiveCfg = Release|ARM64
+		{C930C015-1B12-4A42-9093-43414D415653}.Release|ARM64.Build.0 = Release|ARM64
 		{D010C015-1B12-4A42-9010-4D5347420010}.Debug|ARM64.ActiveCfg = Debug|ARM64
 		{D010C015-1B12-4A42-9010-4D5347420010}.Debug|ARM64.Build.0 = Debug|ARM64
 		{D010C015-1B12-4A42-9010-4D5347420010}.Release|ARM64.ActiveCfg = Release|ARM64
@@ -276,5 +284,9 @@ Global
 		{A6972F33-B580-42C0-B2BB-B30B89F9BC1F}.Debug|ARM64.Build.0 = Debug|ARM64
 		{A6972F33-B580-42C0-B2BB-B30B89F9BC1F}.Release|ARM64.ActiveCfg = Release|ARM64
 		{A6972F33-B580-42C0-B2BB-B30B89F9BC1F}.Release|ARM64.Build.0 = Release|ARM64
+		{D4E7B3A1-9C2F-4E81-B652-4F911C630A7A}.Debug|ARM64.ActiveCfg = Debug|ARM64
+		{D4E7B3A1-9C2F-4E81-B652-4F911C630A7A}.Debug|ARM64.Build.0 = Debug|ARM64
+		{D4E7B3A1-9C2F-4E81-B652-4F911C630A7A}.Release|ARM64.ActiveCfg = Release|ARM64
+		{D4E7B3A1-9C2F-4E81-B652-4F911C630A7A}.Release|ARM64.Build.0 = Release|ARM64
 	EndGlobalSection
 EndGlobal
