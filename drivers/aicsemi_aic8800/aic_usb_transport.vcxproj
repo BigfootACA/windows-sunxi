@@ -20,6 +20,6 @@
 
   <ItemGroup>
   </ItemGroup>
-  <ItemGroup><ClCompile Include="transport.c" /><ClCompile Include="wire.c" /></ItemGroup>
+  <ItemGroup><ClCompile Include="transport.c" /><ClCompile Include="wire.c" /><ClCompile Include="stream.c" /></ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
 </Project>

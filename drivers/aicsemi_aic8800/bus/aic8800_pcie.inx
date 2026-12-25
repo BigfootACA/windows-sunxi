@@ -1,0 +1,65 @@
+; SPDX-License-Identifier: GPL-2.0-or-later
+; The PCIe part for the INF of the Wi-Fi driver. The chip has no boot ROM that
+; takes messages, so one driver loads the firmware and does the Wi-Fi, and that
+; driver does not support PCIe yet.
+; No one has tried these chips with it: every line that would claim a device
+; begins with ";U ". To include a chip, remove that prefix from its line and
+; from the sections that it names.
+
+;U [WifiModels.NTarm64.10.0...26100]
+;U %PcieD80%=PcieD80Install,PCI\VEN_A69C&DEV_8D80
+;U %PcieD80X2%=PcieD80X2Install,PCI\VEN_A69C&DEV_8D90
+
+;U [DestinationDirs]
+;U PcieD80Firmware=13
+;U PcieD80X2Firmware=13
+
+; The other buses have files of the same names with other contents: a package
+; that serves several of them needs a directory for each.
+;U [SourceDisksFiles]
+;U fmacfw_8800D80_pcie.bin=1,pcie
+;U fmacfw_8800D80X2_pcie.bin=1,pcie
+;U fw_adid_8800d80x2_u05.bin=1,pcie
+;U fw_patch_8800d80x2_u05.bin=1,pcie
+;U fw_patch_table_8800d80x2_u05.bin=1,pcie
+;U fw_patch_8800d80x2_u05_ext0.bin=1,pcie
+
+; Without this Windows gives the chip a line interrupt, which the driver takes
+; as well.
+;U [PcieInterrupt]
+;U HKR,"Interrupt Management",,0x00000010
+;U HKR,"Interrupt Management\MessageSignaledInterruptProperties",,0x00000010
+;U HKR,"Interrupt Management\MessageSignaledInterruptProperties",MSISupported,0x00010001,1
+;U HKR,"Interrupt Management\MessageSignaledInterruptProperties",MessageNumberLimit,0x00010001,1
+
+;U [PcieD80Firmware]
+;U fmacfw_8800D80_pcie.bin
+
+;U [PcieD80Install.NT]
+;U CopyFiles=WifiCopy,PcieD80Firmware
+;U [PcieD80Install.NT.HW]
+;U AddReg=PcieInterrupt
+;U [PcieD80Install.NT.Services]
+;U AddService=aic8800_wifi,0x00000002,WifiService
+;U [PcieD80Install.NT.Wdf]
+;U KmdfService=aic8800_wifi,WifiWdf
+
+;U [PcieD80X2Firmware]
+;U fmacfw_8800D80X2_pcie.bin
+;U fw_adid_8800d80x2_u05.bin
+;U fw_patch_8800d80x2_u05.bin
+;U fw_patch_table_8800d80x2_u05.bin
+;U fw_patch_8800d80x2_u05_ext0.bin
+
+;U [PcieD80X2Install.NT]
+;U CopyFiles=WifiCopy,PcieD80X2Firmware
+;U [PcieD80X2Install.NT.HW]
+;U AddReg=PcieInterrupt
+;U [PcieD80X2Install.NT.Services]
+;U AddService=aic8800_wifi,0x00000002,WifiService
+;U [PcieD80X2Install.NT.Wdf]
+;U KmdfService=aic8800_wifi,WifiWdf
+
+;U [Strings]
+;U PcieD80="AIC8800D80 PCIe Wi-Fi"
+;U PcieD80X2="AIC8800D80X2 PCIe Wi-Fi"

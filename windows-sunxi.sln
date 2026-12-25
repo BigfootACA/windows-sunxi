@@ -22,11 +22,9 @@ Project("{BC8A1FFA-BEE3-4634-8014-F334798102B3}") = "sunxi_usb_typec", "drivers\
 EndProject
 Project("{BC8A1FFA-BEE3-4634-8014-F334798102B3}") = "sunxi_wireless_power", "drivers\sunxi_wireless_power\sunxi_wireless_power.vcxproj", "{96349C1B-3EC1-4A7C-B1DA-ED900BA0DE41}"
 EndProject
-Project("{BC8A1FFA-BEE3-4634-8014-F334798102B3}") = "aic8800_usb_boot", "drivers\aicsemi_aic8800\aic8800_usb_boot.vcxproj", "{9C296A9C-A3BD-4F15-88AD-FF4801BF47F4}"
-EndProject
 Project("{BC8A1FFA-BEE3-4634-8014-F334798102B3}") = "aic_usb_transport", "drivers\aicsemi_aic8800\aic_usb_transport.vcxproj", "{F61F44D8-A660-40D8-A1DD-982C7826AD38}"
 EndProject
-Project("{BC8A1FFA-BEE3-4634-8014-F334798102B3}") = "aic8800_wifi", "drivers\aicsemi_aic8800\wifi\aic8800_wifi.vcxproj", "{D6CB5D5C-5290-486D-8396-FCE6210ED8C1}"
+Project("{BC8A1FFA-BEE3-4634-8014-F334798102B3}") = "aic8800", "drivers\aicsemi_aic8800\aic8800.vcxproj", "{D6CB5D5C-5290-486D-8396-FCE6210ED8C1}"
 EndProject
 Project("{BC8A1FFA-BEE3-4634-8014-F334798102B3}") = "sunxi_thermal_sensor", "drivers\sunxi_thermal_sensor\sunxi_thermal_sensor.vcxproj", "{CFCB8578-D299-46FB-86BD-E6041667E459}"
 EndProject
@@ -144,10 +142,6 @@ Global
 		{96349C1B-3EC1-4A7C-B1DA-ED900BA0DE41}.Debug|ARM64.Build.0 = Debug|ARM64
 		{96349C1B-3EC1-4A7C-B1DA-ED900BA0DE41}.Release|ARM64.ActiveCfg = Release|ARM64
 		{96349C1B-3EC1-4A7C-B1DA-ED900BA0DE41}.Release|ARM64.Build.0 = Release|ARM64
-		{9C296A9C-A3BD-4F15-88AD-FF4801BF47F4}.Debug|ARM64.ActiveCfg = Debug|ARM64
-		{9C296A9C-A3BD-4F15-88AD-FF4801BF47F4}.Debug|ARM64.Build.0 = Debug|ARM64
-		{9C296A9C-A3BD-4F15-88AD-FF4801BF47F4}.Release|ARM64.ActiveCfg = Release|ARM64
-		{9C296A9C-A3BD-4F15-88AD-FF4801BF47F4}.Release|ARM64.Build.0 = Release|ARM64
 		{F61F44D8-A660-40D8-A1DD-982C7826AD38}.Debug|ARM64.ActiveCfg = Debug|ARM64
 		{F61F44D8-A660-40D8-A1DD-982C7826AD38}.Debug|ARM64.Build.0 = Debug|ARM64
 		{F61F44D8-A660-40D8-A1DD-982C7826AD38}.Release|ARM64.ActiveCfg = Release|ARM64

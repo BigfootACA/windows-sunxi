@@ -14,6 +14,7 @@
 *.sys
 *.cat
 drivers/sunxi_gpu/firmware/*.fw
+drivers/aicsemi_aic8800/firmware/*.bin
 
 # Local bring-up notes, agent archives, editor state and generated files
 /agents/

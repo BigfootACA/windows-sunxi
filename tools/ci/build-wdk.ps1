@@ -114,6 +114,8 @@ try {
 
     Copy-Item 'drivers\sunxi_gpu\firmware\rogue_36.56.104.183_v1.fw' "$stage\firmware\" -Force
     Copy-Item 'drivers\sunxi_gpu\firmware\LICENSE.powervr' "$stage\firmware\" -Force
+    Copy-Item 'drivers\aicsemi_aic8800\firmware\*.bin' "$stage\firmware\" -Force
+    Copy-Item 'drivers\aicsemi_aic8800\firmware\LICENSE.aic' "$stage\firmware\" -Force
 
     $hdrOut = 'out\ci-wdk-headers'
     New-Item -ItemType Directory -Force $hdrOut | Out-Null

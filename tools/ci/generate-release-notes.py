@@ -9,6 +9,7 @@ import re
 import sys
 
 STATUS_DOC_ALIASES = {
+    "aic8800_bt_idle": "aicsemi_aic8800",
     "aic8800_usb_boot": "aicsemi_aic8800",
     "aic8800_wifi": "aicsemi_aic8800",
 }
@@ -101,7 +102,9 @@ def build_notes(
             if archive_size
             else f"- Archive: `{archive_name}`"
         ),
-        f"- Test-signed ARM64 driver packages (`drivers/`, {len(rows)} INFs; experimental `aicsemi_aic8800` skeleton INFs are omitted)",
+        f"- Test-signed ARM64 driver packages (`drivers/`, {len(rows)} INFs)",
+        f"- AIC8800 Wi-Fi (`aic8800_usb_boot`, `aic8800_wifi`): all six AIC8800D80 USB firmware files are fetched and SHA-256 verified at build time and bundled in `drivers/aic8800_usb_boot/` (`licenses/LICENSE.aic` applies only to `fw_adid_8800d80_u02.bin`; the other five USB blobs from `radxa-pkg/aic8800` have no explicit redistribution license found); `%DriverData%\\ClassFun\\AIC8800\\usb` remains supported for manual overrides (see [`aicsemi_aic8800`]({blob_base}/docs/en/status/aicsemi_aic8800.md))",
+        "- `aic8800_bt_idle` is an optional Bluetooth USB suspend extension INF needed only when enabling Wake on Wireless LAN (WoWLAN)",
         "- ARM64 + WOW64 x86 graphics and video user-mode stacks (bundled in `drivers/sunxi_gpu/` and `drivers/sunxi_cedar_ve/`)",
         "- Hardware probe and diagnostic tools (`tools/`)",
         (

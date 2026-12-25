@@ -15,13 +15,14 @@ def main() -> int:
         "LICENSE",
         "THIRD_PARTY_LICENSES.md",
         "drivers/sunxi_gpu/firmware/LICENSE.powervr",
+        "drivers/aicsemi_aic8800/firmware/LICENSE.aic",
         "tools/certs/ClassFunRootCA.cer",
     ]:
         if not (root / req).is_file():
             errors.append(f"Missing required license file: {req}")
 
     tracked_fw = subprocess.check_output(
-        ["git", "-C", str(root), "ls-files", "*.fw"],
+        ["git", "-C", str(root), "ls-files", "*.fw", "drivers/aicsemi_aic8800/*.bin", "drivers/aicsemi_aic8800/**/*.bin"],
         text=True,
     ).strip().splitlines()
     if tracked_fw:

@@ -1,142 +1,153 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
-#include <ntifs.h>
 #include "session.h"
+#include "data.h"
+#include "trace.h"
 
-static VOID FailSessionLocked(AIC_SESSION *s,NTSTATUS reason)
+static VOID Malformed(AIC_SESSION *s,ULONG length)
 {
-    InterlockedExchange(&s->Closing,1);
-    if(s->Pending) {
-        s->Pending=FALSE;
-        s->Result=reason;
-        KeSetEvent(&s->ReplyEvent,IO_NO_INCREMENT,FALSE);
-    }
+    InterlockedIncrement(&s->Malformed);
+    AicTraceStep("malformed frame",STATUS_DEVICE_DATA_ERROR,length);
 }
-static VOID FailSession(AIC_SESSION *s,NTSTATUS reason)
+static VOID Queue(AIC_SESSION *s,const AIC_EVENT *e)
 {
     KIRQL irql;
-    KeAcquireSpinLock(&s->ReplyLock,&irql);
-    FailSessionLocked(s,reason);
-    KeReleaseSpinLock(&s->ReplyLock,irql);
+    auto m=(AIC_MESSAGE *)ExAllocatePool2(POOL_FLAG_NON_PAGED,
+        FIELD_OFFSET(AIC_MESSAGE,Payload)+e->Length,'mciA');
+    if(!m) {
+        InterlockedIncrement(&s->Dropped);
+        return;
+    }
+    m->Id=e->Id;
+    m->Length=e->Length;
+    if(e->Length)RtlCopyMemory(m->Payload,e->Payload,e->Length);
+    KeAcquireSpinLock(&s->Lock,&irql);
+    if(s->Queued<AIC_SESSION_MESSAGES) {
+        InsertTailList(&s->Messages,&m->Link);
+        ++s->Queued;
+        m=nullptr;
+    }
+    KeReleaseSpinLock(&s->Lock,irql);
+    if(m) {
+        InterlockedIncrement(&s->Dropped);
+        ExFreePool(m);
+    }
+    KeSetEvent(s->Wake,IO_NO_INCREMENT,FALSE);
 }
-static NTSTATUS Receive(AIC_SESSION *s,const UCHAR *p,ULONG n)
+// A malformed frame is counted and dropped. When its length is wrong, the
+// start of the next one is unknown and the rest of the transfer goes too.
+static VOID Received(PVOID owner,BOOLEAN message,const UCHAR *data,ULONG length)
 {
-    while(n) {
-        if(n<4)return STATUS_INVALID_BUFFER_SIZE;
-        ULONG body=p[0]|((ULONG)p[1]<<8),span=4+body;
-        UCHAR type=p[2]&0x7f;
-        if(span>n)return STATUS_INVALID_BUFFER_SIZE;
-        ULONG used=span==n?span:(span+3)&~3u;
-        if(used>n)return STATUS_INVALID_BUFFER_SIZE;
-        BOOLEAN matched=FALSE;
-        if(type==0x11) {
+    auto s=(AIC_SESSION *)owner;
+    aic_split split;
+    aic_split_frame f;
+    int more;
+    // One of them is why the device has woken the system: also a kind that nobody else logs.
+    if(InterlockedCompareExchange(&s->Awoke,0,0)>0 && InterlockedDecrement(&s->Awoke)>=0)
+        AicTraceStandby(message?"first message transfer":"first data transfer",STATUS_SUCCESS,length,length>2?data[2]:0);
+    aic_split_init(&split,message?s->Link.MessageSplit:s->Link.DataSplit,data,length);
+    if(!message)AicDataTransferStart(s->Data);
+    while((more=aic_split_next(&split,&f))>0) {
+        if(f.type==AIC_FRAME_DATA) {
+            AicDataFrame(s->Data,f.data,(ULONG)f.length);
+        } else if(f.type==0x11) {
             AIC_EVENT e={};
-            NTSTATUS st=AicParseEvent(p,n,&e,&used);
-            if(!NT_SUCCESS(st))return st;
-            KIRQL irql;
-            KeAcquireSpinLock(&s->ReplyLock,&irql);
-            if(s->Pending && e.Id==s->Expected && e.Source==s->Source && e.Destination==100) {
-                matched=TRUE;
-                s->Result=e.Length>s->Capacity?STATUS_BUFFER_TOO_SMALL:STATUS_SUCCESS;
-                if(NT_SUCCESS(s->Result) && e.Length)RtlCopyMemory(s->Output,e.Payload,e.Length);
-                s->Length=e.Length;
-                s->Pending=FALSE;
-                KeSetEvent(&s->ReplyEvent,IO_NO_INCREMENT,FALSE);
-            }
-            KeReleaseSpinLock(&s->ReplyLock,irql);
+            ULONG used=0;
+            // The bus header is the four bytes in front of a message body.
+            if(NT_SUCCESS(AicParseEvent(f.data-4,(ULONG)f.length+4,&e,&used)))Queue(s,&e);
+            else Malformed(s,(ULONG)f.length+4);
+        } else if(f.type==AIC_FRAME_CONFIRM) {
+            AicDataConfirm(s->Data,f.data,(ULONG)f.length);
         }
-        if(!matched && s->Frame)s->Frame(s->Owner,type,p,span);
-        n-=used;p+=used;
     }
-    return STATUS_SUCCESS;
+    if(more<0)Malformed(s,length);
+    if(!message)AicDataTransferEnd(s->Data);
 }
-static VOID Reader(PVOID argument)
+static VOID Sent(PVOID owner,PVOID context,NTSTATUS status)
 {
-    auto reader=(AIC_READER *)argument;
-    auto s=reader->Session;
-    UCHAR *buffer=(UCHAR *)ExAllocatePool2(POOL_FLAG_NON_PAGED,65536,'rciA');
-    NTSTATUS status=buffer?STATUS_SUCCESS:STATUS_INSUFFICIENT_RESOURCES;
-    while(NT_SUCCESS(status) && !InterlockedCompareExchange(&s->Closing,0,0)) {
-        ULONG got=0;
-        status=AicUsbRead(s->Bus,reader->Message,buffer,65536,&got);
-        if(status==STATUS_IO_TIMEOUT || status==STATUS_TIMEOUT) {status=STATUS_SUCCESS;continue;}
-        if(NT_SUCCESS(status))status=got?Receive(s,buffer,got):STATUS_DEVICE_PROTOCOL_ERROR;
-    }
-    if(!NT_SUCCESS(status))FailSession(s,status);
-    if(buffer)ExFreePool(buffer);
-    PsTerminateSystemThread(STATUS_SUCCESS);
+    UNREFERENCED_PARAMETER(owner);
+    // Commands have no context: their end is the reply.
+    if(context)AicDataSent((AIC_FLIGHT *)context,status);
 }
-NTSTATUS AicSessionStart(AIC_SESSION *s,AIC_USB *bus,PVOID owner,AIC_FRAME_HANDLER frame)
+static VOID Failed(PVOID owner,NTSTATUS status)
 {
+    auto s=(AIC_SESSION *)owner;
+    KIRQL irql;
+    KeAcquireSpinLock(&s->Lock,&irql);
+    s->Failed=TRUE;
+    s->Status=status;
+    KeReleaseSpinLock(&s->Lock,irql);
+    KeSetEvent(s->Wake,IO_NO_INCREMENT,FALSE);
+}
+NTSTATUS AicSessionOpen(AIC_SESSION *s,AIC_CREATE_LINK *create,PVOID context,PRKEVENT wake,AIC_DATA *data,UCHAR stations)
+{
+    const AIC_STREAM_EVENTS events={Received,Failed,Sent};
     RtlZeroMemory(s,sizeof(*s));
-    s->Bus=bus;s->Owner=owner;s->Frame=frame;
-    KeInitializeMutex(&s->SubmitLock,0);
-    KeInitializeSpinLock(&s->ReplyLock);
-    KeInitializeEvent(&s->ReplyEvent,NotificationEvent,FALSE);
-    ExInitializeRundownProtection(&s->Users);
-    OBJECT_ATTRIBUTES a;
-    InitializeObjectAttributes(&a,nullptr,OBJ_KERNEL_HANDLE,nullptr,nullptr);
-    ULONG count=bus->MessageIn?2:1;
-    for(ULONG i=0;i<count;++i) {
-        auto r=&s->Readers[i];
-        r->Session=s;r->Message=(i!=0);
-        NTSTATUS st=PsCreateSystemThread(&r->Thread,SYNCHRONIZE,&a,nullptr,nullptr,Reader,r);
-        if(!NT_SUCCESS(st)){AicSessionStop(s);return st;}
-    }
-    return STATUS_SUCCESS;
+    s->Wake=wake;
+    s->Data=data;
+    KeInitializeSpinLock(&s->Lock);
+    InitializeListHead(&s->Messages);
+    const NTSTATUS status=create(context,&events,s,&s->Link);
+    return NT_SUCCESS(status)?AicDataOpen(data,&s->Link,stations):status;
+}
+NTSTATUS AicSessionStart(AIC_SESSION *s)
+{
+    s->Failed=FALSE;
+    return s->Link.Operations->Start(s->Link.Stream);
+}
+VOID AicSessionPause(AIC_SESSION *s)
+{
+    s->Link.Operations->Stop(s->Link.Stream);
 }
 VOID AicSessionStop(AIC_SESSION *s)
 {
-    FailSession(s,STATUS_DEVICE_NOT_CONNECTED);
-    for(auto &reader:s->Readers) {
-        if(reader.Thread) {
-            ZwWaitForSingleObject(reader.Thread,FALSE,nullptr);
-            ZwClose(reader.Thread);
-            reader.Thread=nullptr;
-        }
-    }
-    ExWaitForRundownProtectionRelease(&s->Users);
+    if(!s->Link.Stream)return;
+    s->Link.Operations->Stop(s->Link.Stream);
+    while(auto m=AicSessionNext(s))ExFreePool(m);
+    s->Failed=FALSE;
 }
-NTSTATUS AicExchange(AIC_SESSION *s,USHORT request,USHORT task,const VOID *payload,USHORT bytes,
-    USHORT confirm,UCHAR *reply,ULONG capacity,ULONG *length)
+VOID AicSessionClose(AIC_SESSION *s)
+{
+    if(!s->Link.Stream)return;
+    AicSessionStop(s);
+    AicDataLinksDown(s->Data);
+    s->Link.Operations->Delete(s->Link.Stream);
+    s->Link.Stream=nullptr;
+    AicDataClose(s->Data);
+}
+NTSTATUS AicSessionSend(AIC_SESSION *s,USHORT id,const UCHAR *payload,USHORT length)
+{
+    UCHAR frame[1024];
+    // The task that handles a message is part of its identifier.
+    const ULONG size=AicBuildCommand(frame,sizeof(frame),id,(USHORT)(id>>10),payload,length);
+    if(!size)return STATUS_INVALID_PARAMETER;
+    const NTSTATUS status=s->Link.Operations->Send(s->Link.Stream,TRUE,frame,size);
+    // The payload may hold a key.
+    RtlSecureZeroMemory(frame,sizeof(frame));
+    return status;
+}
+VOID AicSessionHealth(AIC_SESSION *s,BOOLEAN message,AIC_PIPE_HEALTH *health)
+{
+    s->Link.Operations->Health(s->Link.Stream,message,health);
+}
+AIC_MESSAGE *AicSessionNext(AIC_SESSION *s)
+{
+    AIC_MESSAGE *m=nullptr;
+    KIRQL irql;
+    KeAcquireSpinLock(&s->Lock,&irql);
+    if(!IsListEmpty(&s->Messages)) {
+        m=CONTAINING_RECORD(RemoveHeadList(&s->Messages),AIC_MESSAGE,Link);
+        --s->Queued;
+    }
+    KeReleaseSpinLock(&s->Lock,irql);
+    return m;
+}
+BOOLEAN AicSessionTakeFailure(AIC_SESSION *s,NTSTATUS *status)
 {
     KIRQL irql;
-    if(!length || (capacity && !reply))return STATUS_INVALID_PARAMETER;
-    *length=0;
-    if(!ExAcquireRundownProtection(&s->Users))return STATUS_DEVICE_NOT_CONNECTED;
-    KeWaitForSingleObject(&s->SubmitLock,Executive,KernelMode,FALSE,nullptr);
-    NTSTATUS st=STATUS_DEVICE_NOT_CONNECTED;
-    KeAcquireSpinLock(&s->ReplyLock,&irql);
-    if(!s->Closing) {
-        KeClearEvent(&s->ReplyEvent);
-        s->Expected=confirm;s->Source=task;s->Length=0;
-        s->Output=reply;s->Capacity=capacity;s->Pending=TRUE;
-        st=STATUS_SUCCESS;
-    }
-    KeReleaseSpinLock(&s->ReplyLock,irql);
-    if(NT_SUCCESS(st)) {
-        st=AicUsbCommand(s->Bus,request,task,payload,bytes);
-        const BOOLEAN sent=NT_SUCCESS(st);
-        if(sent) {
-            LARGE_INTEGER timeout;timeout.QuadPart=-30000000;
-            st=KeWaitForSingleObject(&s->ReplyEvent,Executive,KernelMode,FALSE,&timeout);
-            if(st==STATUS_TIMEOUT)st=STATUS_IO_TIMEOUT;
-        }
-        KeAcquireSpinLock(&s->ReplyLock,&irql);
-        if(!sent) {
-            FailSessionLocked(s,st);
-        } else {
-            // A reply or reader failure can resolve the command while the wait expires.
-            // An unresolved timeout closes the session before another request can start.
-            if(s->Pending && !NT_SUCCESS(st))FailSessionLocked(s,st);
-            st=s->Result;
-            *length=s->Length;
-        }
-        s->Pending=FALSE;
-        s->Output=nullptr;
-        s->Capacity=0;
-        KeReleaseSpinLock(&s->ReplyLock,irql);
-    }
-    KeReleaseMutex(&s->SubmitLock,FALSE);
-    ExReleaseRundownProtection(&s->Users);
-    return st;
+    KeAcquireSpinLock(&s->Lock,&irql);
+    const BOOLEAN failed=s->Failed;
+    *status=s->Status;
+    s->Failed=FALSE;
+    KeReleaseSpinLock(&s->Lock,irql);
+    return failed;
 }

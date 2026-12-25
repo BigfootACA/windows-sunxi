@@ -41,3 +41,23 @@ Included in `drivers/sunxi_gpu/`:
 - **License**: Imagination Technologies redistributable firmware license, see
   `licenses/LICENSE.powervr` (and `drivers/sunxi_gpu/LICENSE.powervr`).
 - **Upstream source**: <https://gitlab.freedesktop.org/imagination/linux-firmware>
+
+## AIC8800D80 USB Firmware (`fw_adid_8800d80_u02.bin` and USB Runtime Blobs)
+
+Included in the `aic8800_usb_boot` driver package, fetched and SHA-256 verified
+at build time by `tools/fetch-aic8800-fw.ps1` (not tracked in git):
+
+- **`fw_adid_8800d80_u02.bin`**: AIC semiconductor redistributable firmware
+  license, see `drivers/aicsemi_aic8800/firmware/LICENSE.aic`
+  (`licenses/LICENSE.aic`). Upstream source:
+  <https://gitlab.com/kernel-firmware/linux-firmware> (`aic/aic8800d80/`).
+  `LICENSE.aic` applies only to `fw_adid_8800d80_u02.bin`.
+- **USB runtime/patch blobs** (`fmacfw_8800d80_u02.bin`,
+  `fmacfw_8800d80_h_u02.bin`, `fw_patch_8800d80_u02.bin`,
+  `fw_patch_8800d80_u02_ext0.bin`, `fw_patch_table_8800d80_u02.bin`):
+  fetched from <https://github.com/radxa-pkg/aic8800>
+  (`src/USB/driver_fw/fw/aic8800D80/`). **No explicit redistribution license
+  was found** for these five files (`linux-firmware`'s `LICENSE.aic` does not
+  cover them; the files of the same names in `linux-firmware` are a different
+  build with different SHA-256 digests). See
+  `docs/en/status/aicsemi_aic8800.md` for sizes and SHA-256 digests.

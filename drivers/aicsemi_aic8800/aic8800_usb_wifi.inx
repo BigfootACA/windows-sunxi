@@ -1,0 +1,128 @@
+; SPDX-License-Identifier: GPL-2.0-or-later
+; The USB devices beside USB\VID_A69C&PID_8D81&MI_02 for the INF of the Wi-Fi
+; driver. No one has tried them with it: every line that would claim a device
+; begins with ";U ". To include a chip, remove that prefix from its line and
+; from the sections that it names.
+;
+; A device with Bluetooth has three interfaces, and Wi-Fi is taken to be the
+; third as on the AIC8800D80, the only one that was seen. Where the vendor's
+; driver expects a single interface there is no MI_ part. Such a line must not
+; be used for a device with several interfaces: it would take all of them.
+
+;U [WifiModels.NTarm64.10.0...26100]
+; aic8800_usb_boot loads the firmware of these first. Its INF has the boot ROMs
+; of the AIC8801, D40, D80X2 and D40X2 off as well.
+;U %UsbD80%=WifiInstall,USB\VID_368B&PID_8D81&MI_02
+;U %UsbD40%=WifiInstall,USB\VID_A69C&PID_8D41&MI_02
+;U %Usb8801%=WifiInstall,USB\VID_A69C&PID_8801&MI_02
+;U %UsbD80X2%=WifiInstall,USB\VID_368B&PID_8D91&MI_02
+;U %UsbD89X2%=WifiInstall,USB\VID_368B&PID_8D99
+; These have firmware in ROM, and the Wi-Fi driver loads the rest.
+;U %UsbDC%=UsbDcdwInstall,USB\VID_A69C&PID_88DC&MI_02
+;U %UsbDC%=UsbDcdwInstall,USB\VID_A69C&PID_88DE&MI_02
+;U %UsbDW%=UsbDcdwInstall,USB\VID_A69C&PID_88DD
+;U %UsbDLN%=UsbDlnInstall,USB\VID_368B&PID_8871&MI_02
+;U %UsbDWN%=UsbDlnInstall,USB\VID_368B&PID_8870
+;U %UsbD80N%=UsbD80nInstall,USB\VID_368B&PID_8D45&MI_02
+;U %UsbD80LN%=UsbD80nInstall,USB\VID_368B&PID_8D46&MI_02
+;U %UsbD80WN%=UsbD80nInstall,USB\VID_368B&PID_8D47
+;U %UsbD40N%=UsbD80nInstall,USB\VID_368B&PID_8D48&MI_02
+;U %UsbD40LN%=UsbD80nInstall,USB\VID_368B&PID_8D49&MI_02
+;U %UsbD40WN%=UsbD80nInstall,USB\VID_368B&PID_8D4A
+
+;U [DestinationDirs]
+;U UsbDcdwFirmware=13
+;U UsbDlnFirmware=13
+;U UsbD80nFirmware=13
+
+;U [SourceDisksFiles]
+;U fmacfw_calib_8800dc_h_u02.bin=1
+;U fmacfw_calib_8800dc_u02.bin=1
+;U fmacfw_patch_8800dc_h_u02.bin=1
+;U fmacfw_patch_8800dc_u02.bin=1
+;U fmacfw_patch_tbl_8800dc_h_u02.bin=1
+;U fmacfw_patch_tbl_8800dc_u02.bin=1
+;U fmacfw_initvar_8800dln.bin=1
+;U fmacfw_calib_8800d80n_u02.bin=1
+;U fmacfw_cinit_8800d80n_u02.bin=1
+;U fmacfw_patch_8800d80n_u02.bin=1
+;U fmacfw_patch_tbl_8800d80n_u02.bin=1
+
+; The driver looks for these in its own directory.
+;U [UsbDcdwFirmware]
+;U fmacfw_calib_8800dc_h_u02.bin
+;U fmacfw_calib_8800dc_u02.bin
+;U fmacfw_patch_8800dc_h_u02.bin
+;U fmacfw_patch_8800dc_u02.bin
+;U fmacfw_patch_tbl_8800dc_h_u02.bin
+;U fmacfw_patch_tbl_8800dc_u02.bin
+
+;U [UsbDcdwInstall.NT]
+;U FeatureScore=F9
+;U CopyFiles=WifiCopy,UsbDcdwFirmware
+;U Characteristics=0x4
+;U BusType=15
+;U *IfType=71
+;U *MediaType=16
+;U *PhysicalMediaType=9
+;U AddReg=WifiNdi
+;U [UsbDcdwInstall.NT.Services]
+;U AddService=aic8800_wifi,0x00000002,WifiService
+;U [UsbDcdwInstall.NT.Wdf]
+;U KmdfService=aic8800_wifi,WifiWdf
+
+; The driver looks for these in its own directory.
+;U [UsbDlnFirmware]
+;U fmacfw_initvar_8800dln.bin
+
+;U [UsbDlnInstall.NT]
+;U FeatureScore=F9
+;U CopyFiles=WifiCopy,UsbDlnFirmware
+;U Characteristics=0x4
+;U BusType=15
+;U *IfType=71
+;U *MediaType=16
+;U *PhysicalMediaType=9
+;U AddReg=WifiNdi
+;U [UsbDlnInstall.NT.Services]
+;U AddService=aic8800_wifi,0x00000002,WifiService
+;U [UsbDlnInstall.NT.Wdf]
+;U KmdfService=aic8800_wifi,WifiWdf
+
+; The driver looks for these in its own directory.
+;U [UsbD80nFirmware]
+;U fmacfw_calib_8800d80n_u02.bin
+;U fmacfw_cinit_8800d80n_u02.bin
+;U fmacfw_patch_8800d80n_u02.bin
+;U fmacfw_patch_tbl_8800d80n_u02.bin
+
+;U [UsbD80nInstall.NT]
+;U FeatureScore=F9
+;U CopyFiles=WifiCopy,UsbD80nFirmware
+;U Characteristics=0x4
+;U BusType=15
+;U *IfType=71
+;U *MediaType=16
+;U *PhysicalMediaType=9
+;U AddReg=WifiNdi
+;U [UsbD80nInstall.NT.Services]
+;U AddService=aic8800_wifi,0x00000002,WifiService
+;U [UsbD80nInstall.NT.Wdf]
+;U KmdfService=aic8800_wifi,WifiWdf
+
+;U [Strings]
+;U UsbD80="AIC8800D80 USB Wi-Fi"
+;U UsbD40="AIC8800D40 USB Wi-Fi"
+;U Usb8801="AIC8801 USB Wi-Fi"
+;U UsbD80X2="AIC8800D80X2 USB Wi-Fi"
+;U UsbD89X2="AIC8800D89X2 USB Wi-Fi"
+;U UsbDC="AIC8800DC USB Wi-Fi"
+;U UsbDW="AIC8800DW USB Wi-Fi"
+;U UsbDLN="AIC8800DLN USB Wi-Fi"
+;U UsbDWN="AIC8800DWN USB Wi-Fi"
+;U UsbD80N="AIC8800D80N USB Wi-Fi"
+;U UsbD80LN="AIC8800D80LN USB Wi-Fi"
+;U UsbD80WN="AIC8800D80WN USB Wi-Fi"
+;U UsbD40N="AIC8800D40N USB Wi-Fi"
+;U UsbD40LN="AIC8800D40LN USB Wi-Fi"
+;U UsbD40WN="AIC8800D40WN USB Wi-Fi"

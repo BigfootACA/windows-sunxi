@@ -35,6 +35,7 @@ env:
   LLVM_MINGW_NAME: "llvm-mingw-20261202-ucrt-ubuntu-22.04-x86_64"
   LLVM_MINGW_SHA256: "a6e2251b0e80035795726afe6b8f5be7c095826ff28434188ce18c4b82f0802b"
   POWERVR_FW_SHA256: "1DB1C399C17401D1F79D46C880DB81C724D748C784D4639433B076ABA2F9C0D2"
+  AIC8800_FW_CACHE_KEY: "d80-usb-6f-d0b8883c-8d279b94"
 
 jobs:
   build-wdk:
@@ -59,6 +60,16 @@ jobs:
       - name: Fetch and verify PowerVR firmware
         shell: pwsh
         run: ./tools/fetch-powervr-fw.ps1 -OutDir 'drivers\sunxi_gpu\firmware'
+
+      - name: Cache AIC8800D80 USB firmware
+        uses: actions/cache@v4
+        with:
+          path: drivers/aicsemi_aic8800/firmware/*.bin
+          key: aic8800-fw-${{ env.AIC8800_FW_CACHE_KEY }}
+
+      - name: Fetch and verify AIC8800D80 USB firmware
+        shell: pwsh
+        run: ./tools/fetch-aic8800-fw.ps1 -OutDir 'drivers\aicsemi_aic8800\firmware'
 
       - name: Build WDK targets and stage outputs
         shell: pwsh

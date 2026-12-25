@@ -1,0 +1,165 @@
+; SPDX-License-Identifier: GPL-2.0-or-later
+; The SDIO part for the INF of the Wi-Fi driver. On SDIO the boot ROM and the
+; running firmware are the same device, so one driver loads the firmware and
+; does the Wi-Fi, and that driver does not support SDIO yet.
+; No one has tried any of these chips with it: every line that would claim a
+; device begins with ";U ". To include a chip, remove that prefix from its
+; line and from the sections that it names.
+;
+; Windows makes a device for each function of a card. The first generation
+; has a second function, so its lines name function 1.
+
+;U [WifiModels.NTarm64.10.0...26100]
+;U %Sdio8800%=Sdio8800Install,SD\VID_5449&PID_0145&FN_1
+;U %SdioDCDW%=SdioDCDWInstall,SD\VID_C8A1&PID_C08D&FN_1
+;U %SdioD80%=SdioD80Install,SD\VID_C8A1&PID_0082
+;U %SdioD80N%=SdioD80NInstall,SD\VID_C8A1&PID_9081
+;U %SdioD80N%=SdioD80NInstall,SD\VID_C8A1&PID_9082
+;U %SdioD80N%=SdioD80NInstall,SD\VID_C8A1&PID_9083
+;U %SdioD80N%=SdioD80NInstall,SD\VID_C8A1&PID_9084
+;U %SdioD80N%=SdioD80NInstall,SD\VID_C8A1&PID_9085
+;U %SdioD80N%=SdioD80NInstall,SD\VID_C8A1&PID_9086
+;U %SdioD80X2%=SdioD80X2Install,SD\VID_C8A1&PID_2082
+
+;U [DestinationDirs]
+;U Sdio8800Firmware=13
+;U SdioDCDWFirmware=13
+;U SdioD80Firmware=13
+;U SdioD80NFirmware=13
+;U SdioD80X2Firmware=13
+
+; USB has files of the same names with other contents: a package that serves
+; both needs a directory for each.
+;U [SourceDisksFiles]
+;U fmacfw.bin=1,sdio
+;U fmacfw_patch.bin=1,sdio
+;U fw_adid.bin=1,sdio
+;U fw_patch.bin=1,sdio
+;U fw_patch_table.bin=1,sdio
+;U fw_adid_u03.bin=1,sdio
+;U fw_patch_u03.bin=1,sdio
+;U fw_patch_table_u03.bin=1,sdio
+;U fw_adid_8800dc_u02.bin=1,sdio
+;U fw_patch_8800dc_u02.bin=1,sdio
+;U fw_patch_8800dc_u02_ext0.bin=1,sdio
+;U fw_patch_table_8800dc_u02.bin=1,sdio
+;U fw_adid_8800dc_u02h.bin=1,sdio
+;U fw_patch_8800dc_u02h.bin=1,sdio
+;U fw_patch_table_8800dc_u02h.bin=1,sdio
+;U fmacfw_patch_8800dc_u02.bin=1,sdio
+;U fmacfw_patch_tbl_8800dc_u02.bin=1,sdio
+;U fmacfw_calib_8800dc_u02.bin=1,sdio
+;U fmacfw_patch_8800dc_h_u02.bin=1,sdio
+;U fmacfw_patch_tbl_8800dc_h_u02.bin=1,sdio
+;U fmacfw_calib_8800dc_h_u02.bin=1,sdio
+;U fmacfw_8800d80_u02.bin=1,sdio
+;U fmacfw_8800d80_h_u02.bin=1,sdio
+;U fw_adid_8800d80_u02.bin=1,sdio
+;U fw_patch_8800d80_u02.bin=1,sdio
+;U fw_patch_8800d80_u02_ext0.bin=1,sdio
+;U fw_patch_table_8800d80_u02.bin=1,sdio
+;U fw_adid_8800d80n_u02.bin=1,sdio
+;U fw_patch_8800d80n_u02.bin=1,sdio
+;U fw_patch_8800d80n_u02_ext0.bin=1,sdio
+;U fw_patch_table_8800d80n_u02.bin=1,sdio
+;U fmacfw_patch_8800d80n_u02.bin=1,sdio
+;U fmacfw_patch_tbl_8800d80n_u02.bin=1,sdio
+;U fmacfw_cinit_8800d80n_u02.bin=1,sdio
+;U fmacfw_calib_8800d80n_u02.bin=1,sdio
+;U fmacfw_8800d80x2.bin=1,sdio
+;U fw_adid_8800d80x2_u05.bin=1,sdio
+;U fw_patch_8800d80x2_u05.bin=1,sdio
+;U fw_patch_8800d80x2_u05_ext0.bin=1,sdio
+;U fw_patch_table_8800d80x2_u05.bin=1,sdio
+
+;U [Sdio8800Firmware]
+;U fmacfw.bin
+;U fmacfw_patch.bin
+;U fw_adid.bin
+;U fw_patch.bin
+;U fw_patch_table.bin
+;U fw_adid_u03.bin
+;U fw_patch_u03.bin
+;U fw_patch_table_u03.bin
+
+;U [Sdio8800Install.NT]
+;U CopyFiles=WifiCopy,Sdio8800Firmware
+;U [Sdio8800Install.NT.Services]
+;U AddService=aic8800_wifi,0x00000002,WifiService
+;U [Sdio8800Install.NT.Wdf]
+;U KmdfService=aic8800_wifi,WifiWdf
+
+;U [SdioDCDWFirmware]
+;U fw_adid_8800dc_u02.bin
+;U fw_patch_8800dc_u02.bin
+;U fw_patch_8800dc_u02_ext0.bin
+;U fw_patch_table_8800dc_u02.bin
+;U fw_adid_8800dc_u02h.bin
+;U fw_patch_8800dc_u02h.bin
+;U fw_patch_table_8800dc_u02h.bin
+;U fmacfw_patch_8800dc_u02.bin
+;U fmacfw_patch_tbl_8800dc_u02.bin
+;U fmacfw_calib_8800dc_u02.bin
+;U fmacfw_patch_8800dc_h_u02.bin
+;U fmacfw_patch_tbl_8800dc_h_u02.bin
+;U fmacfw_calib_8800dc_h_u02.bin
+
+;U [SdioDCDWInstall.NT]
+;U CopyFiles=WifiCopy,SdioDCDWFirmware
+;U [SdioDCDWInstall.NT.Services]
+;U AddService=aic8800_wifi,0x00000002,WifiService
+;U [SdioDCDWInstall.NT.Wdf]
+;U KmdfService=aic8800_wifi,WifiWdf
+
+;U [SdioD80Firmware]
+;U fmacfw_8800d80_u02.bin
+;U fmacfw_8800d80_h_u02.bin
+;U fw_adid_8800d80_u02.bin
+;U fw_patch_8800d80_u02.bin
+;U fw_patch_8800d80_u02_ext0.bin
+;U fw_patch_table_8800d80_u02.bin
+
+;U [SdioD80Install.NT]
+;U CopyFiles=WifiCopy,SdioD80Firmware
+;U [SdioD80Install.NT.Services]
+;U AddService=aic8800_wifi,0x00000002,WifiService
+;U [SdioD80Install.NT.Wdf]
+;U KmdfService=aic8800_wifi,WifiWdf
+
+;U [SdioD80NFirmware]
+;U fw_adid_8800d80n_u02.bin
+;U fw_patch_8800d80n_u02.bin
+;U fw_patch_8800d80n_u02_ext0.bin
+;U fw_patch_table_8800d80n_u02.bin
+;U fmacfw_patch_8800d80n_u02.bin
+;U fmacfw_patch_tbl_8800d80n_u02.bin
+;U fmacfw_cinit_8800d80n_u02.bin
+;U fmacfw_calib_8800d80n_u02.bin
+
+;U [SdioD80NInstall.NT]
+;U CopyFiles=WifiCopy,SdioD80NFirmware
+;U [SdioD80NInstall.NT.Services]
+;U AddService=aic8800_wifi,0x00000002,WifiService
+;U [SdioD80NInstall.NT.Wdf]
+;U KmdfService=aic8800_wifi,WifiWdf
+
+;U [SdioD80X2Firmware]
+;U fmacfw_8800d80x2.bin
+;U fw_adid_8800d80x2_u05.bin
+;U fw_patch_8800d80x2_u05.bin
+;U fw_patch_8800d80x2_u05_ext0.bin
+;U fw_patch_table_8800d80x2_u05.bin
+
+;U [SdioD80X2Install.NT]
+;U CopyFiles=WifiCopy,SdioD80X2Firmware
+;U [SdioD80X2Install.NT.Services]
+;U AddService=aic8800_wifi,0x00000002,WifiService
+;U [SdioD80X2Install.NT.Wdf]
+;U KmdfService=aic8800_wifi,WifiWdf
+
+;U [Strings]
+;U Sdio8800="AIC8800 SDIO Wi-Fi"
+;U SdioDCDW="AIC8800DC/DW SDIO Wi-Fi"
+;U SdioD80="AIC8800D80 SDIO Wi-Fi"
+;U SdioD80N="AIC8800D80N SDIO Wi-Fi"
+;U SdioD80X2="AIC8800D80X2 SDIO Wi-Fi"

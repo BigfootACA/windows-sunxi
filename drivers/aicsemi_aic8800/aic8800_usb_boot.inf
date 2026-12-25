@@ -1,51 +1,144 @@
 ; SPDX-License-Identifier: GPL-2.0-or-later
+; Lines that begin with ";U " are for chips that no one has tried with this
+; driver. They are not part of a release. To include the chips, remove that
+; prefix everywhere, add their firmware files to the package, and turn loading
+; on as in [D80Load].
 [Version]
 Signature="$WINDOWS NT$"
 Class=System
 ClassGuid={4d36e97d-e325-11ce-bfc1-08002be10318}
 Provider=%ProviderName%
 CatalogFile=aic8800_usb_boot.cat
-DriverVer=04/01/2025,1.0.0.0
+DriverVer=12/26/2026,1.0.0.5
 PnpLockdown=1
 
 [Manufacturer]
 %ProviderName%=BootModels,NTarm64.10.0...26100
 
+; The boot ROM is a device with a single interface. The running firmware has
+; other product numbers, so this never takes a composite device away.
 [BootModels.NTarm64.10.0...26100]
-%DeviceDescription%=BootInstall,USB\VID_A69C&PID_8D80&MI_02
+%DeviceD80%=D80Install,USB\VID_A69C&PID_8D80
+;U %DeviceD40%=D80Install,USB\VID_A69C&PID_8D40
+;U %Device8800%=U8800Install,USB\VID_A69C&PID_8800
+;U %DeviceD80X2%=D80X2Install,USB\VID_368B&PID_8D90
+;U %DeviceD40X2%=D80X2Install,USB\VID_368B&PID_8D92
 
 [DestinationDirs]
 BootCopy=13
+D80Firmware=13
+;U U8800Firmware=13
+;U D80X2Firmware=13
 
 [SourceDisksNames]
 1=%DiskName%
 
 [SourceDisksFiles]
-aic8800_usb_boot.sys=1
-
-[BootInstall.NT]
-CopyFiles=BootCopy
+aic8800.sys=1
+fmacfw_8800d80_h_u02.bin=1
+fmacfw_8800d80_u02.bin=1
+fw_adid_8800d80_u02.bin=1
+fw_patch_8800d80_u02.bin=1
+fw_patch_8800d80_u02_ext0.bin=1
+fw_patch_table_8800d80_u02.bin=1
+;U fmacfw.bin=1
+;U fw_adid.bin=1
+;U fw_adid_u03.bin=1
+;U fw_patch.bin=1
+;U fw_patch_table.bin=1
+;U fw_patch_table_u03.bin=1
+;U fw_patch_u03.bin=1
+;U fmacfw_8800d80x2.bin=1
+;U fw_adid_8800d80x2_u03.bin=1
+;U fw_adid_8800d80x2_u05.bin=1
+;U fw_patch_8800d80x2_u03.bin=1
+;U fw_patch_8800d80x2_u05.bin=1
+;U fw_patch_8800d80x2_u05_ext0.bin=1
+;U fw_patch_8800d80x2_u05_ext1.bin=1
+;U fw_patch_table_8800d80x2_u03.bin=1
+;U fw_patch_table_8800d80x2_u05.bin=1
 
 [BootCopy]
-aic8800_usb_boot.sys
+aic8800.sys
 
-[BootInstall.NT.Services]
+; The driver looks for its firmware files in its own directory, and then in
+; %DriverData%\ClassFun\AIC8800\usb. Build-time fetching populates all six
+; AIC8800D80 USB firmware files (tools/fetch-aic8800-fw.ps1) without tracking
+; binary firmware blobs in git.
+[D80Firmware]
+fmacfw_8800d80_h_u02.bin
+fmacfw_8800d80_u02.bin
+fw_adid_8800d80_u02.bin
+fw_patch_8800d80_u02.bin
+fw_patch_8800d80_u02_ext0.bin
+fw_patch_table_8800d80_u02.bin
+
+[D80Install.NT]
+; Ahead of the vendor's driver for the same device, which has FE.
+FeatureScore=F9
+CopyFiles=BootCopy,D80Firmware
+
+[D80Install.NT.Services]
 AddService=aic8800_usb_boot,0x00000002,BootService
 
+; Loading is off in the driver; this turns it on for the chip.
+[D80Install.NT.HW]
+AddReg=D80Load
+
+[D80Load]
+HKR,,UsbD80FirmwareProfile,0x00010001,1
+
+[D80Install.NT.Wdf]
+KmdfService=aic8800_usb_boot,BootWdf
+
+;U [U8800Firmware]
+;U fmacfw.bin
+;U fw_adid.bin
+;U fw_adid_u03.bin
+;U fw_patch.bin
+;U fw_patch_table.bin
+;U fw_patch_table_u03.bin
+;U fw_patch_u03.bin
+;U [U8800Install.NT]
+;U CopyFiles=BootCopy,U8800Firmware
+;U [U8800Install.NT.Services]
+;U AddService=aic8800_usb_boot,0x00000002,BootService
+;U [U8800Install.NT.Wdf]
+;U KmdfService=aic8800_usb_boot,BootWdf
+
+;U [D80X2Firmware]
+;U fmacfw_8800d80x2.bin
+;U fw_adid_8800d80x2_u03.bin
+;U fw_adid_8800d80x2_u05.bin
+;U fw_patch_8800d80x2_u03.bin
+;U fw_patch_8800d80x2_u05.bin
+;U fw_patch_8800d80x2_u05_ext0.bin
+;U fw_patch_8800d80x2_u05_ext1.bin
+;U fw_patch_table_8800d80x2_u03.bin
+;U fw_patch_table_8800d80x2_u05.bin
+;U [D80X2Install.NT]
+;U CopyFiles=BootCopy,D80X2Firmware
+;U [D80X2Install.NT.Services]
+;U AddService=aic8800_usb_boot,0x00000002,BootService
+;U [D80X2Install.NT.Wdf]
+;U KmdfService=aic8800_usb_boot,BootWdf
+
 [BootService]
-DisplayName=%DeviceDescription%
+DisplayName=%ServiceName%
 ServiceType=1
 StartType=3
 ErrorControl=1
-ServiceBinary=%13%\aic8800_usb_boot.sys
-
-[BootInstall.NT.Wdf]
-KmdfService=aic8800_usb_boot,BootWdf
+ServiceBinary=%13%\aic8800.sys
 
 [BootWdf]
 KmdfLibraryVersion=$KMDFVERSION$
 
 [Strings]
 ProviderName="ClassFun"
-DeviceDescription="AIC8800D80 USB bootstrap probe"
-DiskName="AIC8800D80 USB bootstrap probe Driver"
+ServiceName="AIC8800 USB Firmware Loader"
+DiskName="AIC8800 USB Firmware Loader Driver"
+DeviceD80="AIC8800D80 USB Firmware Loader"
+;U DeviceD40="AIC8800D40 USB Firmware Loader"
+;U Device8800="AIC8800 USB Firmware Loader"
+;U DeviceD80X2="AIC8800D80X2 USB Firmware Loader"
+;U DeviceD40X2="AIC8800D40X2 USB Firmware Loader"

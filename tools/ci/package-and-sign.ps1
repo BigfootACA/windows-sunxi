@@ -85,10 +85,7 @@ try {
         return $files
     }
 
-    # Exclude unfinished skeleton drivers (such as aicsemi_aic8800) from the
-    # default release bundle so recursive driver injection does not claim vendor hardware.
     $infs = Get-ChildItem 'drivers' -Recurse -File -Filter '*.inf' |
-        Where-Object { $_.FullName -notmatch '[\\/]aicsemi_aic8800[\\/]' } |
         Sort-Object FullName
     $failed = @()
     $packaged = 0
@@ -207,6 +204,7 @@ try {
     Copy-Item 'LICENSE' 'out\release\LICENSE' -Force
     Copy-Item 'THIRD_PARTY_LICENSES.md' 'out\release\THIRD_PARTY_LICENSES.md' -Force
     Copy-Item 'drivers\sunxi_gpu\firmware\LICENSE.powervr' 'out\release\licenses\LICENSE.powervr' -Force
+    Copy-Item 'drivers\aicsemi_aic8800\firmware\LICENSE.aic' 'out\release\licenses\LICENSE.aic' -Force
     if (Test-Path 'staging\mesa\licenses') {
         Copy-Item 'staging\mesa\licenses\*' 'out\release\licenses\' -Recurse -Force
     }

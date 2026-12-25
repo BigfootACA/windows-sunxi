@@ -5,7 +5,7 @@ Class=Net
 ClassGuid={4d36e972-e325-11ce-bfc1-08002be10318}
 Provider=%ProviderName%
 CatalogFile=aic8800_wifi.cat
-DriverVer=04/01/2025,1.0.0.0
+DriverVer=12/26/2026,1.0.0.104
 PnpLockdown=1
 
 [Manufacturer]
@@ -21,9 +21,11 @@ WifiCopy=13
 1=%DiskName%
 
 [SourceDisksFiles]
-aic8800_wifi.sys=1
+aic8800.sys=1
 
 [WifiInstall.NT]
+; The vendor's driver has FE; the lower value wins.
+FeatureScore=F9
 CopyFiles=WifiCopy
 Characteristics=0x4
 BusType=15
@@ -41,10 +43,26 @@ HKR,NetworkInterface,*ConnectionType,0x10001,1
 HKR,NetworkInterface,*DirectionType,0x10001,0
 HKR,NetworkInterface,*AccessType,0x10001,2
 HKR,NetworkInterface,*HardwareLoopback,0x10001,0
-HKR,,NumberOfNetworkInterfaces,0x10001,1
+; For Wi-Fi Direct and the hotspot (the value WifiDirect below): the station, the
+; Wi-Fi Direct device and the ports of its groups. The station alone needs 1.
+; Windows makes a network adapter for each when it installs the driver,
+; and lists those that are not in use as "Not Present". It does not look at the
+; number again later: to change it, install a package that has the other number.
+HKR,,NumberOfNetworkInterfaces,0x10001,5
+; Only of use with WakeOnLan, see wifi/driver.cpp. On a machine with Modern Standby NDIS
+; writes a 0 here if it finds nothing, and then the magic packet wakes nobody. A value
+; that is there stays.
+HKR,,*WakeOnMagicPacket,0x2,"1"
+
+[WifiInstall.NT.HW]
+AddReg=WifiSettings
+
+[WifiSettings]
+; 1: Wi-Fi Direct and the hotspot, 0: only the station. A value that is there stays.
+HKR,,WifiDirect,0x10003,1
 
 [WifiCopy]
-aic8800_wifi.sys
+aic8800.sys
 
 [WifiInstall.NT.Services]
 AddService=aic8800_wifi,0x00000002,WifiService
@@ -54,7 +72,7 @@ DisplayName=%DeviceDescription%
 ServiceType=1
 StartType=3
 ErrorControl=1
-ServiceBinary=%13%\aic8800_wifi.sys
+ServiceBinary=%13%\aic8800.sys
 
 [WifiInstall.NT.Wdf]
 KmdfService=aic8800_wifi,WifiWdf

@@ -1,0 +1,39 @@
+; SPDX-License-Identifier: GPL-2.0-or-later
+;
+; aic8800_bt_idle.inf - extension INF for the Bluetooth function of the AIC8800D80
+; behind USB, which Windows drives with its own bthusb.sys.
+;
+; Only for wake on wireless LAN (the value WakeOnLan of the Wi-Fi function, see
+; wifi/driver.cpp). Wi-Fi and Bluetooth are functions of one USB device, and that
+; is only suspended when both are idle. bthusb.sys never is on this chip: it wants
+; a configuration descriptor that says remote wake-up and self powered, and this one
+; says only the first. ForceSelectiveSuspend makes it go idle all the same.
+; Without this package Bluetooth works as ever, and the Wi-Fi stays in D0.
+;
+[Version]
+Signature="$WINDOWS NT$"
+Class=Extension
+ClassGuid={e2f84ce7-8efa-411c-aa69-97454ca4cb57}
+ExtensionId={f7b81283-187b-49f1-9545-00cc42e0568c}
+Provider=%Provider%
+CatalogFile=aic8800_bt_idle.cat
+DriverVer=12/26/2026,1.0.0.1
+PnpLockdown=1
+
+[Manufacturer]
+%Provider%=Models,NTarm64.10.0...26100
+
+[Models.NTarm64.10.0...26100]
+%DeviceName%=BtIdle,USB\VID_A69C&PID_8D81&MI_00
+
+[BtIdle.NT]
+
+[BtIdle.NT.HW]
+AddReg=BtIdle_HW_AddReg
+
+[BtIdle_HW_AddReg]
+HKR,,ForceSelectiveSuspend,0x00010001,1
+
+[Strings]
+Provider="ClassFun"
+DeviceName="AIC8800 Bluetooth USB suspend settings"

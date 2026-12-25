@@ -12,7 +12,7 @@
   </ItemGroup>
   <PropertyGroup Label="Globals">
     <ProjectGuid>{D6CB5D5C-5290-486D-8396-FCE6210ED8C1}</ProjectGuid>
-    <RootNamespace>aic8800_wifi</RootNamespace>
+    <RootNamespace>aic8800</RootNamespace>
     <WindowsTargetPlatformVersion Condition="'$(WindowsTargetPlatformVersion)' == ''">10.0.28000.0</WindowsTargetPlatformVersion>
   </PropertyGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
@@ -34,12 +34,14 @@
     <SignMode>Off</SignMode>
     <EnableInf2cat>false</EnableInf2cat>
   </PropertyGroup>
-  <Import Project="..\..\..\props\sunxi.props" />
-  <ItemDefinitionGroup><ClCompile><AdditionalIncludeDirectories>$(DDK_INC_PATH)wlan\2.0;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories><PreprocessorDefinitions>WIFI_VERSION_MAJOR=1;WIFI_VERSION_MINOR=2;%(PreprocessorDefinitions)</PreprocessorDefinitions></ClCompile><Link><AdditionalDependencies>usbd.lib;$(DDK_LIB_PATH)wlan\2.0\WificxTLVGenParse.lib;%(AdditionalDependencies)</AdditionalDependencies></Link></ItemDefinitionGroup>
+  <Import Project="..\..\props\sunxi.props" />
+  <ItemDefinitionGroup><ClCompile><AdditionalIncludeDirectories>$(DDK_INC_PATH)wlan\2.0;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories><PreprocessorDefinitions>WIFI_VERSION_MAJOR=1;WIFI_VERSION_MINOR=2;%(PreprocessorDefinitions)</PreprocessorDefinitions></ClCompile><Link><AdditionalDependencies>usbd.lib;sdbus.lib;Cng.lib;$(DDK_LIB_PATH)wlan\2.0\WificxTLVGenParse.lib;$(DDK_LIB_PATH)libcntpr.lib;%(AdditionalDependencies)</AdditionalDependencies></Link></ItemDefinitionGroup>
   <ItemGroup>
-    <ClCompile Include="driver.cpp" /><ClCompile Include="session.cpp" /><ClCompile Include="policy.cpp" />
-    <ProjectReference Include="..\aic_usb_transport.vcxproj"><Project>{F61F44D8-A660-40D8-A1DD-982C7826AD38}</Project></ProjectReference>
-    <Inf Include="aic8800_wifi.inf" />
+    <!-- With sized deallocation the array type of the WDI library has no usable operator new (C2956). -->
+    <ClCompile Include="wifi\driver.cpp;wifi\engine.cpp;wifi\command.cpp;wifi\scan.cpp;wifi\caps.cpp;wifi\adapter.cpp;wifi\connect.cpp;wifi\direct.cpp;wifi\owner.cpp;wifi\sae.cpp;wifi\pmf.cpp;wifi\recovery.cpp;wifi\security.cpp;wifi\standby.cpp;wifi\data.cpp;wifi\session.cpp;wifi\alloc.cpp"><AdditionalOptions>/Zc:sizedDealloc- %(AdditionalOptions)</AdditionalOptions></ClCompile>
+    <ClCompile Include="entry.c;boot.c;bus\aic_bus_usb.c;bus\aic_sdio.c;bus\sdio_kmdf.c;wifi\bss_list.c;wifi\elements.c;wifi\meter.c;core\aic_ack.c;core\aic_ap.c;core\aic_data.c;core\aic_msg.c;core\aic_p2p.c;core\aic_rx.c;core\aic_share.c;core\aic_sta.c;firmware.c;chip\aic_chip.c;chip\aic_dcdw.c;chip\aic_load.c;chip\aic_start.c" />
+    <ProjectReference Include="aic_usb_transport.vcxproj"><Project>{F61F44D8-A660-40D8-A1DD-982C7826AD38}</Project></ProjectReference>
+    <Inf Include="aic8800_usb_boot.inf;wifi\aic8800_wifi.inf;aic8800_bt_idle.inf" />
     <FilesToPackage Include="$(TargetPath)" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
