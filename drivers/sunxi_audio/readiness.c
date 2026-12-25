@@ -7,7 +7,7 @@ bool HdmiEligible(const HDMI_SNAPSHOT *s,uint64_t generation)
     return false;
  return s->channels==2 && s->slots==2 && s->slot_bits==32 &&
         (s->sample_bits==16 || s->sample_bits==24 || s->sample_bits==32) &&
-        (s->sample_rate==32000 || s->sample_rate==44100 || s->sample_rate==48000 || s->sample_rate==96000);
+        (s->sample_rate==32000 || s->sample_rate==44100 || s->sample_rate==48000 || s->sample_rate==96000 || s->sample_rate==192000);
 }
 void HdmiInvalidate(HDMI_SNAPSHOT *s)
 {

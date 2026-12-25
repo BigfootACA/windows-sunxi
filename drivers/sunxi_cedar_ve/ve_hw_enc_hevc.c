@@ -94,6 +94,33 @@ uint32_t SunxiVeEncHevcHeaders(uint8_t *dst, uint32_t capacity, uint32_t width,
     return SunxiVeEncHevcPrefix(dst,capacity,width,height,levelIdc,NULL,false);
 }
 
+/* H265InitRcFrame: lambda = 0.57 * 2^((QP-12)/3), the cost of one bit
+ * in the mode decision. In 1/64 units that is 2.28 * 2^(QP/3).
+ * The table holds 2.28 * 2^(n/3) in Q16. The field has 18 bits. */
+static uint32_t Lambda(uint32_t qp)
+{
+    static const uint32_t base[3] = {149422u, 188260u, 237193u};
+    const uint64_t value = ((uint64_t)base[qp % 3u] << (qp / 3u)) >> 16;
+    return value > 0x3ffffu ? 0x3ffffu : (uint32_t)value;
+}
+
+/* Square root of the lambda above, in 1/16 units. */
+static uint32_t LambdaRoot(uint32_t lambda)
+{
+    uint32_t root = 0;
+    for (uint32_t bit = 1u << 10; bit; bit >>= 1)
+        if ((root + bit) * (root + bit) <= 4u * lambda) root += bit;
+    return root;
+}
+
+/* Table 8-10 for 4:2:0, with the chroma offset of -4 from the PPS. */
+static uint32_t ChromaQp(uint32_t qp)
+{
+    static const uint8_t table[14] = {29,30,31,32,33,33,34,34,35,35,36,36,37,37};
+    qp = qp > 4u ? qp - 4u : 0u;
+    return qp < 30u ? qp : qp > 43u ? qp - 6u : table[qp - 30u];
+}
+
 /* A733 VE2, 0x21320. The first independently decodable Main picture
  * uses the same ISP, DMA address units and interrupt as AVC. Trigger
  * bits [17:16] select the HEVC bit writer and slice engine. */
@@ -155,11 +182,20 @@ bool SunxiVeEncHevcStart(const SUNXI_VE_HW_IO *io, const SUNXI_VE_ENC_PICTURE *f
     /* h265WriteReg. Fixed QP, one slice, SAO enabled, no ROI or tiles. */
     REG(0x18,0x30000u);
     REG(0x04,picture);
-    REG(0x08,0x1c0000u | (lengthStride<<10) | (pred ? 0x100u : 0u) | f->Seq.InitQp);
+    /* A wide picture adapts its motion search to the CTUs per row. */
+    const uint32_t ctus = (w+31u)/32u;
+    const bool dynamic = pred && w >= 256u;
+    REG(0x08,0x1c0000u | (lengthStride<<10) | (dynamic ? 0x100u : 0u) | f->Seq.InitQp);
     REG(0x10,pred ? (f->RefIsIntra ? 0x08400000u : 0x08000000u) : 0x08c00000u);
     REG(0x28,0); REG(0x2c,0x90066666u); REG(0x30,0); REG(0x34,0); REG(0x38,0);
-    REG(0x74,0); REG(0x40,0x18000014u); REG(0x48,pred ? 0x60001u : 0u); REG(0x4c,pred ? 0x20001au : 0u);
-    REG(0x68,0x24u); REG(0x6c,0x3cc8000cu); REG(0x70,0xff000012u);
+    /* Cost weights in 1/32: intra 31, 29 and 27, merge 32 (stored less 5), skip and inter. */
+    REG(0x74,(31u<<27) | (29u<<22) | (27u<<17) | (27u<<12) | (27u<<6) | 30u);
+    REG(0x40,0x18000014u);
+    REG(0x48,dynamic ? ctus*6u/10u<<16 | ctus/10u : 0u);
+    REG(0x4c,dynamic ? ctus*32u/10u<<16 | ctus*26u/10u : 0u);
+    const uint32_t lambda = Lambda(f->Seq.InitQp);
+    REG(0x68,lambda); REG(0x6c,0x3cc80000u | LambdaRoot(lambda));
+    REG(0x70,0xff000000u | Lambda(ChromaQp(f->Seq.InitQp)));
     REG(0x94,0xcu); REG(0xcc,0); REG(0x98,0);
     for (unsigned i=0; i<4u; ++i) { REG(0xd0+4*i,0); REG(0xe8+4*i,0); }
     REG(0x44,0x0c1e0084u);

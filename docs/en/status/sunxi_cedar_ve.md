@@ -23,9 +23,10 @@ Legend: ✅ Board-verified · 🟡 Build-only / Partial · 🚧 In progress · �
 | VE2 H.264 / HEVC / MJPEG HW Encode (up to 4K) | ✅ | Verified on ARM64 & x86; supports CQP, average bitrate, CBR with VUI/HRD/SEI, dynamic bitrate/GOP/mode switching & forced IDR |
 | Zero-Copy Scattered GPU NV12 Texture Input (IOMMU) | ✅ | 720p/1080p/4K direct texture input & dual-slot read-only bitstream verified on both arches |
 | 32-bit x86 (WOW64) System Encoder MFT | ✅ | Dual-view INF registration; byte-identical output between ARM64 and x86 |
-| High-Resolution P-Frame Encode & Live Capture | 🚧 | Single-ref P-frames currently capped at `768×432`; 720p/1080p/4K use all-IDR; sustained 30 fps file transcode impacted by storage tail latency |
+| High-Resolution P-Frame Encode & Live Capture | 🚧 | Single-ref P-frames up to `3840×2160`, verified at 540p, 720p, 1080p and 4K on the A7Z, and at 720p, 1080p and 4K on the CM-A7; live camera input is not tested yet |
 
 ## Known Limitations & Notes
 
-- Non-elevated users have write-only access to `RADXA901` (app encode path); diagnostic & writable-input mappings require admin/SYSTEM.
-- HD (>768×432) inter-frame P-frame encoding and live camera capture are not yet board-verified.
+- A 3840×2160 H.264 picture takes about 31 ms (measured on the A7Z at 600 MHz), close to the rated limit of the engine (4096×2304@30). Players drop frames at 4K30; 1080p60 plays in real time.
+- Non-elevated users have write-only access to `RADXA901` (app encode path); diagnostic & writable-input mappings require admin/SYSTEM. Up to `22.0.0.115` they could not open the encoder at all; fixed in `22.0.0.116` and verified on both boards.
+- 4K P-frames are supported since `22.0.0.115` (needs the IOMMU; falls back to all-IDR when memory is short): on the A7Z an H.264 P picture takes about 29 ms of hardware time, and a 30 Mbps transcode averages about 44 dB luma PSNR (H.264 and HEVC, first 2 seconds). The longest 4K clip tested is 60 seconds, on the A7Z: 1799 frames, 43.85 dB mean and 39.72 dB lowest for HEVC, 43.77 and 41.24 dB for H.264. On the CM-A7 the 4K output of all five input paths matches the A7Z on both architectures (12 frames per run). 4K file transcoding is not real time: 60 seconds of 4K30 take 149 seconds to HEVC and 163 seconds to H.264 on the A7Z. Live camera capture is not yet board-verified. The longest continuous 1080p encode tested is a 40-second clip. `22.0.0.114` passes the 720p and 1080p CBR and P-frame tests on the CM-A7 (24 frames per run, identical output from all five input paths); longer encodes were only tested on the A7Z.

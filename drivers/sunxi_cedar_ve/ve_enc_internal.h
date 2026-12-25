@@ -50,7 +50,7 @@ typedef struct _ENC_BUF {
     ULONG Reserve;
 } ENC_BUF;
 
-enum { EncSrc, EncRec, EncSide, EncLine0, EncLine1, EncBs, EncSrcAlt, EncBsAlt, EncRef, EncRefSide, EncHevc0, EncHevc1, EncHevc2, EncHevcPrev, EncHevcControl, EncRecUv, EncAvcMvInfo, EncBufCount };
+enum { EncSrc, EncRec, EncSide, EncLine0, EncLine1, EncBs, EncSrcAlt, EncBsAlt, EncRef, EncRefSide, EncHevc0, EncHevc1, EncHevc2, EncHevcPrev, EncHevcControl, EncRecUv, EncRefUv, EncAvcMvInfo, EncBufCount };
 
 enum { EncContiguous, EncScatter, EncMapOnly, EncFallback };
 
@@ -97,6 +97,8 @@ typedef struct _VE_ENC_DEVICE {
     WDFINTERRUPT Interrupt;
     WDFDMAENABLER DmaEnabler;
     SUNXI_IOMMU_INTERFACE Iommu;
+    /* Set while the pool is scattered: for one mapped pair, or for copied
+     * pictures until the last stream using them closes its handle. */
     PFILE_OBJECT IommuFile;
     BOOLEAN Translated, ScatterStopped;
     PUCHAR Regs;
@@ -139,6 +141,7 @@ BOOLEAN EncActiveGuards(VE_ENC_DEVICE *d, ENC_ACTIVE_GUARD *guards, ULONG count,
 VOID EncTakePool(VE_ENC_DEVICE *d, ULONG w, ULONG h);
 NTSTATUS EncEnsureBuffers(VE_ENC_DEVICE *d, ULONG width, ULONG height, BOOLEAN needSource, BOOLEAN jpegOnly);
 VOID EncCloseScatter(VE_ENC_DEVICE *d);
+BOOLEAN EncOpenScatter(VE_ENC_DEVICE *d);
 VOID EncUnmapLocked(VE_ENC_DEVICE *d);
 EVT_WDF_IO_IN_CALLER_CONTEXT EncInCaller;
 EVT_WDF_FILE_CLEANUP EncFileCleanup;

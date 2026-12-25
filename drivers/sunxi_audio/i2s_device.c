@@ -31,6 +31,7 @@ typedef struct {
     ULONG CodecMclkHz;
     ULONG Slots;
     ULONG SlotWidth;
+    ULONG TxRequest;             /* DMA request line of the TX FIFO */
     BOOLEAN HdmiHub;
     BOOLEAN SupportsRender;
     BOOLEAN SupportsCapture;
@@ -48,9 +49,8 @@ typedef struct {
     PUCHAR Regs;
     SIZE_T RegBytes;
     PHYSICAL_ADDRESS RegPhys;
-    BOOLEAN HasFixedDma;
-    ULONG DmaChannel;
-    ULONG DmaRequestLine;
+    PHYSICAL_ADDRESS DmaPhys;    /* 0: the firmware handed over no DMA channel */
+    PUCHAR DmaRegs;
     I2S_LINK Link;
 } I2S_DEVICE;
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(I2S_DEVICE, I2sDevice);
@@ -282,6 +282,8 @@ static NTSTATUS ReadLink(SUNXI_DSD dsd, const I2S_LAYOUT *layout, I2S_LINK *link
     ULONG hdmiHub = 1u;
     (void)ReadInteger(dsd, "sunxi,i2s-hdmi-hub", &hdmiHub, TRUE);
     link->HdmiHub = (hdmiHub != 0u);
+    link->TxRequest = 0u;
+    (void)ReadInteger(dsd, "sunxi,i2s-tx-drq", &link->TxRequest, TRUE);
     if (link->InputClockHz == 0u) {
         link->InputClockHz = I2S_DEFAULT_INPUT_HZ;
     }
@@ -297,9 +299,7 @@ static NTSTATUS VerifyFirmware(
     I2S_LINK *link,
     PHYSICAL_ADDRESS *outRegPhys,
     SIZE_T *outRegBytes,
-    BOOLEAN *outHasDma,
-    ULONG *outDmaCh,
-    ULONG *outDmaReq)
+    PHYSICAL_ADDRESS *outDmaPhys)
 {
     SUNXI_DSD dsd = NULL;
     const SUNXI_VARIANT *found = NULL;
@@ -319,17 +319,12 @@ static NTSTATUS VerifyFirmware(
         } else {
             *outRegPhys = memory->u.Memory.Start;
             *outRegBytes = layout->RegisterBytes;
-            PCM_PARTIAL_RESOURCE_DESCRIPTOR dma = SunxiResource(resources, CmResourceTypeDma, 0, 0);
-            if (dma && (dma->Flags & CM_RESOURCE_DMA_V3)) {
-                *outHasDma = TRUE;
-                *outDmaCh = dma->u.DmaV3.Channel;
-                *outDmaReq = dma->u.DmaV3.RequestLine;
-            } else {
-                *outHasDma = FALSE;
-                *outDmaCh = 0u;
-                *outDmaReq = 0u;
-            }
             status = ReadLink(dsd, layout, link);
+            PCM_PARTIAL_RESOURCE_DESCRIPTOR dma = SunxiResource(resources, CmResourceTypeMemory, 0, 1);
+            outDmaPhys->QuadPart = 0;
+            if (dma && link->TxRequest != 0u && dma->u.Memory.Length >= SUNXI_I2S_DMA_CHANNEL_BYTES) {
+                *outDmaPhys = dma->u.Memory.Start;
+            }
         }
         if (NT_SUCCESS(status)) SunxiLogBinding(found->Compatible, 1);
     }
@@ -637,6 +632,12 @@ static NTSTATUS CreateCaptureCircuit(WDFDEVICE device, ACXCIRCUIT *circuitOut)
     return STATUS_SUCCESS;
 }
 
+static VOID I2sPacketDone(_In_ PVOID context, _In_ ULONGLONG completedPacket)
+{
+    LARGE_INTEGER qpc = KeQueryPerformanceCounter(NULL);
+    (void)AcxRtStreamNotifyPacketComplete((ACXSTREAM)context, completedPacket, (ULONGLONG)qpc.QuadPart);
+}
+
 _Use_decl_annotations_
 static NTSTATUS I2sStreamAllocateRtPackets(
     ACXSTREAM stream,
@@ -653,10 +654,12 @@ static NTSTATUS I2sStreamAllocateRtPackets(
     }
 
     if (sctx->IsCapture) {
-        SIZE_T totalBytes = (SIZE_T)packetCount * (SIZE_T)packetSize;
-        PUCHAR buf = (PUCHAR)ExAllocatePool2(POOL_FLAG_NON_PAGED, totalBytes, 'r2iS');
+        const SIZE_T totalBytes = (SIZE_T)packetCount * (SIZE_T)packetSize;
+        /* Mapped to user mode: whole pages. Allocations of a page and more start on a page. */
+        const SIZE_T allocBytes = ROUND_TO_PAGES(totalBytes);
+        PUCHAR buf = (PUCHAR)ExAllocatePool2(POOL_FLAG_NON_PAGED, allocBytes, 'r2iS');
         if (!buf) return STATUS_INSUFFICIENT_RESOURCES;
-        PMDL mdl = IoAllocateMdl(buf, (ULONG)totalBytes, FALSE, FALSE, NULL);
+        PMDL mdl = IoAllocateMdl(buf, (ULONG)allocBytes, FALSE, FALSE, NULL);
         if (!mdl) {
             ExFreePoolWithTag(buf, 'r2iS');
             return STATUS_INSUFFICIENT_RESOURCES;
@@ -672,7 +675,10 @@ static NTSTATUS I2sStreamAllocateRtPackets(
         }
         for (ULONG i = 0; i < packetCount; ++i) {
             ACX_RTPACKET_INIT(&arr[i]);
-            WDF_MEMORY_DESCRIPTOR_INIT_MDL(&arr[i].RtPacketBuffer, mdl, (ULONG)totalBytes);
+            /* One buffer for all: only the first packet describes it. */
+            if (i == 0u) {
+                WDF_MEMORY_DESCRIPTOR_INIT_MDL(&arr[i].RtPacketBuffer, mdl, MmGetMdlByteCount(mdl));
+            }
             arr[i].RtPacketOffset = i * packetSize;
             arr[i].RtPacketSize = packetSize;
         }
@@ -692,19 +698,24 @@ static NTSTATUS I2sStreamAllocateRtPackets(
     }
 
     WDFDEVICE device = AcxCircuitGetWdfDevice(AcxStreamGetCircuit(stream));
-    SUNXI_I2S_HW_IO io = MakeI2sIo(sctx->Dev);
-    PHYSICAL_ADDRESS fifoPhys = sctx->Dev->RegPhys;
-    fifoPhys.QuadPart += SUNXI_I2S_TXFIFO;
+    SUNXI_I2S_DMA_CONFIG config;
+    RtlZeroMemory(&config, sizeof(config));
+    config.HwIo = MakeI2sIo(sctx->Dev);
+    config.TxFifoPhys.QuadPart = sctx->Dev->RegPhys.QuadPart + SUNXI_I2S_TXFIFO;
+    config.ChannelRegs = sctx->Dev->DmaRegs;
+    config.RequestLine = sctx->Dev->Link.TxRequest;
+    config.SampleBytes = sctx->FrameBytes / sctx->Channels;
+    config.PacketCount = packetCount;
+    config.PacketBytes = packetSize;
+    config.PacketDone = I2sPacketDone;
+    config.PacketDoneContext = stream;
 
-    NTSTATUS status = SunxiI2sDmaCreate(
-        device, &io, fifoPhys,
-        sctx->Dev->HasFixedDma, sctx->Dev->DmaChannel, sctx->Dev->DmaRequestLine,
-        packetCount, packetSize, &sctx->Dma);
+    NTSTATUS status = SunxiI2sDmaCreate(device, &config, &sctx->Dma);
     TraceLoggingWrite(SunxiTrace, "I2sStreamAllocRt",
         TraceLoggingNTStatus(status, "Status"),
         TraceLoggingUInt32(packetCount, "PacketCount"),
         TraceLoggingUInt32(packetSize, "PacketSize"),
-        TraceLoggingBoolean(sctx->Dma.UsingSystemDma, "UsingSystemDma"));
+        TraceLoggingBoolean(sctx->Dma.ChannelRegs != NULL, "UsingDma"));
     if (!NT_SUCCESS(status)) {
         return status;
     }
@@ -718,7 +729,11 @@ static NTSTATUS I2sStreamAllocateRtPackets(
 
     for (ULONG i = 0; i < packetCount; ++i) {
         ACX_RTPACKET_INIT(&arr[i]);
-        WDF_MEMORY_DESCRIPTOR_INIT_MDL(&arr[i].RtPacketBuffer, sctx->Dma.BufferMdl, (ULONG)sctx->Dma.BufferBytes);
+        /* One buffer for all: only the first packet describes it. */
+        if (i == 0u) {
+            WDF_MEMORY_DESCRIPTOR_INIT_MDL(&arr[i].RtPacketBuffer, sctx->Dma.BufferMdl,
+                MmGetMdlByteCount(sctx->Dma.BufferMdl));
+        }
         arr[i].RtPacketOffset = i * packetSize;
         arr[i].RtPacketSize = packetSize;
     }
@@ -830,7 +845,7 @@ static NTSTATUS I2sStreamRun(ACXSTREAM stream)
     TraceLoggingWrite(SunxiTrace, "I2sStreamState",
         TraceLoggingString("Run", "State"),
         TraceLoggingNTStatus(status, "Status"),
-        TraceLoggingBoolean(sctx->Dma.UsingSystemDma, "UsingSystemDma"));
+        TraceLoggingBoolean(sctx->Dma.ChannelRegs != NULL, "UsingDma"));
     return status;
 }
 
@@ -850,7 +865,25 @@ static NTSTATUS I2sStreamPause(ACXSTREAM stream)
             if (sctx->Dev && sctx->Dev->Link.HdmiHub) {
                 (void)SunxiHdmiBridgeSetMute(TRUE);
             }
-            SunxiI2sDmaStop(&sctx->Dma);
+            SunxiI2sDmaPause(&sctx->Dma);
+            {
+                const SHORT *pcm = (const SHORT *)sctx->Dma.BufferVa;
+                LONG peak = 0;
+                for (SIZE_T i = 0; pcm && i < sctx->Dma.BufferBytes / sizeof(SHORT); ++i) {
+                    const LONG v = pcm[i] < 0 ? -(LONG)pcm[i] : pcm[i];
+                    if (v > peak) peak = v;
+                }
+                const PUCHAR regs = sctx->Dev->Regs;
+                TraceLoggingWrite(SunxiTrace, "I2sStreamPause",
+                    TraceLoggingUInt64(sctx->Dma.SamplesSent, "SamplesSent"),
+                    TraceLoggingUInt64(sctx->Dma.SamplesPlayed, "SamplesPlayed"),
+                    TraceLoggingUInt32(READ_REGISTER_ULONG((PULONG)(regs + SUNXI_I2S_TXCNT)), "TxCnt"),
+                    TraceLoggingInt32(peak, "BufferPeak"),
+                    TraceLoggingHexUInt32(READ_REGISTER_ULONG((PULONG)(regs + SUNXI_I2S_CTL)), "Ctl"),
+                    TraceLoggingHexUInt32(READ_REGISTER_ULONG((PULONG)(regs + SUNXI_I2S_FMT0)), "Fmt0"),
+                    TraceLoggingHexUInt32(READ_REGISTER_ULONG((PULONG)(regs + SUNXI_I2S_FIFOCTL)), "FifoCtl"),
+                    TraceLoggingHexUInt32(READ_REGISTER_ULONG((PULONG)(regs + SUNXI_I2S_CLKDIV)), "ClkDiv"));
+            }
             sctx->Running = FALSE;
         }
     }
@@ -1043,7 +1076,6 @@ static NTSTATUS I2sCreateStream(WDFDEVICE device, ACXCIRCUIT circuit, ACXPIN pin
     sctx->HwParams.SampleBits = validBits;
     sctx->HwParams.CodecMclkHz = dev->Link.CodecMclkHz;
     sctx->HwParams.Master = TRUE;
-    sctx->HwParams.HdmiHubEnable = dev->Link.HdmiHub;
     return STATUS_SUCCESS;
 }
 
@@ -1056,7 +1088,7 @@ static NTSTATUS I2sPrepare(_In_ WDFDEVICE device, _In_ WDFCMRESLIST raw, _In_ WD
     NTSTATUS status = VerifyFirmware(
         device, resources, &dev->Link,
         &dev->RegPhys, &dev->RegBytes,
-        &dev->HasFixedDma, &dev->DmaChannel, &dev->DmaRequestLine);
+        &dev->DmaPhys);
     if (!NT_SUCCESS(status)) return status;
 
     dev->Regs = (PUCHAR)MmMapIoSpaceEx(
@@ -1069,6 +1101,11 @@ static NTSTATUS I2sPrepare(_In_ WDFDEVICE device, _In_ WDFCMRESLIST raw, _In_ WD
     SUNXI_I2S_HW_IO io = MakeI2sIo(dev);
     SunxiI2sHwStopTx(&io);
     SunxiI2sHwStopRx(&io);
+    if (dev->DmaPhys.QuadPart != 0) {
+        dev->DmaRegs = (PUCHAR)MmMapIoSpaceEx(
+            dev->DmaPhys, SUNXI_I2S_DMA_CHANNEL_BYTES, PAGE_READWRITE | PAGE_NOCACHE);
+        if (dev->DmaRegs) SunxiI2sDmaQuiesceChannel(dev->DmaRegs);
+    }
 
     status = STATUS_SUCCESS;
     if (dev->Link.SupportsRender) {
@@ -1094,8 +1131,8 @@ static NTSTATUS I2sPrepare(_In_ WDFDEVICE device, _In_ WDFCMRESLIST raw, _In_ WD
     TraceLoggingWrite(SunxiTrace, "I2sHardwarePrepare",
         TraceLoggingNTStatus(status, "Status"),
         TraceLoggingHexUInt64((ULONGLONG)dev->RegPhys.QuadPart, "RegPhys"),
-        TraceLoggingBoolean(dev->HasFixedDma, "HasFixedDma"),
-        TraceLoggingUInt32(dev->DmaRequestLine, "DmaDrq"),
+        TraceLoggingHexUInt64((ULONGLONG)dev->DmaPhys.QuadPart, "DmaChannelPhys"),
+        TraceLoggingUInt32(dev->Link.TxRequest, "DmaDrq"),
         TraceLoggingUInt32(dev->Link.InputClockHz, "ModuleClockHz"),
         TraceLoggingString(dev->Link.CodecPath, "CodecPath"));
 
@@ -1110,6 +1147,10 @@ static NTSTATUS I2sPrepare(_In_ WDFDEVICE device, _In_ WDFCMRESLIST raw, _In_ WD
         }
         MmUnmapIoSpace(dev->Regs, dev->RegBytes);
         dev->Regs = NULL;
+        if (dev->DmaRegs) {
+            MmUnmapIoSpace(dev->DmaRegs, SUNXI_I2S_DMA_CHANNEL_BYTES);
+            dev->DmaRegs = NULL;
+        }
     }
     return status;
 }
@@ -1120,6 +1161,7 @@ static NTSTATUS I2sRelease(_In_ WDFDEVICE device, _In_ WDFCMRESLIST resources)
     I2S_DEVICE *dev = I2sDevice(device);
     if (dev->Regs) {
         SUNXI_I2S_HW_IO io = MakeI2sIo(dev);
+        if (dev->DmaRegs) SunxiI2sDmaQuiesceChannel(dev->DmaRegs);
         SunxiI2sHwStopTx(&io);
         SunxiI2sHwStopRx(&io);
     }
@@ -1146,6 +1188,10 @@ static NTSTATUS I2sRelease(_In_ WDFDEVICE device, _In_ WDFCMRESLIST resources)
     if (dev->Regs) {
         MmUnmapIoSpace(dev->Regs, dev->RegBytes);
         dev->Regs = NULL;
+    }
+    if (dev->DmaRegs) {
+        MmUnmapIoSpace(dev->DmaRegs, SUNXI_I2S_DMA_CHANNEL_BYTES);
+        dev->DmaRegs = NULL;
     }
     return STATUS_SUCCESS;
 }

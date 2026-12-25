@@ -19,8 +19,10 @@ Legend: ✅ Board-verified · 🟡 Build-only / Partial · 🚧 In progress · �
 | Feature | Status | Notes |
 |---|---|---|
 | Primary IOMMU Instance (DE352 4K Scanout / Cursor / RTWB / VE Decode) | ✅ | Scattered physical pages zero-copy mapped with zero page faults across A7Z & CM-A7 |
-| IOMMU Instance 0 (VE2 Encode / Camera CSI / ISP) | 🚧 | Verified VE2 master 3 scattered-page 4K transcode on A7Z; permanent enablement & CSI/ISP pending |
+| IOMMU Instance 0 (VE2 Encode / Camera CSI / ISP) | 🚧 | On by default for the VE2 encoder, which switches to scattered pages when it finds no contiguous memory (byte-identical output on the A7Z), and since `1.0.0.10` for the camera (1080p, 4K and 13 MP RAW10 and 1080p30 NV12 captured through it on the Cubie A7A with `1.0.0.9`, opt-in). Camera and encoder at the same time and the ISP are untested |
 
 ## Known Limitations & Notes
 
-- Instance 0 is currently opt-in; warm-reboot and fallback handling remain in progress.
+- On by default. Only an explicit `0` turns it off: a missing `Enable` value, or one of the wrong type as some offline installers write it, counts as on (since `1.0.0.10`). To turn it off, set `Enable` (DWORD) to `0` under `HKLM\SYSTEM\CurrentControlSet\Services\sunxi_iommu\Parameters` and restart; driver updates keep an existing value. With it off, the display, GPU and video drivers need physically contiguous memory: large buffers may fail to allocate, and video decoding falls back to copying.
+- With `Enable` at `0`, setting `EnableOnce` to `1` turns it on for the next boot only.
+- By default instance 0 serves the VE2 encoder and the camera (CSI). Under the same registry key, `Instance0` = `1` also admits the ISP, and `0` refuses all of them.

@@ -19,16 +19,32 @@ static HRESULT CheckPicture(const SUNXI_VE_ENC_NV12_OUT &reply, ULONG capacity)
     return S_OK;
 }
 
+// The spacing is a maximum, so a shorter GOP satisfies any larger request.
+// Most applications name none: all-IDR would cost them half the quality.
+static void SetGop(IMFMediaType *type, Format *f)
+{
+    UINT32 spacing=SUNXI_VE_ENC_GOP_MAX;
+    f->gopSet=SUCCEEDED(type->GetUINT32(MF_MT_MAX_KEYFRAME_SPACING,&spacing));
+    if (!f->gopSet && MFGetAttributeUINT32(type,MF_MT_ALL_SAMPLES_INDEPENDENT,FALSE)) spacing=1;
+    if (!spacing || f->profile==66 || f->w>SUNXI_VE_ENC_GOP_MAX_WIDTH || f->h>SUNXI_VE_ENC_GOP_MAX_HEIGHT)
+        spacing=1;
+    if (spacing>SUNXI_VE_ENC_GOP_MAX) spacing=SUNXI_VE_ENC_GOP_MAX;
+    f->gop=spacing;
+}
+
 HRESULT Parse(IMFMediaType *type, bool output, Format *f)
 {
     GUID major, sub;
+    // Decoders label progressive video "mixed", because single frames may be
+    // interlaced. Refusing that input makes MF insert a converter in front.
+    const UINT32 scan = MFGetAttributeUINT32(type, MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
     if (FAILED(type->GetMajorType(&major)) || major != MFMediaType_Video ||
         FAILED(type->GetGUID(MF_MT_SUBTYPE, &sub)) || (output ? sub!=MFVideoFormat_H264 &&
             sub!=MFVideoFormat_HEVC && sub!=MFVideoFormat_MJPG : sub!=MFVideoFormat_NV12) ||
         FAILED(MFGetAttributeSize(type, MF_MT_FRAME_SIZE, &f->w, &f->h)) ||
         f->w < 16 || f->w > SUNXI_VE_ENC_MAX_WIDTH || f->h < 16 || f->h > SUNXI_VE_ENC_MAX_HEIGHT ||
         ((f->w | f->h) & 1) ||
-        MFGetAttributeUINT32(type, MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive) != MFVideoInterlace_Progressive)
+        (scan != MFVideoInterlace_Progressive && (output || scan != MFVideoInterlace_MixedInterlaceOrProgressive)))
         return MF_E_INVALIDMEDIATYPE;
     HRESULT hr = MFGetAttributeRatio(type, MF_MT_FRAME_RATE, &f->num, &f->den);
     if (hr == MF_E_ATTRIBUTENOTFOUND) { f->num = 30; f->den = 1; }
@@ -63,19 +79,13 @@ HRESULT Parse(IMFMediaType *type, bool output, Format *f)
         if (sub==MFVideoFormat_HEVC) {
             f->hevc=true;
             f->profile=MFGetAttributeUINT32(type,MF_MT_MPEG2_PROFILE,1);
-            f->gop=MFGetAttributeUINT32(type,MF_MT_MAX_KEYFRAME_SPACING,1);
-            if (!f->gop) f->gop=1;
-            if (f->profile!=1 || f->gop>SUNXI_VE_ENC_GOP_MAX ||
-                (f->gop>1 && (f->w>SUNXI_VE_ENC_GOP_MAX_WIDTH || f->h>SUNXI_VE_ENC_GOP_MAX_HEIGHT)))
-                return MF_E_INVALIDMEDIATYPE;
+            if (f->profile!=1) return MF_E_INVALIDMEDIATYPE;
+            SetGop(type,f);
             return S_OK;
         }
-        f->profile = MFGetAttributeUINT32(type, MF_MT_MPEG2_PROFILE, 66);
+        f->profile = MFGetAttributeUINT32(type, MF_MT_MPEG2_PROFILE, 77);
         if (f->profile != 66 && f->profile != 77 && f->profile != 100) return MF_E_INVALIDMEDIATYPE;
-        f->gop = MFGetAttributeUINT32(type,MF_MT_MAX_KEYFRAME_SPACING,1);
-        if (!f->gop) f->gop=1;
-        if (f->gop>1 && (f->w>SUNXI_VE_ENC_GOP_MAX_WIDTH || f->h>SUNXI_VE_ENC_GOP_MAX_HEIGHT ||
-                         f->profile!=77 || f->gop>SUNXI_VE_ENC_GOP_MAX)) return MF_E_INVALIDMEDIATYPE;
+        SetGop(type,f);
     } else {
         UINT32 texture=0;
         hr=type->GetUINT32(SUNXI_VE_DIRECT_TEXTURE,&texture);
@@ -306,6 +316,7 @@ void Slot::Close()
     map = {};
     cursor[0]=cursor[1]=streamOffset=0;
     bindUnavailable=false;
+    intraOnly=false;
     ResetRate();
 }
 
@@ -458,6 +469,10 @@ HRESULT Slot::Encode(IMFSample *input, IMFDXGIDeviceManager *mgr, Format f, cons
     if (activeBps!=out.bps || discontinuity || modeChange) debt=0;
     if (modeChange) req.Qp=qp=26;
     const bool predicted=position!=0;
+    UINT gop=intraOnly ? 1u : out.gop;
+    // An IDR is the reference of its whole GOP. Give it a better QP.
+    const bool reference=gop>1 && !predicted;
+    if (reference && out.bps && !out.cbr) req.Qp=qp>2 ? qp-2 : 0;
     if (out.jpeg) {
         // Only the worker touches the mapped quality. SetValue may
         // already describe the following frame when this one starts.
@@ -477,7 +492,7 @@ HRESULT Slot::Encode(IMFSample *input, IMFDXGIDeviceManager *mgr, Format f, cons
     }
     if (out.hevc && !f.texture) req.Flags |= SUNXI_VE_ENC_HEVC;
     if (f.scan) req.Flags |= SUNXI_VE_ENC_SCAN_RESERVE;
-    if (out.gop>1) req.Flags |= predicted ? SUNXI_VE_ENC_P_FRAME : SUNXI_VE_ENC_GOP_START;
+    if (gop>1) req.Flags |= predicted ? SUNXI_VE_ENC_P_FRAME : SUNXI_VE_ENC_GOP_START;
     SUNXI_VE_ENC_NV12_OUT reply{};
     DWORD got = 0;
     if (resetRate) {
@@ -489,6 +504,7 @@ HRESULT Slot::Encode(IMFSample *input, IMFDXGIDeviceManager *mgr, Format f, cons
             return HRESULT_FROM_WIN32(GetLastError());
         owner->cbr=out.cbr;
     }
+    const auto submit=[&]() -> HRESULT {
     if (f.texture) {
         TRY(SubmitTexture(input,mgr,f,req,reply));
     } else if (owner->coded) {
@@ -513,7 +529,19 @@ HRESULT Slot::Encode(IMFSample *input, IMFDXGIDeviceManager *mgr, Format f, cons
             return HRESULT_FROM_WIN32(GetLastError());
         if (got!=sizeof(reply)) return E_UNEXPECTED;
     }
-    TRY(CheckPicture(reply,map.BitstreamCapacity));
+    return CheckPicture(reply,map.BitstreamCapacity);
+    };
+    HRESULT sent=submit();
+    // A 4K reference needs 14 MB more. Without an IOMMU that may not exist
+    // in one piece, but the stream is still valid with IDR pictures only.
+    if (sent==HRESULT_FROM_WIN32(ERROR_NO_SYSTEM_RESOURCES) && reference && (f.w>1920 || f.h>1088)) {
+        intraOnly=true;
+        gop=1;
+        req.Flags&=~SUNXI_VE_ENC_GOP_START;
+        reply={};
+        sent=submit();
+    }
+    TRY(sent);
     activeBps=out.bps;
     activeGop=out.gop;
     if (f.timing) QueryPerformanceCounter(&t3);
@@ -553,15 +581,21 @@ HRESULT Slot::Encode(IMFSample *input, IMFDXGIDeviceManager *mgr, Format f, cons
                                    UINT64(t3.QuadPart-t2.QuadPart),UINT64(t4.QuadPart-t3.QuadPart)};
         TRY(sample->SetBlob(SUNXI_VE_TIMING,reinterpret_cast<const BYTE *>(&timing),sizeof(timing)));
     }
-    if (++position>=out.gop) position=0;
+    if (++position>=gop) position=0;
     if (discontinuity)
         TRY(sample->SetUINT32(MFSampleExtension_Discontinuity,TRUE));
     if (out.bps && !out.cbr) {
         const double fps = double(f.num)/f.den, target = out.bps / (8*fps);
         debt = fmax(-target*fps, fmin(target*fps, debt + bytes - target));
-        const double budget = fmax(0.5*target, fmin(1.5*target, target - 2*debt/fps));
-        const double step = fmax(-6.0, fmin(6.0, round(6*log2(bytes/budget))));
-        qp = ULONG(fmax(0.0, fmin(51.0, qp + step)));
+        // The size of an IDR says little about the P pictures after it.
+        // They return its extra bytes over half a second.
+        if (!reference) {
+            const double budget = fmax(0.25*target, fmin(2*target, target - 2*debt/fps));
+            const double limit = gop>1 ? 3 : 6;
+            const double step = fmax(-limit, fmin(limit, round(6*log2(bytes/budget))));
+            // Below 10 a picture only grows.
+            qp = ULONG(fmax(10.0, fmin(51.0, qp + step)));
+        }
     }
     *result = sample.Detach();
     return S_OK;

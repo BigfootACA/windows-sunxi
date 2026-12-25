@@ -150,9 +150,10 @@ NTSTATUS EncPicture(VE_ENC_DEVICE *d, WDFFILEOBJECT file, ULONG flags, const SUN
                           in->Cabac ? SUNXI_VE_ENC_PROFILE_MAIN : SUNXI_VE_ENC_PROFILE_BASELINE;
     if (sequence && (!file || (predicted && (flags & SUNXI_VE_ENC_GOP_START)))) return STATUS_INVALID_PARAMETER;
     /* Check before allocating reference surfaces or touching the engine.
-     * HD inter prediction is not stable. IDR-only keeps its full range. */
+     * High only changes the SPS: no 8x8 transform, the slices are those
+     * of Main. */
     if (sequence && (in->Width > SUNXI_VE_ENC_GOP_MAX_WIDTH || in->Height > SUNXI_VE_ENC_GOP_MAX_HEIGHT ||
-                     !in->Cabac || high)) return STATUS_NOT_SUPPORTED;
+                     !in->Cabac)) return STATUS_NOT_SUPPORTED;
     const BOOLEAN sameStream = file && d->ReferenceFile == file && d->RefWidth == in->Width &&
         d->RefHeight == in->Height && d->RefHevc == hevc && d->RefProfile == profile && d->RefCabac == in->Cabac;
     if (predicted && (!sameStream || d->RefCount >= SUNXI_VE_ENC_GOP_MAX)) return STATUS_INVALID_DEVICE_STATE;
@@ -161,7 +162,7 @@ NTSTATUS EncPicture(VE_ENC_DEVICE *d, WDFFILEOBJECT file, ULONG flags, const SUN
     if (d->IommuFile) {
         /* This is the power-managed queue. A map-only test or an open
          * handle surviving D0 exit must never submit IOVAs in bypass. */
-        if (d->ScatterStopped || !mapped || d->Running) return STATUS_DEVICE_NOT_READY;
+        if (d->ScatterStopped || (!mapped && d->Mapping.Process) || d->Running) return STATUS_DEVICE_NOT_READY;
         if (gpuSource && !gpuIova) {
             NTSTATUS identity = d->Iommu.MapIdentity(d->Iommu.Header.Context,gpuSource,bytes);
             if (!NT_SUCCESS(identity)) return identity;
@@ -186,7 +187,8 @@ NTSTATUS EncPicture(VE_ENC_DEVICE *d, WDFFILEOBJECT file, ULONG flags, const SUN
     }
     /* The mapped API downsizes the pool when starting a new HD stream.
      * Do the same for buffered GOP starts, before reference allocation. */
-    if (sequence && d->Bufs[EncRecUv].Va) {
+    const BOOLEAN uhd = in->Width > ENC_TEST_MAX_W || in->Height > ENC_TEST_MAX_H;
+    if (sequence && !uhd && d->Bufs[EncRecUv].Va) {
         if (d->Mapping.Process || predicted) return STATUS_INVALID_DEVICE_STATE;
         EncFreeBuffers(d);
     }
@@ -222,6 +224,11 @@ NTSTATUS EncPicture(VE_ENC_DEVICE *d, WDFFILEOBJECT file, ULONG flags, const SUN
             status = EncAlloc(d,&d->Bufs[EncRef],d->Bufs[EncRec].Bytes);
             if (!NT_SUCCESS(status)) return status;
         }
+        /* A UHD pool keeps luma and chroma apart, in both pictures. */
+        if (d->Bufs[EncRecUv].Va && !d->Bufs[EncRefUv].Va) {
+            status = EncAlloc(d,&d->Bufs[EncRefUv],d->Bufs[EncRecUv].Bytes);
+            if (!NT_SUCCESS(status)) return status;
+        }
         if (!d->Bufs[EncRefSide].Va) {
             status = EncAlloc(d,&d->Bufs[EncRefSide],d->Bufs[EncSide].Bytes);
             if (!NT_SUCCESS(status)) return status;
@@ -233,12 +240,16 @@ NTSTATUS EncPicture(VE_ENC_DEVICE *d, WDFFILEOBJECT file, ULONG flags, const SUN
     const ULONG recY = SUNXI_VE_AVC_REC_Y_BYTES(stride, recH);
     const ULONG recUv = SUNXI_VE_AVC_REC_C_BYTES(stride, recH);
     const ULONG sideBytes = SUNXI_VE_AVC_SIDE_BYTES(stride, recH);
-    const ULONG recPages = Align(recY + recUv, PAGE_SIZE);
+    ENC_BUF *uv = &d->Bufs[EncRecUv], *refUv = &d->Bufs[EncRefUv];
+    const BOOLEAN split = uv->Va != NULL;
+    /* Without a split, chroma follows luma in the same allocation. */
+    const ULONG recBytes = split ? recY : recY + recUv;
+    const ULONG recPages = Align(recBytes, PAGE_SIZE);
+    const ULONG uvPages = split ? Align(recUv, PAGE_SIZE) : 0u;
     const ULONG sidePages = Align(sideBytes, PAGE_SIZE);
-    const ENC_BUF *uv = &d->Bufs[EncRecUv];
-    if (!jpeg && ((uv->Va ? (recY > d->Bufs[EncRec].Bytes || recUv > uv->Bytes || sequence)
-                 : recPages > d->Bufs[EncRec].Bytes) || sidePages > d->Bufs[EncSide].Bytes ||
-        (sequence && (recPages > d->Bufs[EncRef].Bytes || sidePages > d->Bufs[EncRefSide].Bytes))))
+    if (!jpeg && (recPages > d->Bufs[EncRec].Bytes || uvPages > uv->Bytes || sidePages > d->Bufs[EncSide].Bytes ||
+        (sequence && (recPages > d->Bufs[EncRef].Bytes || uvPages > refUv->Bytes ||
+                      sidePages > d->Bufs[EncRefSide].Bytes))))
         return STATUS_INSUFFICIENT_RESOURCES;
     if (sequence && !predicted) {
         /* Clear the entire allocation on an ownership or format change.
@@ -247,6 +258,10 @@ NTSTATUS EncPicture(VE_ENC_DEVICE *d, WDFFILEOBJECT file, ULONG flags, const SUN
         RtlZeroMemory(d->Bufs[EncRec].Va, sameStream ? recPages : d->Bufs[EncRec].Bytes);
         RtlZeroMemory(d->Bufs[EncSide].Va, sameStream ? sidePages : d->Bufs[EncSide].Bytes);
         RtlZeroMemory(d->Bufs[EncRef].Va, sameStream ? recPages : d->Bufs[EncRef].Bytes);
+        if (split) {
+            RtlZeroMemory(uv->Va, sameStream ? uvPages : uv->Bytes);
+            RtlZeroMemory(refUv->Va, sameStream ? uvPages : refUv->Bytes);
+        }
         RtlZeroMemory(d->Bufs[EncRefSide].Va, sameStream ? sidePages : d->Bufs[EncRefSide].Bytes);
     }
     SUNXI_VE_HW_IO io = EncIo(d);
@@ -268,16 +283,17 @@ NTSTATUS EncPicture(VE_ENC_DEVICE *d, WDFFILEOBJECT file, ULONG flags, const SUN
         RtlFillMemory(gap,PAGE_SIZE,ENC_GUARD_FILL);
     }
     ENC_ACTIVE_GUARD guards[] = {
-        {EncRec,recY+recUv,0}, {EncRef,recY+recUv,0},
+        {EncRec,recBytes,0}, {EncRef,recBytes,0},
         {EncSide,sideBytes,0}, {EncRefSide,sideBytes,0},
         {EncLine0,SUNXI_VE_AVC_LINE_BYTES(stride),0}, {EncLine1,SUNXI_VE_AVC_LINE_BYTES(stride),0},
         {EncAvcMvInfo,SUNXI_VE_AVC_MV_INFO_BYTES(in->Width,in->Height),0},
         {EncHevc1,0,0}, {EncHevc2,0,0}, {EncHevcPrev,0,0},
-        {EncHevcControl,SUNXI_VE_HEVC_CONTROL_BYTES(in->Width,in->Height),0}
+        {EncHevcControl,SUNXI_VE_HEVC_CONTROL_BYTES(in->Width,in->Height),0},
+        {0}, {0}
     };
     /* The first six work areas are shared. AVC writes MB statistics
      * even on a GOP start. HEVC uses five different work areas instead. */
-    const ULONG guardCount=hevc ? (ULONG)RTL_NUMBER_OF(guards) : 7u;
+    ULONG guardCount=hevc ? (ULONG)RTL_NUMBER_OF(guards)-2u : 7u;
     ULONG checked=0;
     BOOLEAN guardsReady=FALSE;
     if (sequence && hevc) {
@@ -287,13 +303,22 @@ NTSTATUS EncPicture(VE_ENC_DEVICE *d, WDFFILEOBJECT file, ULONG flags, const SUN
         for (ULONG i=0;i<3;i++) guards[6+i].Offset=sizes[i];
         guards[9].Offset=sizes[1];
     }
+    if (split) {
+        for (ULONG i=0;i<2u;++i,++guardCount) {
+            guards[guardCount].Slot=i ? EncRefUv : EncRecUv;
+            guards[guardCount].Offset=recUv;
+            guards[guardCount].Bytes=0;
+        }
+    }
     VE_ENC_RATE *rate = file && !jpeg ? EncFileRate(file) : NULL;
     const ULONG budget = rate && rate->Divisor && !(in->Flags & SUNXI_VE_ENC_TEST_HEADERS_ONLY)
         ? VeRateBudget(rate) : 0u;
     if (budget > bs->Bytes || (!mapped && budget > outDataBytes)) return STATUS_BUFFER_TOO_SMALL;
-    ULONG qp = budget ? rate->Qp[predicted ? 1 : 0] : in->Qp;
-    if (budget && !hevc && !sequence && !rate->Distance)
-        qp = VeRateFirstAvcQp(in->Width, in->Height, budget);
+    /* Most of a constant-rate picture is free to vary. See ve_enc_rate.h. */
+    const ULONG capacity = !mapped && outDataBytes < bs->Bytes ? (ULONG)outDataBytes : bs->Bytes;
+    const ULONG limit = budget ? VeRateMax(rate, predicted != FALSE, capacity) : 0u;
+    ULONG qp = budget ? VeRateQp(rate, predicted != FALSE, sequence != FALSE, hevc != FALSE, in->Width, in->Height)
+                      : in->Qp;
     ULONG retries = 0;
     if (!gpuSource && !(in->Flags & SUNXI_VE_ENC_TEST_HEADERS_ONLY)) {
         if (!pixels) {
@@ -306,8 +331,9 @@ NTSTATUS EncPicture(VE_ENC_DEVICE *d, WDFFILEOBJECT file, ULONG flags, const SUN
             return STATUS_INVALID_PARAMETER;
     }
     const BOOLEAN trace = TraceLoggingProviderEnabled(SunxiTrace, 5, 0);
-    const BOOLEAN traceSurfaces = sequence && trace;
     const BOOLEAN deep = (flags & SUNXI_VE_ENC_SCAN_RESERVE) != 0;
+    /* Reading the uncached surfaces takes 26 ms at 1080p. */
+    const BOOLEAN traceSurfaces = sequence && trace && deep && !split;
     if (!(in->Flags & SUNXI_VE_ENC_TEST_HEADERS_ONLY)) EncReport(d, VeClockBegin, in->Width, in->Height, 0);
 retryPicture:
     guardsReady=FALSE;
@@ -330,7 +356,7 @@ retryPicture:
     f.SrcY = gpuSource ? gpuSource : src->Pa;
     f.SrcC = f.SrcY + f.LumaStride * recH;
     f.RecY = d->Bufs[EncRec].Pa;
-    f.RecC = uv->Va ? uv->Pa : f.RecY + recY;
+    f.RecC = split ? uv->Pa : f.RecY + recY;
     f.Side = d->Bufs[EncSide].Pa;
     f.KeepReference = sequence != FALSE;
     if (predicted) {
@@ -339,7 +365,7 @@ retryPicture:
         f.FrameNum = (UCHAR)((d->RefNum+1u)&15u);
         if (hevc) f.HevcPoc = d->RefCount;
         f.RefY = d->Bufs[EncRef].Pa;
-        f.RefC = f.RefY + recY;
+        f.RefC = split ? refUv->Pa : f.RefY + recY;
         f.RefSide = d->Bufs[EncRefSide].Pa;
     }
     f.Line0 = d->Bufs[EncLine0].Pa;
@@ -451,13 +477,16 @@ retryPicture:
             TraceLoggingUInt32(EncSurfaceChanges(recAfter,refAfter),"DifferentPlanes"),
             TraceLoggingUInt32(total,"Bytes"));
     }
-    if (budget && total > budget) {
+    /* At QP 51 a picture above the limit is late in a strict buffer model.
+     * That is better than an error in the middle of a stream. */
+    if (budget && total > limit && (qp < 51u || total > capacity)) {
         /* No swap, POC advancement or clock change until a picture fits.
          * Preserve the previous motion table and both reference planes. */
         if (qp == 51u) return STATUS_BUFFER_TOO_SMALL;
-        qp = VeRateRetry(qp,total,budget,retries++);
+        qp = VeRateRetry(qp,total,limit,retries++);
         if (sequence) {
             RtlZeroMemory(d->Bufs[EncRec].Va,recPages);
+            if (split) RtlZeroMemory(uv->Va,uvPages);
             RtlZeroMemory(d->Bufs[EncSide].Va,sidePages);
         }
         if (hevc) {
@@ -475,12 +504,16 @@ retryPicture:
     }
     if (predicted && !hevc && !SunxiVeEncFixPHeader((PUCHAR)bs->Va+headers,total-headers,f.FrameNum)) return STATUS_DATA_ERROR;
     if (budget) {
-        if (!VeRatePad(bs->Va,bs->Bytes,total,budget,hevc!=FALSE)) return STATUS_BUFFER_TOO_SMALL;
-        VeRateCommit(rate,predicted!=FALSE,qp,total);
+        const ULONG payload=total, least=VeRateMin(rate);
+        if (total < least) {
+            if (!VeRatePad(bs->Va,capacity,total,least,hevc!=FALSE)) return STATUS_BUFFER_TOO_SMALL;
+            total=least;
+        }
+        VeRateCommit(rate,predicted!=FALSE,sequence!=FALSE,qp,payload,total);
         TraceLoggingWrite(SunxiTrace,"CedarVeCbr",
-            TraceLoggingUInt32(total,"Payload"),TraceLoggingUInt32(budget,"Budget"),
+            TraceLoggingUInt32(payload,"Payload"),TraceLoggingUInt32(budget,"Budget"),
+            TraceLoggingUInt32(limit,"Limit"),TraceLoggingInt64(rate->Debt,"Debt"),
             TraceLoggingUInt32(qp,"Qp"),TraceLoggingUInt32(retries,"Retries"));
-        total=budget;
     }
     if (!mapped) {
         if (total > outDataBytes) return STATUS_BUFFER_TOO_SMALL;
@@ -494,6 +527,11 @@ retryPicture:
         ENC_BUF backup = d->Bufs[EncRec];
         d->Bufs[EncRec] = d->Bufs[EncRef];
         d->Bufs[EncRef] = backup;
+        if (split) {
+            backup = *uv;
+            *uv = *refUv;
+            *refUv = backup;
+        }
         backup = d->Bufs[EncSide];
         d->Bufs[EncSide] = d->Bufs[EncRefSide];
         d->Bufs[EncRefSide] = backup;

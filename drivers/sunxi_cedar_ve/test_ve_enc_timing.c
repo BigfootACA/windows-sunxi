@@ -29,7 +29,7 @@ int main(int argc, char **argv)
         const uint32_t sizes[]={n,bps ? VeRateBudget(&r) : 0};
         assert(fwrite(sizes,sizeof(sizes),1,stdout)==1);
         assert(fwrite(data,n,1,stdout)==1);
-        if (bps) VeRateCommit(&r,pred,26,n);
+        if (bps) VeRateCommit(&r,pred,true,26,n,VeRateBudget(&r));
     }
 }
 

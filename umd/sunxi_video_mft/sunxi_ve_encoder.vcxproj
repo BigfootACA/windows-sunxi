@@ -27,9 +27,9 @@
     </ClCompile>
     <Link>
       <ModuleDefinitionFile>sunxi_ve_encoder.def</ModuleDefinitionFile>
-      <AdditionalDependencies>mfplat.lib;mfuuid.lib;dxgi.lib;d3d11.lib;cfgmgr32.lib;strmiids.lib;ole32.lib;uuid.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>mfplat.lib;mfuuid.lib;dxgi.lib;d3d11.lib;cfgmgr32.lib;strmiids.lib;ole32.lib;uuid.lib;advapi32.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
   </ItemDefinitionGroup>
-  <ItemGroup><ClCompile Include="sunxi_ve_encoder.cpp"/><ClCompile Include="ve_encoder_slot.cpp"/><ClInclude Include="sunxi_ve_encoder.h"/><ClInclude Include="ve_encoder_internal.h"/><ClInclude Include="ve_nv12_input.h"/><ClInclude Include="ve_codec_events.h"/><None Include="sunxi_ve_encoder.def"/></ItemGroup>
+  <ItemGroup><ClCompile Include="sunxi_ve_encoder.cpp"/><ClCompile Include="ve_encoder_slot.cpp"/><ClInclude Include="sunxi_ve_encoder.h"/><ClInclude Include="ve_encoder_internal.h"/><ClInclude Include="ve_encoder_trace.h"/><ClInclude Include="ve_nv12_input.h"/><ClInclude Include="ve_codec_events.h"/><None Include="sunxi_ve_encoder.def"/></ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets"/>
 </Project>

@@ -1,12 +1,13 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
-/* cc -std=c11 -Wall -Wextra -Werror ve_hw_enc.c ve_hw_enc_hevc.c test_ve_hw_enc_hevc.c -o hevc-test */
+/* cc -std=c11 -Wall -Wextra -Werror ve_hw_enc.c ve_hw_enc_hevc.c test_ve_hw_enc_hevc.c -o hevc-test -lm */
 #include <assert.h>
+#include <math.h>
 #include <string.h>
 #include <stdio.h>
 #include "ve_hw_enc_hevc.h"
 
 typedef struct {
-    unsigned writes, frames, bytes, qp;
+    unsigned writes, frames, bytes, qp, lambda, root, chroma;
     uint8_t stream[256];
     bool ready;
 } Encoder;
@@ -23,6 +24,9 @@ static void Write(void *ctx, uint32_t offset, uint32_t value)
     assert(!e->frames);
     ++e->writes;
     if (offset == 0xb08u) e->qp=value&63u;
+    if (offset == 0xb68u) e->lambda=value;
+    if (offset == 0xb6cu) e->root=value&0xffffu;
+    if (offset == 0xb70u) e->chroma=value&0x3ffffu;
     if (offset == SUNXI_VE_AVC_PUTBITS_DATA) {
         assert(e->bytes < sizeof(e->stream));
         e->stream[e->bytes++]=(uint8_t)value;
@@ -78,6 +82,15 @@ int main(void)
         assert(SunxiVeEncHevcStart(&io,&f,work,b,n));
         assert(e.qp==(unsigned)qp && e.frames==1 && (e.bytes==n+8 || e.bytes==n+9));
         assert(e.stream[n+6]==0xaf);
+        /* 0.57 * 2^((QP-12)/3) in 1/64, its root in 1/16. The PPS sets the
+         * chroma offset to -4. The integers may be one unit lower. */
+        static const int chroma[14]={29,30,31,32,33,33,34,34,35,35,36,36,37,37};
+        int qc=qp>4 ? qp-4 : 0;
+        qc=qc<30 ? qc : qc>43 ? qc-6 : chroma[qc-30];
+        const double luma=fmin(0.57*exp2((qp-12)/3.0)*64,0x3ffff), color=fmin(0.57*exp2((qc-12)/3.0)*64,0x3ffff);
+        assert(fabs(e.lambda-luma)<=1.01 && fabs(e.chroma-color)<=1.01);
+        assert(fabs(e.root-sqrt(4*(double)e.lambda))<=1.0);
+        if (qp==12) assert(e.lambda==36 && e.root==12);
         /* Read the signed Exp-Golomb code independently of the writer. */
         unsigned word=(unsigned)e.stream[n+7]<<8 | e.stream[n+8], zeros=0;
         assert(word);

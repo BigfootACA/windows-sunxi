@@ -19,8 +19,10 @@
 | 子功能 | 状态 | 说明 |
 |---|---|---|
 | IOMMU 主实例（DE352 4K 扫出 / HW Cursor / RTWB / Cedar VE 解码） | ✅ | 支持分散物理页零拷贝映射，CM-A7 与 A7Z 全量压测零缺页 |
-| IOMMU Instance 0（VE2 编码 / 相机 CSI / ISP） | 🚧 | A7Z 已通过 VE2 master 3 的 4K AVC/HEVC/MJPEG 显式分散页硬件转译；永久常驻开启与 CSI/ISP 联调仍在进行中 |
+| IOMMU Instance 0（VE2 编码 / 相机 CSI / ISP） | 🚧 | VE2 编码默认可用：找不到连续内存时自动改用分散页，A7Z 实测输出逐字节一致；`1.0.0.10` 起相机也默认可用（Cubie A7A 用 `1.0.0.9` 手动开启时，1080p、4K、13 MP RAW10 与 1080p30 NV12 拍摄通过）。相机与编码同时使用、ISP 尚未测试 |
 
 ## 已知限制与备注
 
-- IOMMU Instance 0 当前仅在显式测试模式下启用，温启动与普通输入默认回退仍在完善。
+- 默认启用，只有明确设为 `0` 才会关闭：`Enable` 不存在，或像某些离线安装工具那样写成错误类型时，都视为启用（`1.0.0.10` 起）。如需关闭，把 `HKLM\SYSTEM\CurrentControlSet\Services\sunxi_iommu\Parameters` 下的 `Enable`（DWORD）设为 `0` 并重启；更新驱动会保留已有的值。关闭后，显示、GPU 和视频驱动需要物理连续内存，大缓冲区可能分配失败，视频解码也会改用复制方式。
+- `Enable` 为 `0` 时，把 `EnableOnce` 设为 `1` 可以只在下次启动时启用一次。
+- IOMMU Instance 0 默认服务 VE2 编码器和相机（CSI）。在同一注册表项下把 `Instance0` 设为 `1` 会同时允许 ISP，设为 `0` 则全部拒绝。

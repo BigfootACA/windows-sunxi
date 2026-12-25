@@ -136,16 +136,20 @@ bool DwHdmiAudioConfigure(const DW_HDMI_AUDIO_IO *io, const DW_HDMI_AUDIO_PARAMS
     clkdis &= (uint8_t)(~DW_HDMI_MC_CLKDIS_AUDCLK_DISABLE & 0xFFu);
     io->WriteByte(io->Context, DW_HDMI_MC_CLKDIS, clkdis);
 
-    /* 2. Program ACR N and CTS (N3 must be written last to latch N/CTS) */
+    /* 2. Program ACR N and CTS (CTS is measured by the core) */
     io->WriteByte(io->Context, DW_HDMI_AUD_CTS3,
                   (uint8_t)(DW_HDMI_AUD_CTS3_N_SHIFT_1 | ((acr.Cts >> 16) & 0x0Fu)));
     io->WriteByte(io->Context, DW_HDMI_AUD_CTS2, (uint8_t)((acr.Cts >> 8) & 0xFFu));
     io->WriteByte(io->Context, DW_HDMI_AUD_CTS1, (uint8_t)(acr.Cts & 0xFFu));
 
-    io->WriteByte(io->Context, DW_HDMI_AUD_N1, (uint8_t)(acr.N & 0xFFu));
-    io->WriteByte(io->Context, DW_HDMI_AUD_N2, (uint8_t)((acr.N >> 8) & 0xFFu));
+    /* N1 last: it latches N. The link always carries two 32-bit slots, so BCLK is 64 fs; the
+     * core measures CTS from BCLK and needs the right factor. Writing CTS3 restarts that. */
+    io->WriteByte(io->Context, DW_HDMI_AUD_INPUTCLKFS, DW_HDMI_AUD_INPUTCLKFS_64FS);
     io->WriteByte(io->Context, DW_HDMI_AUD_N3, (uint8_t)((acr.N >> 16) & 0x0Fu));
-    io->WriteByte(io->Context, DW_HDMI_AUD_INPUTCLKFS, DW_HDMI_AUD_INPUTCLKFS_128FS);
+    io->WriteByte(io->Context, DW_HDMI_AUD_N2, (uint8_t)((acr.N >> 8) & 0xFFu));
+    io->WriteByte(io->Context, DW_HDMI_AUD_N1, (uint8_t)(acr.N & 0xFFu));
+    io->WriteByte(io->Context, DW_HDMI_AUD_CTS3,
+                  (uint8_t)(DW_HDMI_AUD_CTS3_N_SHIFT_1 | ((acr.Cts >> 16) & 0x0Fu)));
 
     /* 3. Mask audio FIFO interrupts */
     io->WriteByte(io->Context, DW_HDMI_AUD_INT, 0x0Cu);
@@ -160,7 +164,8 @@ bool DwHdmiAudioConfigure(const DW_HDMI_AUDIO_IO *io, const DW_HDMI_AUDIO_PARAMS
     io->WriteByte(io->Context, DW_HDMI_AUD_CONF1,
                   (uint8_t)(DW_HDMI_AUD_CONF1_MODE_I2S | (params->SampleBits & 0x1Fu)));
     io->WriteByte(io->Context, DW_HDMI_AUD_CONF2,
-                  params->NonPcm ? (uint8_t)DW_HDMI_AUD_CONF2_NLPCM : 0x00u);
+                  params->NonPcm ? (uint8_t)DW_HDMI_AUD_CONF2_NLPCM
+                                 : (uint8_t)DW_HDMI_AUD_CONF2_INSERT_PCUV);
 
     /* Assert FIFO reset + select I2S + enable active lanes */
     io->WriteByte(io->Context, DW_HDMI_AUD_CONF0,
@@ -187,10 +192,10 @@ bool DwHdmiAudioConfigure(const DW_HDMI_AUDIO_IO *io, const DW_HDMI_AUDIO_PARAMS
     io->WriteByte(io->Context, DW_HDMI_FC_AUDSCHNLS0, params->NonPcm ? 0x02u : 0x00u);
     io->WriteByte(io->Context, DW_HDMI_FC_AUDSCHNLS1, 0x00u);
     io->WriteByte(io->Context, DW_HDMI_FC_AUDSCHNLS2, 0x00u);
-    io->WriteByte(io->Context, DW_HDMI_FC_AUDSCHNLS3, 0x21u); /* ch1=L, ch2=R */
-    io->WriteByte(io->Context, DW_HDMI_FC_AUDSCHNLS4, 0x43u);
-    io->WriteByte(io->Context, DW_HDMI_FC_AUDSCHNLS5, 0x65u);
-    io->WriteByte(io->Context, DW_HDMI_FC_AUDSCHNLS6, 0x87u);
+    io->WriteByte(io->Context, DW_HDMI_FC_AUDSCHNLS3, 0x42u); /* right: channels 2, 4 */
+    io->WriteByte(io->Context, DW_HDMI_FC_AUDSCHNLS4, 0x86u); /* right: 6, 8 */
+    io->WriteByte(io->Context, DW_HDMI_FC_AUDSCHNLS5, 0x31u); /* left: 1, 3 */
+    io->WriteByte(io->Context, DW_HDMI_FC_AUDSCHNLS6, 0x75u); /* left: 5, 7 */
     io->WriteByte(io->Context, DW_HDMI_FC_AUDSCHNLS7, (uint8_t)(srCode & 0x0Fu));
     io->WriteByte(io->Context, DW_HDMI_FC_AUDSCHNLS8, (uint8_t)(((~srCode & 0x0Fu) << 4) | (wlCode & 0x0Fu)));
 

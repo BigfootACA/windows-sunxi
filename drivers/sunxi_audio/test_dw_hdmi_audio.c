@@ -40,6 +40,14 @@ int main(void)
     assert(DwHdmiComputeAcr(297000000u, 48000u, &acr));
     assert(acr.N == 5120u && acr.Cts == 247500u);
 
+    /* 96 kHz and 192 kHz ACR N/CTS pairs (verified on CM-A7) */
+    assert(DwHdmiComputeAcr(148500000u, 96000u, &acr));
+    assert(acr.N == 12288u && acr.Cts == 148500u);
+    assert(DwHdmiComputeAcr(148500000u, 192000u, &acr));
+    assert(acr.N == 24576u && acr.Cts == 148500u);
+    assert(DwHdmiIecSampleRateCode(96000u) == 0x0Au);
+    assert(DwHdmiIecSampleRateCode(192000u) == 0x0Eu);
+
     assert(!DwHdmiComputeAcr(0u, 48000u, &acr));
     assert(!DwHdmiComputeAcr(148500000u, 12345u, &acr));
 
@@ -63,6 +71,8 @@ int main(void)
     assert(m.regs[DW_HDMI_AUD_CONF1] == 24u);
     assert(m.regs[DW_HDMI_AUD_N1] == (6144u & 0xFFu));
     assert(m.regs[DW_HDMI_AUD_N2] == ((6144u >> 8) & 0xFFu));
+    assert(m.regs[DW_HDMI_AUD_INPUTCLKFS] == DW_HDMI_AUD_INPUTCLKFS_64FS);
+    assert(m.regs[DW_HDMI_AUD_CONF2] == DW_HDMI_AUD_CONF2_INSERT_PCUV);
     assert(m.regs[DW_HDMI_FC_AUDICONF0] == 1u); /* CC = 2-1 */
     assert(m.regs[DW_HDMI_FC_AUDSCHNLS7] == 0x02u); /* 48 kHz */
     assert((m.regs[DW_HDMI_FC_AUDSCHNLS8] & 0x0Fu) == 0x0Bu); /* 24-bit */

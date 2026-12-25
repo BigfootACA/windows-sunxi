@@ -119,10 +119,10 @@ typedef struct _SUNXI_VE_ENC_SUBMIT_IN {
 /* ABI 7 opt-in. START emits IDR + SPS/PPS and retains its reconstruction.
  * P requires the previous reference on this file and the same profile/size.
  * A failed submission or interrupted stream requires a new START. */
-/* Inter prediction has a separate limit from all-IDR. Keep the policy
+/* Largest picture with inter prediction (now the same as all-IDR). Keep the policy
  * shared between media-type negotiation and the final kernel check. */
-#define SUNXI_VE_ENC_GOP_MAX_WIDTH 768u
-#define SUNXI_VE_ENC_GOP_MAX_HEIGHT 432u
+#define SUNXI_VE_ENC_GOP_MAX_WIDTH SUNXI_VE_ENC_MAX_WIDTH
+#define SUNXI_VE_ENC_GOP_MAX_HEIGHT SUNXI_VE_ENC_MAX_HEIGHT
 #define SUNXI_VE_ENC_GOP_MAX 30u
 #define SUNXI_VE_ENC_GOP_START           0x2u
 #define SUNXI_VE_ENC_P_FRAME             0x4u

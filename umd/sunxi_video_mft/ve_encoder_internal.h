@@ -44,6 +44,7 @@ struct Format {
     bool allowBinding = false;
     bool jpeg = false, vui = false, outputQueue = false;
     bool upload = false, timing = false, inplace = false;
+    bool gopSet = false; // The application chose the key frame spacing.
     UINT32 quality = 80;
     UINT32 w = 0, h = 0, num = 30, den = 1, pitch = 0, profile = 66, bps = 0, gop = 1;
 };
@@ -150,6 +151,7 @@ class Slot {
     ULONG qp = 26, position = 0;
     UINT32 activeBps=0, activeGop=0;
     bool bindUnavailable=false;
+    bool intraOnly=false; // no memory for a 4K reference in this session
     // A released bank may rewind. While any reader holds it, even across
     // Flush, only append beyond the page following the last access unit.
     DWORD cursor[2]{}, streamOffset=0;

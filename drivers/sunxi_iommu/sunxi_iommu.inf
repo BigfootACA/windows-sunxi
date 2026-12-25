@@ -5,7 +5,7 @@ Class=System
 ClassGuid={4d36e97d-e325-11ce-bfc1-08002be10318}
 Provider=%ProviderName%
 CatalogFile=sunxi_iommu.cat
-DriverVer=12/17/2026,1.0.0.7
+DriverVer=12/24/2026,1.0.0.10
 PnpLockdown=1
 
 [Manufacturer]
@@ -48,6 +48,13 @@ ServiceType=1
 StartType=3
 ErrorControl=1
 ServiceBinary=%13%\sunxi_iommu.sys
+AddReg=IommuParameters
+
+; On by default: without it the GPU, display and video drivers need physically
+; contiguous memory, which runs out on a machine that has been up for a while.
+; An existing value is kept (NOCLOBBER): Enable=0 turns the IOMMU off.
+[IommuParameters]
+HKR,Parameters,Enable,0x00010003,1
 
 [IommuInstall.NT.Wdf]
 KmdfService=sunxi_iommu,IommuWdf

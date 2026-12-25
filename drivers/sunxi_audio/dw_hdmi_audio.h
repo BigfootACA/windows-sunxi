@@ -76,10 +76,12 @@ extern "C" {
 #define DW_HDMI_AUD_CONF1_MODE_I2S        (0u << 5)
 #define DW_HDMI_AUD_CONF2_HBR             (1u << 0)
 #define DW_HDMI_AUD_CONF2_NLPCM           (1u << 1)
+#define DW_HDMI_AUD_CONF2_INSERT_PCUV     (1u << 2)
 
 #define DW_HDMI_AUD_CTS3_N_SHIFT_1        (0u << 5)
 #define DW_HDMI_AUD_CTS3_MANUAL           (1u << 4)
 #define DW_HDMI_AUD_INPUTCLKFS_128FS      0x00u
+#define DW_HDMI_AUD_INPUTCLKFS_64FS       0x04u
 
 #define DW_HDMI_FC_AUDSCONF_LAYOUT_1      (1u << 0)
 

@@ -83,7 +83,8 @@ NTSTATUS EncAlloc(VE_ENC_DEVICE *d, ENC_BUF *b, ULONG bytes)
     /* An extra tail beyond the checked boundary contains errant tile
      * writes during hardware bring-up. It is never part of the surface. */
     ULONG tail = 0;
-    if (b == &d->Bufs[EncRec] || b == &d->Bufs[EncRecUv] || b == &d->Bufs[EncRef]) tail = 1024u * 1024u;
+    if (b == &d->Bufs[EncRec] || b == &d->Bufs[EncRecUv] ||
+        b == &d->Bufs[EncRef] || b == &d->Bufs[EncRefUv]) tail = 1024u * 1024u;
     if (b == &d->Bufs[EncSide] || b == &d->Bufs[EncRefSide]) {
         /* Keep at least the previous physical reserve while checking the
          * new metadata bounds. The reserve follows the trailing guard. */
@@ -284,10 +285,11 @@ static NTSTATUS EncMapPages(ENC_VIEW *view, ENC_BUF *buf, ULONG bytes, BOOLEAN r
     return view->Va ? STATUS_SUCCESS : STATUS_INSUFFICIENT_RESOURCES;
 }
 
-/* One pair only. The provider gates translation separately. */
+/* A pair uses contiguous memory, and scattered pages behind the IOMMU when
+ * there is none. EncoderIommuOnce selects another mode for one pair. */
 static NTSTATUS EncScatterRequest(ULONG *mode)
 {
-    *mode = 0;
+    *mode = EncFallback;
     WDFKEY key;
     NTSTATUS status = WdfDriverOpenParametersRegistryKey(WdfGetDriver(), KEY_READ | KEY_WRITE,
                                                         WDF_NO_OBJECT_ATTRIBUTES, &key);
@@ -317,6 +319,37 @@ VOID EncCloseScatter(VE_ENC_DEVICE *d)
     d->IommuFile = NULL;
     RtlZeroMemory(&d->Iommu, sizeof(d->Iommu));
     d->ScatterStopped = FALSE;
+}
+
+/* MapLock held, released while the provider opens. Copied pictures have no
+ * user mapping, so an empty pool may change to scattered pages at any IDR. */
+BOOLEAN EncOpenScatter(VE_ENC_DEVICE *d)
+{
+    SUNXI_IOMMU_INTERFACE iface = {0};
+    PFILE_OBJECT owner = NULL;
+    if (d->IommuFile) return FALSE;
+    WdfWaitLockRelease(d->MapLock);
+    const NTSTATUS status = VeOpenIommu(&iface, &owner);
+    WdfWaitLockAcquire(d->MapLock, NULL);
+    if (!NT_SUCCESS(status)) return FALSE;
+    if (d->Mapping.Process || d->IommuFile || d->Running || d->Quarantined) {
+        if (iface.Header.InterfaceDereference) iface.Header.InterfaceDereference(iface.Header.Context);
+        ObDereferenceObject(owner);
+        return FALSE;
+    }
+    TraceLoggingWrite(SunxiTrace, "CedarVeEncFallback", TraceLoggingBoolean(TRUE,"Copied"));
+    EncFreeBuffers(d);
+    EncDropSpare(d, "scatter");
+    d->IommuFile = owner;
+    d->Iommu = iface;
+    d->ScatterStopped = FALSE;
+    return TRUE;
+}
+
+/* MapLock held. A pool of copied pictures nobody predicts from may go. */
+static VOID EncCloseCopied(VE_ENC_DEVICE *d)
+{
+    if (!d->Mapping.Process && !d->ReferenceFile && !d->Running && !d->Quarantined) EncCloseScatter(d);
 }
 
 /* MapLock also spans each encode, so cleanup cannot race a submitted DMA.
@@ -384,6 +417,22 @@ static NTSTATUS EncAllocateSlots(VE_ENC_DEVICE *d, ULONG w, ULONG h, ULONG count
     return status;
 }
 
+/* The first P-picture stream allocates these. By then the pages are published
+ * and can no longer move behind the IOMMU, so find out before that. */
+static NTSTATUS EncAllocateReference(VE_ENC_DEVICE *d)
+{
+    static const ULONG slots[] = { EncRef, EncRefSide, EncAvcMvInfo };
+    const ULONG sizes[] = { d->Bufs[EncRec].Bytes, d->Bufs[EncSide].Bytes,
+                            SUNXI_VE_AVC_MV_INFO_BYTES(d->BufW, d->BufH) };
+    for (ULONG i = 0; i < RTL_NUMBER_OF(slots); ++i) {
+        ENC_BUF *b = &d->Bufs[slots[i]];
+        if (b->Va) continue;
+        NTSTATUS status = EncAlloc(d, b, sizes[i]);
+        if (!NT_SUCCESS(status)) return status;
+    }
+    return STATUS_SUCCESS;
+}
+
 /* MapLock held. The provider was opened outside MapLock. Consume its
  * reference only if this request actually needs scattered pages. */
 static NTSTATUS EncPrepareSlots(VE_ENC_DEVICE *d, ULONG w, ULONG h, ULONG count, BOOLEAN outputOnly,
@@ -391,6 +440,9 @@ static NTSTATUS EncPrepareSlots(VE_ENC_DEVICE *d, ULONG w, ULONG h, ULONG count,
 {
     if (mode == EncContiguous || mode == EncFallback) {
         NTSTATUS status = EncAllocateSlots(d, w, h, count, outputOnly, jpegOnly);
+        if (NT_SUCCESS(status) && mode == EncFallback && *owner && !jpegOnly && !d->Mapping.Queued &&
+            w <= SUNXI_VE_ENC_GOP_MAX_WIDTH && h <= SUNXI_VE_ENC_GOP_MAX_HEIGHT)
+            status = EncAllocateReference(d);
         if (status != STATUS_INSUFFICIENT_RESOURCES || mode != EncFallback || !*owner) return status;
         TraceLoggingWrite(SunxiTrace, "CedarVeEncFallback",
             TraceLoggingUInt32(w,"Width"), TraceLoggingUInt32(h,"Height"),
@@ -425,6 +477,7 @@ static NTSTATUS EncMapLocked(VE_ENC_DEVICE *d, WDFREQUEST request, ULONG count, 
     const ULONG ids = queued ? SUNXI_VE_ENC_QUEUE_PAGES + 1u : 1u;
     if (d->NextId > MAXULONGLONG - ids * count) return STATUS_INTEGER_OVERFLOW;
     ENC_MAPPING *m = &d->Mapping;
+    EncCloseCopied(d);
     if (m->Process || d->Running || d->IommuFile) return STATUS_DEVICE_BUSY;
     d->ReferenceFile = NULL;
     if (mode == EncContiguous || mode == EncFallback) EncTakePool(d, w, h);
@@ -529,6 +582,14 @@ VOID EncInCaller(WDFDEVICE device, WDFREQUEST request)
         /* METHOD_BUFFERED shares this input with the two output slots. */
         quality = input->Quality;
     }
+    /* Two UHD pictures and their references need 50 MB. Do not even look
+     * for contiguous runs of that size when the pages may be scattered. */
+    BOOLEAN uhd = FALSE;
+    if (pair && !jpegOnly) {
+        const SUNXI_VE_ENC_MAP_IN *dims;
+        status = WdfRequestRetrieveInputBuffer(request,sizeof(*dims),(PVOID *)&dims,NULL);
+        if (NT_SUCCESS(status)) uhd = dims->Width > ENC_TEST_MAX_W || dims->Height > ENC_TEST_MAX_H;
+    }
     SUNXI_IOMMU_INTERFACE iface = {0};
     PFILE_OBJECT owner = NULL;
     if (pair) {
@@ -539,6 +600,9 @@ VOID EncInCaller(WDFDEVICE device, WDFREQUEST request)
             status = VeOpenIommu(&iface, &owner);
             /* A missing optional provider must not break the WDF path. */
             if (!NT_SUCCESS(status) && mode == EncFallback) status = STATUS_SUCCESS;
+            /* A GPU texture arrives by IOVA unless its pages happen to be
+             * contiguous, which only the GPU driver knows. */
+            else if (mode == EncFallback && (outputOnly || (!jpegOnly && uhd))) mode = EncScatter;
         }
         if (!NT_SUCCESS(status)) {
             WdfRequestComplete(request,status);
@@ -572,5 +636,6 @@ VOID EncFileCleanup(WDFFILEOBJECT file)
     WdfWaitLockAcquire(d->MapLock, NULL);
     if (d->ReferenceFile == file) d->ReferenceFile = NULL;
     if (d->Mapping.File == file) EncUnmapLocked(d);
+    EncCloseCopied(d);
     WdfWaitLockRelease(d->MapLock);
 }

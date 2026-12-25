@@ -107,7 +107,12 @@ static inline void VeCbrSei(VE_NAL_BITS *b, const VE_ENC_RATE *r, bool hevc, boo
         Put(b,0,8); Put(b,hevc ? 9u : 7u,8); /* buffering_period */
         Ue(b,0);
         if (hevc) Put(b,0,18); /* no IRAP offsets, concatenation or delay delta */
-        Put(b,45000,24); Put(b,45000,24); /* half a second in 90 kHz units */
+        /* Half a second in 90 kHz units, less what is still owed. The
+         * delay and its offset add up to the size of the buffer. */
+        int64_t wait=45000-(r->Bps ? r->Debt*720000/(int64_t)r->Bps : 0);
+        if (wait<1) wait=1;
+        if (wait>89999) wait=89999;
+        Put(b,(uint32_t)wait,24); Put(b,(uint32_t)(90000-wait),24);
         End(b);
     }
     Put(b,1,8); Put(b,3,8); /* pic_timing */

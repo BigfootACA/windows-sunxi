@@ -81,17 +81,18 @@ extern "C" {
 #define SUNXI_I2S_FMT0_LRCK_POL        (1u << 19)
 
 /* SUNXI_I2S_FIFOCTL bits */
-#define SUNXI_I2S_FIFOCTL_TXIM         (1u << 0)  /* 1: valid data at LSB of sample */
+#define SUNXI_I2S_FIFOCTL_TXIM         (1u << 2)  /* 1: valid data at the LSB of a write */
 #define SUNXI_I2S_FIFOCTL_RXTL_SHIFT   4u
 #define SUNXI_I2S_FIFOCTL_TXTL_SHIFT   12u
 #define SUNXI_I2S_FIFOCTL_FRX          (1u << 24)
 #define SUNXI_I2S_FIFOCTL_FTX          (1u << 25)
-#define SUNXI_I2S_FIFOCTL_HUB_EN       (1u << 31)
+#define SUNXI_I2S_FIFOCTL_HUB_EN       (1u << 31)  /* one write feeds every hub FIFO; never set for a single link */
 
 /* SUNXI_I2S_FIFOSTA bits */
 #define SUNXI_I2S_FIFOSTA_RXA_CNT_MASK  0xFFu
 #define SUNXI_I2S_FIFOSTA_TXE_CNT_SHIFT 16u
 #define SUNXI_I2S_FIFOSTA_TXE_CNT_MASK  0xFFu
+#define SUNXI_I2S_TXFIFO_SAMPLES        128u
 
 /* SUNXI_I2S_INTCTL bits */
 #define SUNXI_I2S_INTCTL_RXDRQEN       (1u << 3)
@@ -121,7 +122,6 @@ typedef struct {
     uint32_t SampleBits;     /* 16 or 24 */
     uint32_t CodecMclkHz;    /* 0 to disable MCLK output pin */
     bool Master;             /* TRUE: SoC drives BCLK/LRCK */
-    bool HdmiHubEnable;      /* TRUE: enable HUB_EN for HDMI audio path */
 } SUNXI_I2S_HW_PARAMS;
 
 typedef struct {
@@ -162,11 +162,18 @@ uint32_t SunxiI2sHwReadRxCount(const SUNXI_I2S_HW_IO *io);
 uint32_t SunxiI2sHwTxEmptySlots(const SUNXI_I2S_HW_IO *io);
 uint32_t SunxiI2sHwRxAvailSlots(const SUNXI_I2S_HW_IO *io);
 
-/* Write/read up to maxWords 32-bit samples via PIO. Returns words transferred. */
+/* Stop and go on without losing what is in the TX FIFO. */
+void SunxiI2sHwPauseTx(const SUNXI_I2S_HW_IO *io);
+void SunxiI2sHwResumeTx(const SUNXI_I2S_HW_IO *io, bool useDma);
+
+/* Write up to maxSamples samples of sampleBytes (2 or 4) via PIO, one FIFO
+ * write each. Returns samples written. */
 uint32_t SunxiI2sHwWriteFifoPio(
     const SUNXI_I2S_HW_IO *io,
-    const uint32_t *words,
-    uint32_t maxWords);
+    const void *samples,
+    uint32_t sampleBytes,
+    uint32_t maxSamples);
+/* Read up to maxWords 32-bit samples via PIO. Returns words transferred. */
 uint32_t SunxiI2sHwReadFifoPio(
     const SUNXI_I2S_HW_IO *io,
     uint32_t *words,

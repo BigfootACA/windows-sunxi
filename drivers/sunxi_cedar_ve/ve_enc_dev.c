@@ -155,10 +155,9 @@ static NTSTATUS EncExitD0(WDFDEVICE device, WDF_POWER_DEVICE_STATE target)
     WdfWaitLockAcquire(d->MapLock, NULL);
     d->PendingIdle = FALSE;
     EncDropSpare(d, "power");
-    if (d->IommuFile) {
+    /* The next picture translates again, before it submits any IOVA. */
+    if (d->IommuFile && (d->Running || d->Quarantined || !NT_SUCCESS(EncStopTranslation(d))))
         d->ScatterStopped = TRUE;
-        if (!d->Running && !d->Quarantined) EncStopTranslation(d);
-    }
     if (d->PepFile) {
         if (!d->Quarantined) EncReport(d, VeClockIdle, 0, 0, 0);
         d->Pep.Header.InterfaceDereference(d->Pep.Header.Context);
@@ -485,7 +484,11 @@ static VOID EncIoDeviceControl(_In_ WDFQUEUE Queue, _In_ WDFREQUEST Request, _In
         }
         SUNXI_VE_ENC_TEST_IDR_OUT o;
         RtlZeroMemory(&o, sizeof(o));
-        const NTSTATUS run = EncPicture(d, WdfRequestGetFileObject(Request), flags, &req, pixels, pitch, bytes, high, mapped, alt, &o, outBuf + sizeof(o), outBytes - sizeof(o), 0, FALSE, 0);
+        NTSTATUS run = EncPicture(d, WdfRequestGetFileObject(Request), flags, &req, pixels, pitch, bytes, high, mapped, alt, &o, outBuf + sizeof(o), outBytes - sizeof(o), 0, FALSE, 0);
+        /* Nothing was submitted or returned yet, so the pixels are intact. */
+        if (run == STATUS_INSUFFICIENT_RESOURCES && !mapped && !o.ElapsedUs &&
+            !(flags & SUNXI_VE_ENC_P_FRAME) && EncOpenScatter(d))
+            run = EncPicture(d, WdfRequestGetFileObject(Request), flags, &req, pixels, pitch, bytes, high, mapped, alt, &o, outBuf + sizeof(o), outBytes - sizeof(o), 0, FALSE, 0);
         if (o.ElapsedUs || run == STATUS_IO_DEVICE_ERROR || run == STATUS_IO_TIMEOUT)
             EncClockEnd(d, run, o.ElapsedUs);
         o.Status = run;

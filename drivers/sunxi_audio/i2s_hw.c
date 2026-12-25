@@ -98,12 +98,12 @@ bool SunxiI2sComputeRegs(const SUNXI_I2S_HW_PARAMS *p, SUNXI_I2S_REG_PLAN *plan)
     /* FMT1: MSB first, zero-pad unused LSBs */
     const uint32_t fmt1 = 0u;
 
-    /* FIFOCTL: TX trigger level 0x40, RX trigger 0x0F, TXIM=1 (valid sample at LSB) */
-    uint32_t fifoCtl = SUNXI_I2S_FIFOCTL_TXIM |
-                       (0x40u << SUNXI_I2S_FIFOCTL_TXTL_SHIFT) |
+    /* FIFOCTL: TX trigger level 0x40, RX trigger 0x0F. TXIM tells where the valid bits of
+     * a write are: 16-bit samples come in the low half, 24 bits in 32 are at the top. */
+    uint32_t fifoCtl = (0x40u << SUNXI_I2S_FIFOCTL_TXTL_SHIFT) |
                        (0x0Fu << SUNXI_I2S_FIFOCTL_RXTL_SHIFT);
-    if (p->HdmiHubEnable) {
-        fifoCtl |= SUNXI_I2S_FIFOCTL_HUB_EN;
+    if (p->SampleBits == 16u) {
+        fifoCtl |= SUNXI_I2S_FIFOCTL_TXIM;
     }
 
     /* CHCFG: TX & RX slot count minus 1 */
@@ -197,6 +197,29 @@ void SunxiI2sHwStopTx(const SUNXI_I2S_HW_IO *io)
     io->Write32(io->Context, SUNXI_I2S_FIFOCTL, fctl & ~SUNXI_I2S_FIFOCTL_FTX);
 }
 
+void SunxiI2sHwPauseTx(const SUNXI_I2S_HW_IO *io)
+{
+    if (!io || !io->Read32 || !io->Write32) return;
+
+    uint32_t intctl = io->Read32(io->Context, SUNXI_I2S_INTCTL);
+    io->Write32(io->Context, SUNXI_I2S_INTCTL, intctl & ~SUNXI_I2S_INTCTL_TXDRQEN);
+    uint32_t ctl = io->Read32(io->Context, SUNXI_I2S_CTL);
+    io->Write32(io->Context, SUNXI_I2S_CTL, (ctl & ~SUNXI_I2S_CTL_TXEN) | SUNXI_I2S_CTL_OUT_MUTE);
+}
+
+void SunxiI2sHwResumeTx(const SUNXI_I2S_HW_IO *io, bool useDma)
+{
+    if (!io || !io->Read32 || !io->Write32) return;
+
+    if (useDma) {
+        uint32_t intctl = io->Read32(io->Context, SUNXI_I2S_INTCTL);
+        io->Write32(io->Context, SUNXI_I2S_INTCTL, intctl | SUNXI_I2S_INTCTL_TXDRQEN);
+    }
+    uint32_t ctl = io->Read32(io->Context, SUNXI_I2S_CTL);
+    ctl &= ~SUNXI_I2S_CTL_OUT_MUTE;
+    io->Write32(io->Context, SUNXI_I2S_CTL, ctl | SUNXI_I2S_CTL_GEN | SUNXI_I2S_CTL_TXEN);
+}
+
 uint32_t SunxiI2sHwReadTxCount(const SUNXI_I2S_HW_IO *io)
 {
     if (!io || !io->Read32) return 0u;
@@ -212,14 +235,19 @@ uint32_t SunxiI2sHwTxEmptySlots(const SUNXI_I2S_HW_IO *io)
 
 uint32_t SunxiI2sHwWriteFifoPio(
     const SUNXI_I2S_HW_IO *io,
-    const uint32_t *words,
-    uint32_t maxWords)
+    const void *samples,
+    uint32_t sampleBytes,
+    uint32_t maxSamples)
 {
-    if (!io || !io->Read32 || !io->Write32 || !words || maxWords == 0u) return 0u;
+    if (!io || !io->Read32 || !io->Write32 || !samples || maxSamples == 0u) return 0u;
+    if (sampleBytes != 2u && sampleBytes != 4u) return 0u;
     uint32_t avail = SunxiI2sHwTxEmptySlots(io);
-    uint32_t n = (avail < maxWords) ? avail : maxWords;
+    uint32_t n = (avail < maxSamples) ? avail : maxSamples;
     for (uint32_t i = 0; i < n; ++i) {
-        io->Write32(io->Context, SUNXI_I2S_TXFIFO, words[i]);
+        const uint32_t value = (sampleBytes == 2u)
+            ? ((const uint16_t *)samples)[i]
+            : ((const uint32_t *)samples)[i];
+        io->Write32(io->Context, SUNXI_I2S_TXFIFO, value);
     }
     return n;
 }

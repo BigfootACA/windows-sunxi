@@ -2,6 +2,9 @@
 /* Asynchronous Media Foundation encoder for A733 VE2. Mapped samples pin
  * their paired input and output pages until the last client releases them. */
 #include "ve_encoder_internal.h"
+#include "ve_encoder_trace.h"
+
+static EncoderTrace trace;
 
 // Keep the caller's original type separate. Removing overrides must restore
 // its exact properties, even after several changes or a rejected trial.
@@ -37,6 +40,8 @@ struct CodecSettings {
             TRY(copy->SetUINT32(MF_MT_AVG_BITRATE,4000000));
         if (gop) TRY(copy->SetUINT32(MF_MT_MAX_KEYFRAME_SPACING,gop));
         TRY(Parse(copy.Get(),true,fmt));
+        // Report the spacing in use, not the one asked for.
+        if (fmt->gopSet) TRY(copy->SetUINT32(MF_MT_MAX_KEYFRAME_SPACING,fmt->gop));
         *type=copy.Detach();
         return S_OK;
     }
@@ -58,6 +63,10 @@ class Encoder final : public CodecEvents, public IMFTransform, public ISunxiVeMa
     Format in, out, queuedFormat;
     Slot slot;
     bool started = false, requested = false, drain = false;
+    // The last request was still open when the drain began. A pipeline that
+    // changes the format in mid-stream drains, sets the types and then answers
+    // that request, without announcing a new stream.
+    bool credit = false;
     bool forceNext = false, forceQueued = false;
     bool marker = false;
     UINT64 markerValue = 0;
@@ -90,9 +99,9 @@ class Encoder final : public CodecEvents, public IMFTransform, public ISunxiVeMa
             UINT64 limit=33554432ull*dst->num/dst->den;
             v[Rate].maximum=limit>UINT_MAX ? UINT_MAX : UINT32(limit);
         }
-        bool intraOnly=(src && src->outputQueue) || (dst && (dst->w>SUNXI_VE_ENC_GOP_MAX_WIDTH ||
-            dst->h>SUNXI_VE_ENC_GOP_MAX_HEIGHT || (!dst->hevc && dst->profile!=77)));
-        v[Gop]={dst ? dst->gop : cfg.gop ? cfg.gop : 1u,src && src->scan ? 2u : 1u,
+        bool intraOnly=(src && src->outputQueue) || (dst && (dst->jpeg || dst->profile==66 ||
+            dst->w>SUNXI_VE_ENC_GOP_MAX_WIDTH || dst->h>SUNXI_VE_ENC_GOP_MAX_HEIGHT));
+        v[Gop]={dst ? dst->gop : cfg.gop ? cfg.gop : SUNXI_VE_ENC_GOP_MAX,src && src->scan ? 2u : 1u,
                 intraOnly ? 1u : SUNXI_VE_ENC_GOP_MAX};
         v[Quality]={dst ? (dst->jpeg ? dst->quality : 0u) : cfg.quality ? cfg.quality : 80u,1,100};
         v[Force]={force ? 1u : 0u,0,1};
@@ -108,6 +117,9 @@ class Encoder final : public CodecEvents, public IMFTransform, public ISunxiVeMa
         }
     }
 
+    // A client may ask before it unlocks the transform. The transcode API
+    // does, and takes a refusal as "this encoder cannot do it".
+    HRESULT Alive() const { return stopped ? MF_E_SHUTDOWN : S_OK; }
     HRESULT Check() const
     {
         if (stopped) return MF_E_SHUTDOWN;
@@ -116,6 +128,7 @@ class Encoder final : public CodecEvents, public IMFTransform, public ISunxiVeMa
     HRESULT Signal(MediaEventType event)
     {
         ComPtr<IMFMediaEvent> e;
+        trace.Write("event %lu",(unsigned long)event);
         TRY(MFCreateMediaEvent(event,GUID_NULL,S_OK,nullptr,&e));
         if (event == METransformNeedInput) TRY(e->SetUINT32(MF_EVENT_MFT_INPUT_STREAM_ID,0));
         if (event == METransformMarker) TRY(e->SetUINT64(MF_EVENT_MFT_CONTEXT,markerValue));
@@ -142,20 +155,37 @@ class Encoder final : public CodecEvents, public IMFTransform, public ISunxiVeMa
         pending = nullptr;
         queued.Reset();
         ready.Reset();
-        started = drain = requested = marker = false;
+        started = drain = requested = marker = credit = false;
         ClearForce();
         forceQueued = false;
         slot.ResetRate();
     }
+    // A test may name the format alone. Take the size and rate it leaves out
+    // from the types in use, so that the answer is about the format.
+    static HRESULT Complete(IMFMediaType *type,const Format &f,IMFMediaType **full) {
+        UINT32 w=0,h=0;
+        ComPtr<IMFMediaType> copy;
+        TRY(MFCreateMediaType(&copy));
+        TRY(type->CopyAllItems(copy.Get()));
+        if (f.w && MFGetAttributeSize(type,MF_MT_FRAME_SIZE,&w,&h)==MF_E_ATTRIBUTENOTFOUND)
+            TRY(MFSetAttributeSize(copy.Get(),MF_MT_FRAME_SIZE,f.w,f.h));
+        if (f.w && MFGetAttributeRatio(type,MF_MT_FRAME_RATE,&w,&h)==MF_E_ATTRIBUTENOTFOUND)
+            TRY(MFSetAttributeRatio(copy.Get(),MF_MT_FRAME_RATE,f.num,f.den));
+        *full=copy.Detach();
+        return S_OK;
+    }
     HRESULT Set(bool encode, DWORD id, IMFMediaType *type, DWORD flags)
     {
         Guard g(lock);
-        TRY(Check());
+        TRY(encode ? Alive() : Check());
         if (id) return MF_E_INVALIDSTREAMNUMBER;
         if (flags & ~MFT_SET_TYPE_TEST_ONLY) return E_INVALIDARG;
-        if (pending || ready || started) return MF_E_TRANSFORM_CANNOT_CHANGE_MEDIATYPE_WHILE_PROCESSING;
+        // A test changes nothing and is answered at any time.
+        if (!flags && (pending || ready || started))
+            return MF_E_TRANSFORM_CANNOT_CHANGE_MEDIATYPE_WHILE_PROCESSING;
         Format format;
-        ComPtr<IMFMediaType> copy, base;
+        ComPtr<IMFMediaType> copy, base, full;
+        if (type && flags) { TRY(Complete(type,encode ? in : out,&full)); type=full.Get(); }
         if (type) {
             if (encode) {
                 TRY(settings.Apply(type,&copy,&format));
@@ -166,7 +196,13 @@ class Encoder final : public CodecEvents, public IMFTransform, public ISunxiVeMa
             } else TRY(Parse(type,false,&format));
             const Format &other = encode ? in : out;
             const Format &src = encode ? in : format;
-            const Format &dst = encode ? format : out;
+            Format dst = encode ? format : out;
+            // The output queue takes IDR pictures only. Give up a GOP nobody asked for.
+            if (src.outputQueue && (encode ? input : output) && !dst.gopSet) {
+                dst.gop=1;
+                if (encode) format.gop=1;
+                else if (!flags) out.gop=1;
+            }
             if (src.outputQueue && (encode ? input : output) && (dst.jpeg || dst.gop!=1))
                 return MF_E_INVALIDMEDIATYPE;
             if (src.scan && (encode ? input : output) && (encode ? format : out).gop<2)
@@ -190,7 +226,7 @@ class Encoder final : public CodecEvents, public IMFTransform, public ISunxiVeMa
     HRESULT Type(bool encode, bool available, DWORD id, DWORD index, IMFMediaType **result)
     {
         Guard g(lock);
-        TRY(Check());
+        TRY(encode!=available ? Alive() : Check());
         if (!result) return E_POINTER;
         *result = nullptr;
         if (id) return MF_E_INVALIDSTREAMNUMBER;
@@ -205,6 +241,12 @@ class Encoder final : public CodecEvents, public IMFTransform, public ISunxiVeMa
         } else {
             TRY(type->SetGUID(MF_MT_MAJOR_TYPE,MFMediaType_Video));
             const GUID &codec=index==2 ? MFVideoFormat_MJPG : index==1 ? MFVideoFormat_HEVC : MFVideoFormat_H264;
+            // Offer the codec in use as it was set. A pipeline that picks its
+            // new type from this list otherwise loses the bitrate and profile.
+            GUID current{};
+            if (encode && baseOutput && SUCCEEDED(baseOutput->GetGUID(MF_MT_SUBTYPE,&current)) &&
+                current==codec)
+                TRY(baseOutput->CopyAllItems(type.Get()));
             TRY(type->SetGUID(MF_MT_SUBTYPE,encode ? codec : MFVideoFormat_NV12));
             if (encode && index==2) TRY(type->SetUINT32(MF_MT_ALL_SAMPLES_INDEPENDENT,TRUE));
             TRY(type->SetUINT32(MF_MT_INTERLACE_MODE,MFVideoInterlace_Progressive));
@@ -232,7 +274,7 @@ public:
         TRY(attrs->SetUINT32(MF_TRANSFORM_ASYNC, TRUE));
         TRY(attrs->SetUINT32(MF_SA_D3D11_AWARE, TRUE));
         TRY(attrs->SetGUID(MFT_TRANSFORM_CLSID_Attribute,CLSID_SunxiVeH264Encoder));
-        return attrs->SetString(MFT_FRIENDLY_NAME_Attribute,L"Sunxi VE2 H.264 / HEVC / MJPEG Encoder");
+        return attrs->SetString(MFT_FRIENDLY_NAME_Attribute,L"Allwinner VE2 H.264 / HEVC / MJPEG Encoder");
     }
     STDMETHODIMP QueryInterface(REFIID id, void **p) override
     {
@@ -267,6 +309,7 @@ public:
         ComPtr<IMFMediaType> type;
         if (baseOutput) TRY(next.Apply(baseOutput.Get(),&type,&parsed));
         if (type && input && in.scan && parsed.gop<2) return MF_E_INVALIDMEDIATYPE;
+        if (type && input && in.outputQueue && !parsed.gopSet) parsed.gop=1;
         if (type && input && in.outputQueue && (parsed.jpeg || parsed.gop!=1)) return MF_E_INVALIDMEDIATYPE;
         const UINT mask=Current().Diff(Snapshot(next,input ? &in : nullptr,type ? &parsed : nullptr,
                                                 !defaults && forceNext));
@@ -283,7 +326,9 @@ public:
     }
     STDMETHODIMP IsSupported(const GUID *key) override {
         if (!key) return E_POINTER;
-        return Index(*key)<List ? S_OK : S_FALSE;
+        if (Index(*key)<List) return S_OK;
+        trace.Write("property %08lx is not supported",(unsigned long)key->Data1);
+        return S_FALSE;
     }
     STDMETHODIMP IsModifiable(const GUID *key) override {
         Guard g(lock);
@@ -343,6 +388,12 @@ public:
         return Change(key,v,nullptr,nullptr);
     }
     HRESULT Change(const GUID *key,VARIANT *v,GUID **changed,ULONG *count) {
+        const HRESULT hr=Apply(key,v,changed,count);
+        if (key && v) trace.Write("property %08lx = %lu (vt %u) -> 0x%08lx",(unsigned long)key->Data1,
+                                  V_VT(v)==VT_UI4 ? V_UI4(v) : 0ul,V_VT(v),(unsigned long)hr);
+        return hr;
+    }
+    HRESULT Apply(const GUID *key,VARIANT *v,GUID **changed,ULONG *count) {
         if (!key || !v) return E_POINTER;
         if (IsSupported(key)!=S_OK) return E_NOTIMPL;
         if (V_VT(v)!=VT_UI4) return E_INVALIDARG;
@@ -372,8 +423,9 @@ public:
             if (!x) return E_INVALIDARG;
             next.bps=x;
         } else {
-            if (!x || x>SUNXI_VE_ENC_GOP_MAX) return E_INVALIDARG;
-            next.gop=x;
+            // Zero leaves the choice to the encoder. Browsers and recorders
+            // ask for seconds between key frames: give the longest we have.
+            next.gop=x>SUNXI_VE_ENC_GOP_MAX ? SUNXI_VE_ENC_GOP_MAX : x;
         }
         return Configure(next,changed,count,false,true);
     }
@@ -473,8 +525,16 @@ public:
     STDMETHODIMP AddInputStreams(DWORD,DWORD *) override { return E_NOTIMPL; }
     STDMETHODIMP GetInputAvailableType(DWORD id,DWORD i,IMFMediaType **t) override { return Type(false,true,id,i,t); }
     STDMETHODIMP GetOutputAvailableType(DWORD id,DWORD i,IMFMediaType **t) override { return Type(true,true,id,i,t); }
-    STDMETHODIMP SetInputType(DWORD i,IMFMediaType *t,DWORD f) override { return Set(false,i,t,f); }
-    STDMETHODIMP SetOutputType(DWORD i,IMFMediaType *t,DWORD f) override { return Set(true,i,t,f); }
+    STDMETHODIMP SetInputType(DWORD i,IMFMediaType *t,DWORD f) override {
+        const HRESULT hr=Set(false,i,t,f);
+        trace.Type("input type",t,f,hr);
+        return hr;
+    }
+    STDMETHODIMP SetOutputType(DWORD i,IMFMediaType *t,DWORD f) override {
+        const HRESULT hr=Set(true,i,t,f);
+        trace.Type("output type",t,f,hr);
+        return hr;
+    }
     STDMETHODIMP GetInputCurrentType(DWORD id,IMFMediaType **t) override { return Type(false,false,id,0,t); }
     STDMETHODIMP GetOutputCurrentType(DWORD id,IMFMediaType **t) override { return Type(true,false,id,0,t); }
     STDMETHODIMP GetInputStatus(DWORD id,DWORD *flags) override
@@ -482,7 +542,7 @@ public:
         Guard g(lock); TRY(Check());
         if (id) return MF_E_INVALIDSTREAMNUMBER;
         if (!flags) return E_POINTER;
-        *flags = requested && (!in.outputQueue || slot.CanQueue()) ? MFT_INPUT_STATUS_ACCEPT_DATA : 0;
+        *flags = (requested || (credit && !drain)) && (!in.outputQueue || slot.CanQueue()) ? MFT_INPUT_STATUS_ACCEPT_DATA : 0;
         return S_OK;
     }
     STDMETHODIMP GetOutputStatus(DWORD *flags) override
@@ -496,6 +556,12 @@ public:
     STDMETHODIMP ProcessEvent(DWORD,IMFMediaEvent *) override { return E_NOTIMPL; }
     STDMETHODIMP ProcessMessage(MFT_MESSAGE_TYPE msg, ULONG_PTR arg) override
     {
+        const HRESULT hr=Message(msg,arg);
+        trace.Write("message 0x%08x -> 0x%08lx",(unsigned)msg,(unsigned long)hr);
+        return hr;
+    }
+    HRESULT Message(MFT_MESSAGE_TYPE msg, ULONG_PTR arg)
+    {
         Guard g(lock); TRY(Check());
         switch (msg) {
         case MFT_MESSAGE_SET_D3D_MANAGER:
@@ -505,7 +571,7 @@ public:
         case MFT_MESSAGE_NOTIFY_START_OF_STREAM:
             if (!input || !output) return MF_E_TRANSFORM_TYPE_NOT_SET;
             if (drain) return MF_E_NOTACCEPTING;
-            started = true;
+            started = true; credit = false;
             return Pump();
         case MFT_MESSAGE_NOTIFY_END_OF_STREAM:
             requested = started = false;
@@ -515,7 +581,7 @@ public:
         case MFT_MESSAGE_COMMAND_FLUSH:
             Reset(); return S_OK;
         case MFT_MESSAGE_COMMAND_DRAIN:
-            requested = false; drain = true; return Pump();
+            credit = requested; requested = false; drain = true; return Pump();
         case MFT_MESSAGE_COMMAND_MARKER:
             if (marker) return MF_E_NOTACCEPTING;
             marker = true; markerValue = arg; return Pump();
@@ -535,12 +601,19 @@ public:
     }
     STDMETHODIMP ProcessInput(DWORD id,IMFSample *s,DWORD flags) override
     {
+        const HRESULT hr=Input(id,s,flags);
+        if (FAILED(hr)) trace.Write("input sample -> 0x%08lx (requested %d drain %d pending %d ready %d)",
+                                    (unsigned long)hr,requested,drain,pending!=nullptr,ready!=nullptr);
+        return hr;
+    }
+    HRESULT Input(DWORD id,IMFSample *s,DWORD flags)
+    {
         Guard g(lock); TRY(Check());
         if (id) return MF_E_INVALIDSTREAMNUMBER;
         if (!s) return E_POINTER;
         if (flags) return E_INVALIDARG;
         if (!input || !output) return MF_E_TRANSFORM_TYPE_NOT_SET;
-        if (!requested || drain || pending || ready) return MF_E_NOTACCEPTING;
+        if ((!requested && !credit) || drain || pending || ready) return MF_E_NOTACCEPTING;
         if (in.outputQueue && !slot.CanQueue()) return MF_E_NOTACCEPTING;
         TRY(slot.Validate(s));
         ComPtr<IMFAsyncResult> job;
@@ -551,7 +624,8 @@ public:
         forceQueued = forceNext;
         queuedFormat = out;
         ClearForce();
-        requested = false;
+        requested = credit = false;
+        started = true;
         queued = s;
         pending = job.Get();
         return S_OK;

@@ -38,12 +38,13 @@
 #define IOMMU_USED_INSTANCE         1u
 #define IOMMU_FIRST_USED_MASTER     (IOMMU_USED_INSTANCE * 6u)
 /*
- * Instance 0 opt-in (camera, 2026-12-13; DEFAULT OFF, never tried on a board).
- * Parameters\Instance0 = 1, or Parameters\Instance0Once = 1 (cleared and
- * flushed before the first instance-0 register is written, as EnableOnce),
- * lets SetTranslation switch CSI (1), ISP (2) and VE_ENC (3). Without it
- * those masters are refused (STATUS_NOT_SUPPORTED) and instance 0 is not
- * touched at all, as before.
+ * Instance 0. SetTranslation may switch VE_ENC (3), the encoder asks when it
+ * finds no contiguous memory, and CSI (1), the camera: both verified on boards.
+ * ISP (2) was never tried. It needs Parameters\Instance0 = 1,
+ * or Parameters\Instance0Once = 1 (cleared and flushed before the first
+ * instance-0 register is written, as EnableOnce). Parameters\Instance0 = 0
+ * refuses all three. A refused master gets STATUS_NOT_SUPPORTED, and
+ * instance 0 is not touched at all.
  *
  * Preconditions, all the caller's (sunxi_vin_camera for CSI):
  *  - the master's power domain (PCK_VI for CSI/ISP, PCK_VE_ENC) is on and its
@@ -58,16 +59,18 @@
  * under that master's power), so it is never on while PCK_VI may be off.
  * Its global registers (enable, TTB, invalidation, interrupts) are written
  * then too; the BSP writes those of both instances without powering any
- * master (sunxi_tlb_invalid_locked, WRITE_EQUAL_REG). ISP's and VE_ENC's
- * micro TLBs are never written unless their own driver asks: if their reset
- * bypass bit were 0 they would translate while instance 0 is on, so nothing
- * may run them meanwhile without switching them first.
+ * master (sunxi_tlb_invalid_locked, WRITE_EQUAL_REG). Another master's
+ * micro TLB is never written unless its own driver asks: if its reset
+ * bypass bit were 0 it would translate while instance 0 is on. The trace
+ * SunxiIommuTranslation shows the bit found at each switch-on (BypassFound).
  */
 #define IOMMU_INSTANCE0_MASTERS     ((1u << SUNXI_IOMMU_MASTER_CSI) | (1u << SUNXI_IOMMU_MASTER_ISP) | \
                                      (1u << SUNXI_IOMMU_MASTER_VE_ENC))
 #define IOMMU_INST0_UNDECIDED       0u
 #define IOMMU_INST0_ALLOWED         1u
 #define IOMMU_INST0_REFUSED         2u
+#define IOMMU_INST0_DEFAULT         3u      /* IOMMU_INST0_DEFAULT_MASTERS only */
+#define IOMMU_INST0_DEFAULT_MASTERS ((1u << SUNXI_IOMMU_MASTER_CSI) | (1u << SUNXI_IOMMU_MASTER_VE_ENC))
 #define IOMMU_INSTANCE_BYTES        0x10000u
 #define IOMMU_MASTERS_PER_INSTANCE  6u
 
@@ -154,6 +157,7 @@ typedef struct _IOMMU_DEVICE {
     BOOLEAN Enabled;                /* instance 1 enabled by this driver */
     BOOLEAN Enabled0;               /* instance 0 enabled (opt-in, while one of its masters translates) */
     ULONG Inst0State;               /* IOMMU_INST0_*, decided once under Inst0Lock */
+    ULONG Inst0BypassFound;         /* micro TLB bypass bit an instance-0 master had before its last switch-on */
     KMUTEX Inst0Lock;               /* passive: the opt-in decision and instance 0 up / down */
 
     WDFSPINLOCK IntLock;            /* both interrupts' lock: register sequences (invalidation, bypass) */
@@ -393,23 +397,23 @@ static NTSTATUS IfMapIdentity(_In_ PVOID Context, _In_ ULONGLONG Phys, _In_ ULON
  * key flushed first, so a bring-up that hangs the machine is not repeated at
  * the next boot). Asked once per driver load, at the first Translate = TRUE.
  */
-static BOOLEAN Instance0OptIn(VOID)
+static ULONG Instance0OptIn(VOID)
 {
     WDFKEY key = NULL;
-    BOOLEAN allow = FALSE;
+    ULONG allow = IOMMU_INST0_DEFAULT;
     if (!NT_SUCCESS(WdfDriverOpenParametersRegistryKey(WdfGetDriver(), KEY_READ | KEY_WRITE, WDF_NO_OBJECT_ATTRIBUTES,
                                                        &key))) {
-        return FALSE;
+        return allow;
     }
     DECLARE_CONST_UNICODE_STRING(allowName, L"Instance0");
     DECLARE_CONST_UNICODE_STRING(onceName, L"Instance0Once");
     ULONG value = 0u;
-    if (NT_SUCCESS(WdfRegistryQueryULong(key, &allowName, &value)) && value != 0u) {
-        allow = TRUE;
+    if (NT_SUCCESS(WdfRegistryQueryULong(key, &allowName, &value))) {
+        allow = value != 0u ? IOMMU_INST0_ALLOWED : IOMMU_INST0_REFUSED;
     } else if (NT_SUCCESS(WdfRegistryQueryULong(key, &onceName, &value)) && value != 0u) {
         if (NT_SUCCESS(WdfRegistryAssignULong(key, &onceName, 0u)) &&
             NT_SUCCESS(ZwFlushKey(WdfRegistryWdmGetHandle(key)))) {
-            allow = TRUE;
+            allow = IOMMU_INST0_ALLOWED;
         }
     }
     WdfRegistryClose(key);
@@ -494,6 +498,7 @@ static NTSTATUS Instance0SwitchLocked(IOMMU_DEVICE *d, ULONG m, BOOLEAN translat
                Rd(d, 0u, MIC(SUNXI_IOMMU_MASTER_USB, MIC_BYP)) != 1u) {
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     }
+    d->Inst0BypassFound = Rd(d, 0u, MIC(m, MIC_BYP)) & 1u;
     Wr(d, 0u, MIC(m, MIC_INT_ENABLE), 1u);
     Wr(d, 0u, MIC(m, MIC_BYP), 0u);
     if (Rd(d, 0u, MIC(m, MIC_BYP)) != 0u) {
@@ -515,11 +520,13 @@ static NTSTATUS SetTranslationInstance0(IOMMU_DEVICE *d, ULONG Master, BOOLEAN T
     KeWaitForSingleObject(&d->Inst0Lock, Executive, KernelMode, FALSE, NULL);
     if (Translate) {
         if (d->Inst0State == IOMMU_INST0_UNDECIDED) {
-            d->Inst0State = Instance0OptIn() ? IOMMU_INST0_ALLOWED : IOMMU_INST0_REFUSED;
+            d->Inst0State = Instance0OptIn();
             TraceLoggingWrite(SunxiTrace, "SunxiIommuInstance0",
-                TraceLoggingBoolean(d->Inst0State == IOMMU_INST0_ALLOWED, "Allowed"));
+                TraceLoggingBoolean(d->Inst0State == IOMMU_INST0_ALLOWED, "Allowed"),
+                TraceLoggingUInt32(d->Inst0State, "State"));
         }
-        if (d->Inst0State != IOMMU_INST0_ALLOWED) {
+        if (d->Inst0State != IOMMU_INST0_ALLOWED &&
+            !(d->Inst0State == IOMMU_INST0_DEFAULT && (IOMMU_INST0_DEFAULT_MASTERS & (1u << Master)))) {
             status = STATUS_NOT_SUPPORTED;
         }
     }
@@ -527,6 +534,7 @@ static NTSTATUS SetTranslationInstance0(IOMMU_DEVICE *d, ULONG Master, BOOLEAN T
     if (NT_SUCCESS(status)) status = Instance0SwitchLocked(d, Master, Translate);
     const ULONG mask = d->TranslatedMasters;
     const BOOLEAN on = d->Enabled0;
+    const ULONG found = d->Inst0BypassFound;
     UnlockRegs(d);
     KeReleaseMutex(&d->Inst0Lock, FALSE);
     TraceLoggingWrite(SunxiTrace, "SunxiIommuTranslation",
@@ -534,6 +542,7 @@ static NTSTATUS SetTranslationInstance0(IOMMU_DEVICE *d, ULONG Master, BOOLEAN T
         TraceLoggingBoolean(Translate, "Translate"),
         TraceLoggingNTStatus(status, "Status"),
         TraceLoggingBoolean(on, "Instance0Enabled"),
+        TraceLoggingUInt32(found, "BypassFound"),
         TraceLoggingHexUInt32(mask, "TranslatedMasters"));
     return status;
 }
@@ -708,16 +717,22 @@ static VOID IommuFreeTables(IOMMU_DEVICE *d)
 }
 
 /*
- * Whether to take the hardware over: Parameters\Enable (default 0), or
- * Parameters\EnableOnce, which is cleared (and the key flushed) before the
- * hardware is touched, so that a start that hangs the machine is not
- * repeated at the next boot. Bring-up only; Enable becomes the default once
- * the IOMMU has been seen to work.
+ * Whether to take the hardware over: yes, unless Parameters\Enable is a DWORD
+ * 0 (the INF sets 1 and keeps an existing value; an offline installer was
+ * seen to write an empty string there, which must not turn the IOMMU off).
+ * With Enable 0, Parameters\EnableOnce turns it on for one boot. EnableOnce is cleared (and the key
+ * flushed) before the hardware is touched, so that a start that hangs the
+ * machine is not repeated at the next boot; it holds for every later start
+ * while the driver stays loaded, as PnP may stop and start the device
+ * again in the same boot.
  */
 static BOOLEAN IommuMayEnable(VOID)
 {
+    static BOOLEAN onceThisBoot = FALSE;
+    if (onceThisBoot) return TRUE;
+
     WDFKEY key = NULL;
-    BOOLEAN enable = FALSE;
+    BOOLEAN enable = TRUE;
     if (!NT_SUCCESS(WdfDriverOpenParametersRegistryKey(WdfGetDriver(), KEY_READ | KEY_WRITE, WDF_NO_OBJECT_ATTRIBUTES,
                                                        &key))) {
         return FALSE;
@@ -725,12 +740,12 @@ static BOOLEAN IommuMayEnable(VOID)
     DECLARE_CONST_UNICODE_STRING(enableName, L"Enable");
     DECLARE_CONST_UNICODE_STRING(onceName, L"EnableOnce");
     ULONG value = 0u;
-    if (NT_SUCCESS(WdfRegistryQueryULong(key, &enableName, &value)) && value != 0u) {
-        enable = TRUE;
-    } else if (NT_SUCCESS(WdfRegistryQueryULong(key, &onceName, &value)) && value != 0u) {
+    if (NT_SUCCESS(WdfRegistryQueryULong(key, &enableName, &value))) enable = value != 0u;
+    if (!enable && NT_SUCCESS(WdfRegistryQueryULong(key, &onceName, &value)) && value != 0u) {
         if (NT_SUCCESS(WdfRegistryAssignULong(key, &onceName, 0u)) &&
             NT_SUCCESS(ZwFlushKey(WdfRegistryWdmGetHandle(key)))) {
             enable = TRUE;
+            onceThisBoot = TRUE;
         }
     }
     WdfRegistryClose(key);
@@ -774,15 +789,10 @@ static NTSTATUS IommuPrepare(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST Raw, _In_ 
 
     /*
      * The interrupts are connected only after this: no lock. Every master
-     * is bypassed (the reset state, as found at hand-off); the micro TLB
-     * registers are not touched here at all.
-     */
-    /*
-     * Every master of the instance explicitly bypassed before it is
-     * enabled: the reset value of a micro TLB's bypass bit is not 1 for all
-     * of them (with only VE_DEC0's checked, enabling 1.0.0.2 turned the
-     * HDMI output black: DE0 went through the empty page table). All six
-     * sit in powered domains (VE_DEC, DE_SYS); the BSP writes them too.
+     * of the instance is explicitly bypassed before it is enabled. The reset
+     * value found so far is bypass for all six (BypassBits 0x3F), but one
+     * that is not would go through the empty page table. All of them sit in
+     * powered domains (VE_DEC, DE_SYS); the BSP writes them too.
      */
     ULONG byp = 0u;
     for (ULONG m = 0u; m < IOMMU_MASTERS_PER_INSTANCE; ++m) {
