@@ -26,4 +26,5 @@ Legend: ✅ Board-verified · 🟡 Build-only / Partial · 🚧 In progress · �
 
 ## Known Limitations & Notes
 
-- Board regression completed on CM-A7 A55 build; A53 build and A7Z board verification pending.
+- The full regression ran on the CM-A7 with the A55 build. On the A7Z, Windows ML (CPU fallback off, 108/108) and the `--kmt` probe (16668 values, 0 mismatches) pass; the other tests and the A53 build are pending.
+- The Windows ML catalog lists the NPU only after the optional framework package (`drivers/sunxi_vivante_npu/winml_ep/package`) is installed; without it, an application has to register the `sunxi_npu_ep.dll` that comes with the driver.

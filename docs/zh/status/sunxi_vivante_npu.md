@@ -26,4 +26,5 @@
 
 ## 已知限制与备注
 
-- 当前仅 CM-A7 A55 构建完成实机回归，A53 构建与 A7Z 实机验证待补。
+- 完整回归在 CM-A7 的 A55 构建上完成。A7Z 已实测 Windows ML（CPU 回退关闭，108/108）和 `--kmt` 探针（16668 个值，0 差异），其余项目与 A53 构建待补。
+- Windows ML 目录只有在安装可选的框架包（`drivers/sunxi_vivante_npu/winml_ep/package`）之后才会列出 NPU；未安装时，应用需自行注册驱动附带的 `sunxi_npu_ep.dll`。

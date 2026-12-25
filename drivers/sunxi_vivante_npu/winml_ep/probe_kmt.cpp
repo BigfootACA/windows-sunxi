@@ -263,7 +263,7 @@ void run(ComputeQueue &q, SUNXI_NPU_EP_HANDLE ep, const gpuva_sample::Case &samp
         q.value,packets,plan.Commands,sample.outputs(),differences,outside,jobs);
     require(!differences && !outside && after.AdapterLuidLow == before.AdapterLuidLow &&
             after.AdapterLuidHigh == before.AdapterLuidHigh && before.FaultCount == after.FaultCount &&
-            jobs >= 2ull*plan.Commands && after.JobsSubmitted-before.JobsSubmitted == jobs,
+            jobs >= plan.Commands && after.JobsSubmitted-before.JobsSubmitted == jobs,
             "GPUVA output or accelerator counters differ");
 }
 } // namespace

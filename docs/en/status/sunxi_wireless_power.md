@@ -19,7 +19,7 @@ Legend: ✅ Board-verified · 🟡 Build-only / Partial · 🚧 In progress · �
 | Feature | Status | Notes |
 |---|---|---|
 | Wireless Module Power-Up Sequencing | ✅ | Reliably powers up the USB1 AIC8800 Wi-Fi + BT module on A7Z |
-| User-Mode Power-Cycle Recovery IOCTL | 🚧 | Planned to expose `WlanCyclePower` for hardware-level recovery after WLAN firmware hangs |
+| User-Mode Power-Cycle Recovery IOCTL | ✅ | `IOCTL_SUNXI_WLAN_POWER_CYCLE` (SYSTEM and administrators only) and its tool `sunxi_wlan_cycle`, used many times on the A7Z: the tool disables the Wi-Fi function, cycles the module power and enables the function when the module is back; Wi-Fi then reconnects by itself. Use the tool rather than the IOCTL alone: that is a surprise removal of the module and has crashed a third-party Wi-Fi driver (`0x139`) |
 
 ## Known Limitations & Notes
 

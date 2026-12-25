@@ -13,11 +13,11 @@
  * coming from pll-gpu; with a PERI0 parent it never leaves OFF.
  *
  * GPU0_CLK[3:0] is NOT a divider (A733 UM V0.91 p.148): it masks N of every
- * 16 cycles. Mask 8 on the firmware's PLL (N 70, P0 2: 910 MHz on the A7Z's
- * 26 MHz DCXO, 840 MHz on 24 MHz) gives half that on average but full-rate
+ * 16 cycles. Mask 8 on the firmware's PLL (N 70, P0 2: 840 MHz, the PLL input
+ * is 24 MHz also with a 26 MHz DCXO) gives half that on average but full-rate
  * edges, beyond the 800 MHz @ 800 mV OPP of the A7Z's bin (vf0400) - the FBC
  * bit errors and fragment lockups of 2026-12-11. Parameters\GpuPllMHz
- * programs the PLL itself to a real clock instead (DCXO * N / M1 / P0, VCO
+ * programs the PLL itself to a real clock instead (24 MHz * N / M1 / P0, VCO
  * 1.26-2.52 GHz) with mask 0.
  *
  * Every wait is bounded and fails closed. GPU MMIO is never read here.

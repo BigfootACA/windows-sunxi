@@ -19,8 +19,8 @@ Legend: ✅ Board-verified · 🟡 Build-only / Partial · 🚧 In progress · �
 | Feature | Status | Notes |
 |---|---|---|
 | UFSHCI 2.x/3.x Host & Windows Boot Disk | ✅ | Installs and boots Windows 11 ARM64 reliably over HS-G3 Rate B 2-lane link on A7Z |
-| TRIM / UNMAP & Throughput Tuning | 🚧 | TRIM verified and sequential write improved; 4K QD32 random write optimization ongoing |
-| Crash Dump / Hibernate Path | ⏸️ | Embedded signing completed; A7Z UFS crash-dump write verification deferred |
+| TRIM / UNMAP & Throughput Tuning | ✅ | TRIM verified; unbuffered file I/O on the A7Z (64 GB UFS, HS-G3B, two lanes): 1 MB sequential read `957 MB/s` (QD8), sequential write `175 MB/s`, 4K random read `50.9K IOPS`, 4K random write `22.8K IOPS` (QD32). Sequential write does not change with queue depth: the storage chip is the limit |
+| Crash Dump / Hibernate Path | 🟡 | A7Z: a forced crash writes a minidump and a kernel dump (4 GB RAM, 706 MB `MEMORY.DMP`) to UFS and the board restarts by itself. Full dumps and hibernation are not tested |
 
 ## Known Limitations & Notes
 

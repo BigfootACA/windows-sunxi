@@ -19,8 +19,8 @@
 | 子功能 | 状态 | 说明 |
 |---|---|---|
 | UFSHCI 2.x/3.x 主机控制与系统盘启动 | ✅ | A7Z 上 HS-G3 Rate B 双通道稳定安装并引导 Windows 11 ARM64 |
-| TRIM / UNMAP 与吞吐性能调优 | 🚧 | TRIM 功能正常、顺序写性能回升，4K QD32 随机写性能仍在持续优化 |
-| 内核崩溃转储（Crash Dump / Hibernate）路径 | ⏸️ | 驱动已补齐嵌入签名，待 A7Z UFS 专项板测验证转储写入 |
+| TRIM / UNMAP 与吞吐性能调优 | ✅ | TRIM 功能正常；A7Z（64 GB UFS，HS-G3B 双通道）无缓存文件实测：1 MB 顺序读 `957 MB/s`（QD8）、顺序写 `175 MB/s`、4K 随机读 `50.9K IOPS`、4K 随机写 `22.8K IOPS`（QD32）。顺序写不随队列深度变化，受限于存储颗粒 |
+| 内核崩溃转储（Crash Dump / Hibernate）路径 | 🟡 | A7Z 实测：强制崩溃后小型转储和内核转储（4 GB 内存，706 MB `MEMORY.DMP`）都能写入 UFS，板子自行重启。完整转储与休眠尚未测试 |
 
 ## 已知限制与备注
 

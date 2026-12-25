@@ -21,7 +21,7 @@ Legend: ✅ Board-verified · 🟡 Build-only / Partial · 🚧 In progress · �
 | Clock, Reset, Power-Domain & Regulator Leasing | ✅ | Provides unified on-demand clock/power gating for GPU, VE, NPU, storage & peripherals with `DisableMask` rollback |
 | CPU Cluster, GPU & VE Dynamic Frequency Scaling (DVFS) | ✅ | Supports A76/A55 clusters, PowerVR GPU & Cedar VE 600 MHz scaling with thermal zone integration |
 | DRAM / DSU / NSI Dynamic Scaling (DMC DVFS) | 🚧 | 1-hour stress test & NSI scaling pass (idle polling cut ~74%); board power profiling in progress |
-| NSI Bandwidth / QoS Control | 🟡 | Implemented and build-verified; dedicated board tuning pending |
+| NSI Bandwidth / QoS Control | 🟡 | Bus priorities are set by the firmware at hand-off; the driver takes no part. On the A7Z all 11 ports (display, e-ink, deinterlacer, G2D, three VE ports, ISP, CSI and both IOMMUs) now get the values of the device tree. Earlier firmware wrote only the two IOMMU ports and took the others for powered off. The gain under load is small: with the GPU busy, the 1080p encode engine time per frame drops by about 0.4%, and the GPU scores stay the same. Not yet written to UFS; CM-A7 / A7A not tested |
 
 ## Known Limitations & Notes
 
