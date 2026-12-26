@@ -515,10 +515,11 @@ static void Test_W5_OpenCL()
 
     cl_platform_id plat = nullptr; cl_uint nPlat = 0;
     cl_device_id dev = nullptr; cl_uint nDev = 0;
-    char devName[128] = {};
+    char devName[128] = {}, drvVer[64] = {};
     cl_int st = (pGetPlatforms && pGetDevices && pGetDevInfo) ? pGetPlatforms(1, &plat, &nPlat) : -999;
     if (st == 0 && nPlat > 0) st = pGetDevices(plat, (1ULL << 2) /* CL_DEVICE_TYPE_GPU */, 1, &dev, &nDev);
     if (st == 0 && nDev > 0) pGetDevInfo(dev, 0x102B /* CL_DEVICE_NAME */, sizeof(devName), devName, nullptr);
+    if (st == 0 && nDev > 0) pGetDevInfo(dev, 0x102D /* CL_DRIVER_VERSION */, sizeof(drvVer), drvVer, nullptr);
 
     bool computeOk = false;
     int badCount = -1;
@@ -553,7 +554,7 @@ static void Test_W5_OpenCL()
     }
     bool isPvr = (std::strstr(devName, "PowerVR") != nullptr);
     char msg[256];
-    std::snprintf(msg, sizeof(msg), "dev='%s' st=%d bad=%d/256", devName, (int)st, badCount);
+    std::snprintf(msg, sizeof(msg), "dev='%s' ver='%s' st=%d bad=%d/256", devName, drvVer, (int)st, badCount);
     Record(isPvr && computeOk, "W5_OpenCL_ICD_CDM", msg);
     FreeLibrary(mod);
 }

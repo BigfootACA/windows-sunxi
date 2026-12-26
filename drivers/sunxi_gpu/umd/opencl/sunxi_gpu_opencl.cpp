@@ -102,13 +102,43 @@ bool EnsureBridge()
    return g_Bridge.ok;
 }
 
+/* CL_DRIVER_VERSION: the version of the installed driver package, which Windows
+ * keeps in the display class key of our device. False: OUT is left alone. */
+static bool ReadDriverVersion(char *out, size_t size)
+{
+   static const char kClass[] = "SYSTEM\\CurrentControlSet\\Control\\Class\\"
+                                "{4d36e968-e325-11ce-bfc1-08002be10318}";
+   static const char kDevice[] = "ACPI\\RADXA80";
+   HKEY cls;
+   if (RegOpenKeyExA(HKEY_LOCAL_MACHINE, kClass, 0, KEY_READ, &cls) != ERROR_SUCCESS)
+      return false;
+   bool found = false;
+   for (DWORD i = 0; !found; i++) {
+      char sub[256], id[128], version[64];
+      DWORD n = sizeof(sub);
+      if (RegEnumKeyExA(cls, i, sub, &n, nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS)
+         break;
+      n = sizeof(id);
+      if (RegGetValueA(cls, sub, "MatchingDeviceId", RRF_RT_REG_SZ, nullptr, id, &n) != ERROR_SUCCESS ||
+          _strnicmp(id, kDevice, sizeof(kDevice) - 1))
+         continue;
+      n = sizeof(version);
+      if (RegGetValueA(cls, sub, "DriverVersion", RRF_RT_REG_SZ, nullptr, version, &n) != ERROR_SUCCESS)
+         continue;
+      snprintf(out, size, "%s", version);
+      found = true;
+   }
+   RegCloseKey(cls);
+   return found;
+}
+
 void EnsureDeviceInfo()
 {
    if (g_Device.info_valid) return;
    memset(&g_Device.info, 0, sizeof(g_Device.info));
    snprintf(g_Device.info.device_name, sizeof(g_Device.info.device_name),
-            "Imagination PowerVR BXM-4-64 MC1");
-   snprintf(g_Device.info.driver_version, sizeof(g_Device.info.driver_version), "1.0.0.556");
+            "PowerVR BXM-4-64 MC1");
+   snprintf(g_Device.info.driver_version, sizeof(g_Device.info.driver_version), "1.0");
    g_Device.info.max_compute_units = 4;
    g_Device.info.max_work_group_size = 512;
    g_Device.info.max_work_item_sizes[0] = 512;
@@ -128,6 +158,7 @@ void EnsureDeviceInfo()
          g_Bridge.DestroyContext(tmp);
       }
    }
+   ReadDriverVersion(g_Device.info.driver_version, sizeof(g_Device.info.driver_version));
    g_Device.info_valid = true;
 }
 

@@ -68,6 +68,8 @@ Emulated x64 programs (`1.0.0.817`, A7Z): D3D9, D3D11, D3D12, OpenGL and OpenCL 
 
 `1.0.0.821` fixes `VK_ERROR_OUT_OF_DEVICE_MEMORY` in Vulkan command buffers with several thousand draws: the spill and scratch memory of shaders is now shared by the whole command buffer instead of taken anew for every draw. On the A7Z, recording 3000 draws went from about 938 ms to about 28 ms, and 100,000 draws pass. The limit on GPU buffers alive at once rises from 4096 to 16384 for the whole system, and allocating or finding one no longer scans a table; `tests/gpu/g1-vk-many-bo.c` passes with 12,000 allocations at once on ARM64 and 6,000 each on x64 and x86.
 
+`1.0.0.822` corrects what OpenCL reports: the device name is the same as in the other APIs (`PowerVR BXM-4-64 MC1`), and `CL_DRIVER_VERSION` is the version of the installed driver instead of the fixed `1.0.0.556`.
+
 ---
 
 ## 4. Video Acceleration Integration (Cedar VE / DI)
