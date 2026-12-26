@@ -171,10 +171,13 @@ NTSTATUS APIENTRY WddmCreateAllocation(HANDLE hAdapter, DXGKARG_CREATEALLOCATION
             ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(WddmAllocation), kWddmPoolTag));
         if (!alloc) {
             for (UINT j = 0; j < i; ++j) {
-                if (p->pAllocationInfo[j].hAllocation) {
-                    ExFreePoolWithTag(p->pAllocationInfo[j].hAllocation, kWddmPoolTag);
-                    p->pAllocationInfo[j].hAllocation = nullptr;
-                }
+                /* The full way: they are in the token and GDI tables already. */
+                HANDLE made = p->pAllocationInfo[j].hAllocation;
+                DXGKARG_DESTROYALLOCATION undo = {};
+                undo.NumAllocations = 1u;
+                undo.pAllocationList = &made;
+                (void)WddmDestroyAllocation(hAdapter, &undo);
+                p->pAllocationInfo[j].hAllocation = nullptr;
             }
             return STATUS_INSUFFICIENT_RESOURCES;
         }

@@ -55,49 +55,34 @@ WddmAllocation *GdiSurfaceFind(UINT64 token)
     return hit;
 }
 
-/* Mesa VidMm-backed BO registry (SUNXI_WDDM_ALLOC_MESA_BO), protected by g_ShareLock. */
-struct MesaVidMmEntry {
-    UINT64 Token;
-    WddmAllocation *Alloc;
-};
-constexpr ULONG kMesaVidMmEntries = 4096u;
-MesaVidMmEntry g_MesaVidMm[kMesaVidMmEntries];
+/*
+ * Mesa VidMm-backed BOs (SUNXI_WDDM_ALLOC_MESA_BO) by token, protected by
+ * g_ShareLock. Chained through the allocations: any number of them fits.
+ */
+constexpr ULONG kMesaVidMmBits = 12u;
+WddmAllocation *g_MesaVidMm[1u << kMesaVidMmBits];
+
+/* A token is pid << 32 | serial number. */
+static WddmAllocation **MesaVidMmChain(UINT64 token)
+{
+    return &g_MesaVidMm[(token * 0x9E3779B97F4A7C15ULL) >> (64u - kMesaVidMmBits)];
+}
 
 VOID MesaVidMmAddLocked(UINT64 token, WddmAllocation *alloc)
 {
     if (!token || !alloc) return;
-    const ULONG mask = kMesaVidMmEntries - 1u;
-    ULONG idx = static_cast<ULONG>((token ^ (token >> 16)) & mask);
-    for (ULONG i = 0u; i < kMesaVidMmEntries; ++i) {
-        auto &e = g_MesaVidMm[(idx + i) & mask];
-        if (!e.Alloc || e.Token == token) {
-            e.Token = token;
-            e.Alloc = alloc;
-            return;
-        }
-    }
+    WddmAllocation **chain = MesaVidMmChain(token);
+    alloc->MesaNext = *chain;
+    *chain = alloc;
 }
 
 VOID MesaVidMmRemoveLocked(WddmAllocation *alloc)
 {
-    if (!alloc) return;
-    const UINT64 tok = alloc->ShareToken;
-    const ULONG mask = kMesaVidMmEntries - 1u;
-    if (tok) {
-        ULONG idx = static_cast<ULONG>((tok ^ (tok >> 16)) & mask);
-        for (ULONG i = 0u; i < kMesaVidMmEntries; ++i) {
-            auto &e = g_MesaVidMm[(idx + i) & mask];
-            if (e.Alloc == alloc) {
-                e.Token = 0u;
-                e.Alloc = nullptr;
-                return;
-            }
-        }
-    }
-    for (ULONG i = 0u; i < kMesaVidMmEntries; ++i) {
-        if (g_MesaVidMm[i].Alloc == alloc) {
-            g_MesaVidMm[i].Token = 0u;
-            g_MesaVidMm[i].Alloc = nullptr;
+    if (!alloc || !alloc->ShareToken) return;
+    for (WddmAllocation **at = MesaVidMmChain(alloc->ShareToken); *at; at = &(*at)->MesaNext) {
+        if (*at == alloc) {
+            *at = alloc->MesaNext;
+            alloc->MesaNext = nullptr;
             return;
         }
     }
@@ -106,13 +91,9 @@ VOID MesaVidMmRemoveLocked(WddmAllocation *alloc)
 WddmAllocation *MesaVidMmFindLocked(UINT64 token)
 {
     if (!token) return nullptr;
-    const ULONG mask = kMesaVidMmEntries - 1u;
-    ULONG idx = static_cast<ULONG>((token ^ (token >> 16)) & mask);
-    for (ULONG i = 0u; i < kMesaVidMmEntries; ++i) {
-        const auto &e = g_MesaVidMm[(idx + i) & mask];
-        if (e.Alloc && e.Token == token) return e.Alloc;
-    }
-    return nullptr;
+    WddmAllocation *alloc = *MesaVidMmChain(token);
+    while (alloc && alloc->ShareToken != token) alloc = alloc->MesaNext;
+    return alloc;
 }
 
 /*

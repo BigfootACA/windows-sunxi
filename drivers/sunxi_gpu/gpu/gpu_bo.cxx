@@ -16,11 +16,34 @@ static bool IsPidDead(HANDLE pid)
 
 SUNXI_GPU_BO *FindBoLocked(SUNXI_GPU_MEM_MGR *mgr, ULONG handle)
 {
-    if (!handle) return nullptr;
-    for (ULONG i = 0; i < SUNXI_GPU_MAX_BOS; ++i) {
-        if (mgr->Bos[i].InUse && mgr->Bos[i].Handle == handle) return &mgr->Bos[i];
-    }
-    return nullptr;
+    SUNXI_GPU_BO *bo = &mgr->Bos[handle & (SUNXI_GPU_MAX_BOS - 1u)];
+    return (handle && bo->InUse && bo->Handle == handle) ? bo : nullptr;
+}
+
+/* A zeroed entry with a new handle, or null when the table is full. */
+SUNXI_GPU_BO *AllocBoEntryLocked(SUNXI_GPU_MEM_MGR *mgr)
+{
+    ULONG i = mgr->BoFree;
+    while (i < SUNXI_GPU_MAX_BOS && mgr->Bos[i].InUse) ++i;
+    mgr->BoFree = i;
+    if (i == SUNXI_GPU_MAX_BOS) return nullptr;
+    mgr->BoFree = i + 1u;
+    if (mgr->BoEnd <= i) mgr->BoEnd = i + 1u;
+    mgr->BoSerial = (mgr->BoSerial < SUNXI_GPU_BO_SERIAL_MAX) ? mgr->BoSerial + 1u : 1u;
+    SUNXI_GPU_BO *bo = &mgr->Bos[i];
+    RtlZeroMemory(bo, sizeof(*bo));
+    bo->InUse = true;
+    bo->Handle = (mgr->BoSerial << SUNXI_GPU_BO_INDEX_BITS) | i;
+    return bo;
+}
+
+/* The entry only: what it stood for is gone already. */
+VOID FreeBoEntryLocked(SUNXI_GPU_MEM_MGR *mgr, SUNXI_GPU_BO *bo)
+{
+    const ULONG i = static_cast<ULONG>(bo - mgr->Bos);
+    RtlZeroMemory(bo, sizeof(*bo));
+    if (i < mgr->BoFree) mgr->BoFree = i;
+    while (mgr->BoEnd != 0u && !mgr->Bos[mgr->BoEnd - 1u].InUse) --mgr->BoEnd;
 }
 
 /*
@@ -466,10 +489,10 @@ VOID ReleaseBoLocked(SUNXI_GPU_MEM_MGR *mgr, SUNXI_GPU_BO *bo)
         SUNXI_GPU_BO *src = &mgr->Bos[bo->AliasOf - 1u];
         EngIovaDropLocked(bo);                  /* its own mapping of the source's pages */
         bo->BackingMdl = nullptr;               /* the source's */
-        RtlZeroMemory(bo, sizeof(*bo));
+        FreeBoEntryLocked(mgr, bo);
         if (src->InUse && src->ShareRefs != 0u && --src->ShareRefs == 0u && src->Detached) {
             FreeBoBackingLocked(src);
-            RtlZeroMemory(src, sizeof(*src));
+            FreeBoEntryLocked(mgr, src);
         }
         return;
     }
@@ -482,7 +505,7 @@ VOID ReleaseBoLocked(SUNXI_GPU_MEM_MGR *mgr, SUNXI_GPU_BO *bo)
         return;
     }
     FreeBoBackingLocked(bo);
-    RtlZeroMemory(bo, sizeof(*bo));
+    FreeBoEntryLocked(mgr, bo);
 }
 
 /* A BoCreate that fails after its pages were had: the IOVA goes before the pages. */
@@ -527,14 +550,14 @@ VOID SunxiGpuMemDestroy(SUNXI_GPU_MEM_MGR *mgr)
         }
         g_EngIovaMgr = nullptr;     /* no reclaim from outside any more */
         /* Aliases first: their pages are their sources' (GPU-only, never CPU-mapped). */
-        for (ULONG i = 0; i < SUNXI_GPU_MAX_BOS; ++i) {
+        for (ULONG i = 0; i < mgr->BoEnd; ++i) {
             if (mgr->Bos[i].InUse && mgr->Bos[i].AliasOf) {
                 EngIovaDropLocked(&mgr->Bos[i]);
                 mgr->Bos[i].BackingMdl = nullptr;
                 RtlZeroMemory(&mgr->Bos[i], sizeof(mgr->Bos[i]));
             }
         }
-        for (ULONG i = 0; i < SUNXI_GPU_MAX_BOS; ++i) {
+        for (ULONG i = 0; i < mgr->BoEnd; ++i) {
             if (mgr->Bos[i].InUse) {
                 if (mgr->Bos[i].IovaPages && !mgr->Bos[i].Foreign) {
                     ++mappedBos;
@@ -544,6 +567,8 @@ VOID SunxiGpuMemDestroy(SUNXI_GPU_MEM_MGR *mgr)
                 RtlZeroMemory(&mgr->Bos[i], sizeof(mgr->Bos[i]));
             }
         }
+        mgr->BoFree = 0u;
+        mgr->BoEnd = 0u;
         RtlZeroMemory(mgr->Exports, sizeof(mgr->Exports));
     }
     mgr->Initialized = false;
@@ -701,28 +726,21 @@ NTSTATUS SunxiGpuBoCreate(
     KeMemoryBarrier();
 
     MemGuard guard(mgr);
-    for (ULONG i = 0; i < SUNXI_GPU_MAX_BOS; ++i) {
-        if (!mgr->Bos[i].InUse) {
-            mgr->Bos[i].InUse = true;
-            mgr->Bos[i].Handle = mgr->NextHandle++;
-            mgr->Bos[i].Flags = flags;
-            mgr->Bos[i].OwnerPid = PsGetCurrentProcessId();
-            mgr->Bos[i].SizeBytes = aligned;
-            mgr->Bos[i].BackingMdl = mdl;
-            mgr->Bos[i].PhysAddr = pa0;
-            mgr->Bos[i].AccelPins = 0u;
-            mgr->Bos[i].Iova = iova;
-            mgr->Bos[i].IovaPages = iova ? static_cast<ULONG>(aligned / PAGE_SIZE) : 0u;
-            mgr->Bos[i].EngIova = 0u;
-            mgr->Bos[i].EngIovaPages = 0u;
-            mgr->Bos[i].EngIovaUse = 0ULL;
-            *outHandle = mgr->Bos[i].Handle;
-            if (outPhys) *outPhys = static_cast<ULONGLONG>(pa0.QuadPart);
-            return STATUS_SUCCESS;
-        }
+    SUNXI_GPU_BO *bo = AllocBoEntryLocked(mgr);
+    if (!bo) {
+        FreeNewBo(mdl, iova, aligned);
+        return STATUS_INSUFFICIENT_RESOURCES;
     }
-    FreeNewBo(mdl, iova, aligned);
-    return STATUS_INSUFFICIENT_RESOURCES;
+    bo->Flags = flags;
+    bo->OwnerPid = PsGetCurrentProcessId();
+    bo->SizeBytes = aligned;
+    bo->BackingMdl = mdl;
+    bo->PhysAddr = pa0;
+    bo->Iova = iova;
+    bo->IovaPages = iova ? static_cast<ULONG>(aligned / PAGE_SIZE) : 0u;
+    *outHandle = bo->Handle;
+    if (outPhys) *outPhys = static_cast<ULONGLONG>(pa0.QuadPart);
+    return STATUS_SUCCESS;
 }
 
 NTSTATUS SunxiGpuBoDestroy(SUNXI_GPU_MEM_MGR *mgr, ULONG handle)
@@ -794,26 +812,21 @@ NTSTATUS SunxiGpuBoImport(SUNXI_GPU_MEM_MGR *mgr, ULONGLONG token,
         }
     }
     if (!src || !src->InUse || src->Detached || !src->BackingMdl || src->AliasOf) return STATUS_NOT_FOUND;
-    for (ULONG i = 0; i < SUNXI_GPU_MAX_BOS; ++i) {
-        SUNXI_GPU_BO *a = &mgr->Bos[i];
-        if (a->InUse) continue;
-        a->InUse = true;
-        a->Handle = mgr->NextHandle++;
-        a->Flags = src->Flags;
-        a->OwnerPid = PsGetCurrentProcessId();
-        a->SizeBytes = src->SizeBytes;
-        a->BackingMdl = src->BackingMdl;
-        a->PhysAddr = src->PhysAddr;
-        a->Iova = src->Iova;
-        a->IovaPages = src->IovaPages;
-        a->AliasOf = srcIndex + 1u;
-        src->ShareRefs++;
-        *outHandle = a->Handle;
-        if (outSize) *outSize = static_cast<ULONGLONG>(src->SizeBytes);
-        if (outFlags) *outFlags = src->Flags;
-        return STATUS_SUCCESS;
-    }
-    return STATUS_INSUFFICIENT_RESOURCES;
+    SUNXI_GPU_BO *a = AllocBoEntryLocked(mgr);
+    if (!a) return STATUS_INSUFFICIENT_RESOURCES;
+    a->Flags = src->Flags;
+    a->OwnerPid = PsGetCurrentProcessId();
+    a->SizeBytes = src->SizeBytes;
+    a->BackingMdl = src->BackingMdl;
+    a->PhysAddr = src->PhysAddr;
+    a->Iova = src->Iova;
+    a->IovaPages = src->IovaPages;
+    a->AliasOf = srcIndex + 1u;
+    src->ShareRefs++;
+    *outHandle = a->Handle;
+    if (outSize) *outSize = static_cast<ULONGLONG>(src->SizeBytes);
+    if (outFlags) *outFlags = src->Flags;
+    return STATUS_SUCCESS;
 }
 
 VOID SunxiGpuMemGetCounts(SUNXI_GPU_MEM_MGR *mgr, ULONG *outBos, ULONG *outVms, ULONG *outCtxs)
@@ -821,7 +834,7 @@ VOID SunxiGpuMemGetCounts(SUNXI_GPU_MEM_MGR *mgr, ULONG *outBos, ULONG *outVms, 
     ULONG bos = 0u, vms = 0u, ctxs = 0u;
     if (mgr && mgr->Initialized) {
         MemGuard guard(mgr);
-        for (ULONG i = 0; i < SUNXI_GPU_MAX_BOS; ++i)  if (mgr->Bos[i].InUse)  ++bos;
+        for (ULONG i = 0; i < mgr->BoEnd; ++i)  if (mgr->Bos[i].InUse)  ++bos;
         for (ULONG i = 0; i < SUNXI_GPU_MAX_VMS; ++i)  if (mgr->Vms[i].InUse)  ++vms;
         for (ULONG i = 0; i < SUNXI_GPU_MAX_CTXS; ++i) if (mgr->Ctxs[i].InUse) ++ctxs;
     }
@@ -870,7 +883,7 @@ ULONG SunxiGpuMemReapDeadPids(SUNXI_GPU_MEM_MGR *mgr)
             ++reaped;
         }
     }
-    for (ULONG i = 0; i < SUNXI_GPU_MAX_BOS; ++i) {
+    for (ULONG i = 0; i < mgr->BoEnd; ++i) {
         /* A pinned BO waits: handles are not per process, another one may be running an engine on it. */
         if (mgr->Bos[i].InUse && mgr->Bos[i].AccelPins == 0u && IsPidDead(mgr->Bos[i].OwnerPid)) {
             ReleaseBoLocked(mgr, &mgr->Bos[i]);
@@ -899,7 +912,7 @@ VOID SunxiGpuMemLogUsage(SUNXI_GPU_MEM_MGR *mgr, const char *why)
     ULONGLONG totalBytes = 0u;
     {
         MemGuard guard(mgr);
-        for (ULONG i = 0; i < SUNXI_GPU_MAX_BOS; ++i) {
+        for (ULONG i = 0; i < mgr->BoEnd; ++i) {
             const SUNXI_GPU_BO &bo = mgr->Bos[i];
             if (!bo.InUse) continue;
             ++total;

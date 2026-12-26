@@ -138,7 +138,7 @@ static bool IommuReaches(const PFN_NUMBER *pfns, ULONG pages)
 static bool EngIovaEvictOneLocked(SUNXI_GPU_MEM_MGR *mgr)
 {
     SUNXI_GPU_BO *victim = nullptr;
-    for (ULONG i = 0; i < SUNXI_GPU_MAX_BOS; ++i) {
+    for (ULONG i = 0; i < mgr->BoEnd; ++i) {
         SUNXI_GPU_BO *bo = &mgr->Bos[i];
         if (!bo->InUse || bo->EngIovaPages == 0u || bo->AccelPins != 0u) continue;
         if (!victim || bo->EngIovaUse < victim->EngIovaUse) victim = bo;
@@ -266,7 +266,7 @@ static ULONG RevokeForeignLocked(SUNXI_GPU_MEM_MGR *mgr, SUNXI_GPU_BO *src, ULON
         PPFN_NUMBER pfns = MmGetMdlPfnArray(src->BackingMdl);
         for (SIZE_T i = 0; i < pages; ++i) pfns[i] = static_cast<PFN_NUMBER>(dummy >> PAGE_SHIFT);
     }
-    for (ULONG i = 0; i < SUNXI_GPU_MAX_BOS; ++i) {
+    for (ULONG i = 0; i < mgr->BoEnd; ++i) {
         SUNXI_GPU_BO *b = &mgr->Bos[i];
         if (!b->InUse || b->AliasOf != srcIndex1 || !b->MapVm) continue;
         SUNXI_GPU_VM *vm = FindVmLocked(mgr, b->MapVm);
@@ -283,7 +283,7 @@ static ULONG RevokeForeignLocked(SUNXI_GPU_MEM_MGR *mgr, SUNXI_GPU_BO *src, ULON
     }
     if (src->ShareRefs == 0u) {
         FreeBoBackingLocked(src);
-        RtlZeroMemory(src, sizeof(*src));
+        FreeBoEntryLocked(mgr, src);
     } else {
         src->Detached = true;    /* the last alias frees it (ReleaseBoLocked) */
     }
@@ -362,7 +362,7 @@ ULONG SunxiGpuBoRetargetForeign(SUNXI_GPU_MEM_MGR *mgr, ULONGLONG token, const P
     src->PhysAddr.QuadPart = static_cast<LONGLONG>(pfns[0]) << PAGE_SHIFT;
     const ULONG srcIndex1 = static_cast<ULONG>(src - mgr->Bos) + 1u;
     ULONG changed = 0u;
-    for (ULONG i = 0; i < SUNXI_GPU_MAX_BOS; ++i) {
+    for (ULONG i = 0; i < mgr->BoEnd; ++i) {
         SUNXI_GPU_BO *b = &mgr->Bos[i];
         if (!b->InUse || b->AliasOf != srcIndex1 || !b->MapVm) continue;
         SUNXI_GPU_VM *vm = FindVmLocked(mgr, b->MapVm);
@@ -393,21 +393,15 @@ NTSTATUS SunxiGpuBoExportForeign(SUNXI_GPU_MEM_MGR *mgr, const PFN_NUMBER *pfns,
     MemGuard guard(mgr);
     ULONG exportIndex = 0u;
     if (SUNXI_GPU_BO *old = FindForeignLocked(mgr, token, &exportIndex)) (void)RevokeForeignLocked(mgr, old, exportIndex);
-    SUNXI_GPU_BO *bo = nullptr;
-    for (ULONG i = 0; i < SUNXI_GPU_MAX_BOS && !bo; ++i) {
-        if (!mgr->Bos[i].InUse) bo = &mgr->Bos[i];
-    }
     SUNXI_GPU_BO_EXPORT *slot = nullptr;
     for (ULONG i = 0; i < SUNXI_GPU_MAX_EXPORTS && !slot; ++i) {
         if (!mgr->Exports[i].BoIndex1) slot = &mgr->Exports[i];
     }
-    if (!bo || !slot) {
+    SUNXI_GPU_BO *bo = slot ? AllocBoEntryLocked(mgr) : nullptr;
+    if (!bo) {
         ExFreePool(mdl);
         return STATUS_INSUFFICIENT_RESOURCES;
     }
-    RtlZeroMemory(bo, sizeof(*bo));
-    bo->InUse = true;
-    bo->Handle = mgr->NextHandle++;
     bo->Flags = SUNXI_GPU_BO_FLAG_UNCACHED;   /* another agent (the OS, with the CPU) reads it */
     bo->SizeBytes = bytes;
     bo->BackingMdl = mdl;
@@ -447,17 +441,11 @@ NTSTATUS SunxiGpuBoCreateFromVidMm(
     RtlCopyMemory(MmGetMdlPfnArray(mdl), pfns, static_cast<SIZE_T>(pages) * sizeof(PFN_NUMBER));
 
     MemGuard guard(mgr);
-    SUNXI_GPU_BO *bo = nullptr;
-    for (ULONG i = 0; i < SUNXI_GPU_MAX_BOS && !bo; ++i) {
-        if (!mgr->Bos[i].InUse) bo = &mgr->Bos[i];
-    }
+    SUNXI_GPU_BO *bo = AllocBoEntryLocked(mgr);
     if (!bo) {
         ExFreePool(mdl);
         return STATUS_INSUFFICIENT_RESOURCES;
     }
-    RtlZeroMemory(bo, sizeof(*bo));
-    bo->InUse = true;
-    bo->Handle = mgr->NextHandle++;
     bo->Flags = flags & ~SUNXI_GPU_BO_FLAG_VIDMM_TOKEN;
     bo->OwnerPid = PsGetCurrentProcessId();
     bo->SizeBytes = bytes;
@@ -511,7 +499,7 @@ ULONG SunxiGpuBoRetargetVidMm(
         ++changed;
     };
     retargetOne(src);
-    for (ULONG i = 0; i < SUNXI_GPU_MAX_BOS; ++i) {
+    for (ULONG i = 0; i < mgr->BoEnd; ++i) {
         SUNXI_GPU_BO *b = &mgr->Bos[i];
         if (b->InUse && b->AliasOf == srcIndex1) retargetOne(b);
     }

@@ -724,7 +724,7 @@ NTSTATUS SunxiGpuVmUnmap(
     if (!vm) return STATUS_NOT_FOUND;
     if (!OwnedByCaller(vm->OwnerPid, "address space", vmHandle)) return STATUS_ACCESS_DENIED;
     PvrMmuUnmapRange(&vm->Mmu, gpuVa, static_cast<uint32_t>(pages));
-    for (ULONG i = 0; i < SUNXI_GPU_MAX_BOS; ++i) {
+    for (ULONG i = 0; i < mgr->BoEnd; ++i) {
         SUNXI_GPU_BO *b = &mgr->Bos[i];
         if (b->InUse && b->MapVm == vmHandle && b->MapVa >= gpuVa && b->MapVa < gpuVa + sizeBytes) b->MapVm = 0u;
     }
@@ -767,7 +767,7 @@ NTSTATUS SunxiGpuVmWriteGuestData(
         const PFN_NUMBER targetPfn = static_cast<PFN_NUMBER>(pa >> PAGE_SHIFT);
         SUNXI_GPU_BO *owner = nullptr;
         SIZE_T ownerPageIdx = 0u;
-        for (ULONG i = 0; i < SUNXI_GPU_MAX_BOS && !owner; ++i) {
+        for (ULONG i = 0; i < mgr->BoEnd && !owner; ++i) {
             auto &b = mgr->Bos[i];
             if (!b.InUse || !b.BackingMdl) continue;
             const SIZE_T nPages = b.SizeBytes / PVR_MMU_PAGE_SIZE;

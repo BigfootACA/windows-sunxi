@@ -64,7 +64,9 @@
 | **OpenGL (WGL)** | **OpenGL `4.0` Core & Compatibility**（叠加 GL 4.2–4.4 ARB） | ✅ | ✅ | 原生 PowerVR WGL ICD，支持软 FP64/INT64、`ARB_tessellation_shader`、`ARB_draw_indirect`、`ARB_base_instance`、`ARB_texture_query_lod`、SSBO/ImageStore/Atomic、`ARB_timer_query` 与磁盘着色器缓存 |
 | **OpenCL** | **OpenCL `3.0` / `1.2`**（PowerVR CDM） | ✅ | ✅ | Universal DCH OpenCL ICD，内置 OpenCL C → NIR 与 SPIR-V 1.5 IL，支持 2D/3D Image、`cl_khr_d3d11_sharing`、`cl_khr_gl_sharing` |
 
-模拟执行的 x64 程序（`1.0.0.817`，A7Z）：D3D9、D3D11、D3D12、OpenGL 与 OpenCL 都能创建硬件设备并得到正确的绘制或计算结果；Vulkan 的计算、清除、HDR 与零拷贝窗口输出测试通过，图形管线绘制尚未单独测试；D3D12 与 D3D11 的边界测试也全部通过。x64 程序的硬件视频解码与 ARM64 逐帧一致：H.264（3 段共 800 帧）、HEVC、VP8、VP9、MPEG-1/2、MJPEG、MPEG-4 与 H.263（各 60 帧）；硬件视频编码需要 `sunxi_cedar_ve` `22.0.0.117`；性能尚未系统测试。
+模拟执行的 x64 程序（`1.0.0.817`，A7Z）：D3D9、D3D11、D3D12、OpenGL 与 OpenCL 都能创建硬件设备并得到正确的绘制或计算结果；Vulkan 的计算、清除、HDR、零拷贝窗口输出与图形管线绘制测试（`tests/gpu/g1-vk-draw.c`，逐像素比对）通过；D3D12 与 D3D11 的边界测试也全部通过。x64 程序的硬件视频解码与 ARM64 逐帧一致：H.264（3 段共 800 帧）、HEVC、VP8、VP9、MPEG-1/2、MJPEG、MPEG-4 与 H.263（各 60 帧）；硬件视频编码需要 `sunxi_cedar_ve` `22.0.0.117`；性能尚未系统测试。
+
+`1.0.0.821` 修复 Vulkan 单个命令缓冲区绘制数千次后报 `VK_ERROR_OUT_OF_DEVICE_MEMORY` 的问题：着色器的溢出与暂存内存改为整个命令缓冲区共用，不再每次绘制各占一块。A7Z 上录制 3000 次绘制由约 938 ms 降为约 28 ms，10 万次绘制通过。同时存在的 GPU 缓冲区上限由整个系统 4096 个提高到 16384 个，分配与查找不再逐项扫描；`tests/gpu/g1-vk-many-bo.c` 在 ARM64 上同时分配 12000 块、x64 与 x86 各 6000 块，全部通过。
 
 ---
 

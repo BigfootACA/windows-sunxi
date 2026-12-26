@@ -5,7 +5,14 @@ extern "C" {
 #include "pvr_mmu.h"
 }
 
-#define SUNXI_GPU_MAX_BOS   4096u
+/*
+ * BOs of all processes together. The low bits of a BO handle are its place in
+ * the table, so finding one takes no search; the rest is a serial number, so
+ * a handle that was freed does not name the next BO in the same place.
+ */
+#define SUNXI_GPU_BO_INDEX_BITS 14u
+#define SUNXI_GPU_MAX_BOS   (1u << SUNXI_GPU_BO_INDEX_BITS)
+#define SUNXI_GPU_BO_SERIAL_MAX ((1u << (32u - SUNXI_GPU_BO_INDEX_BITS)) - 2u)
 #define SUNXI_GPU_MAX_VMS   256u
 #define SUNXI_GPU_VM_SPARE_PTS 32u /* table pages kept per address space: 64 MiB of mappings */
 #define SUNXI_GPU_MAX_CTXS  256u
@@ -91,7 +98,10 @@ struct SUNXI_GPU_CTX {
 struct SUNXI_GPU_MEM_MGR {
     KMUTEX Lock;
     bool Initialized;
-    ULONG NextHandle;
+    ULONG NextHandle;          /* address spaces and contexts */
+    ULONG BoSerial;            /* of the last BO made, 1..SUNXI_GPU_BO_SERIAL_MAX */
+    ULONG BoFree;              /* no free entry of Bos[] is before this one */
+    ULONG BoEnd;               /* 1 + index of the last entry in use */
     SUNXI_GPU_BO Bos[SUNXI_GPU_MAX_BOS];
     SUNXI_GPU_VM Vms[SUNXI_GPU_MAX_VMS];
     SUNXI_GPU_CTX Ctxs[SUNXI_GPU_MAX_CTXS];

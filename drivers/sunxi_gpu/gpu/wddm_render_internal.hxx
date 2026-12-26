@@ -184,6 +184,7 @@ struct WddmAllocation {
     /* Mesa VidMm-backed BO (SUNXI_WDDM_ALLOC_MESA_BO): owning PID & attached SUNXI_GPU_BO handle. */
     HANDLE MesaOwnerPid;
     ULONG MesaBoHandle;
+    WddmAllocation *MesaNext;   /* the next one in its MesaVidMm chain */
 };
 
 struct ShareEntry {

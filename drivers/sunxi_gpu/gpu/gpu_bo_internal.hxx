@@ -38,6 +38,8 @@ PMDL IommuScatteredBo(SIZE_T bytes, PHYSICAL_ADDRESS high, MEMORY_CACHING_TYPE c
 
 /* Defined in gpu_bo.cxx */
 SUNXI_GPU_BO *FindBoLocked(SUNXI_GPU_MEM_MGR *mgr, ULONG handle);
+SUNXI_GPU_BO *AllocBoEntryLocked(SUNXI_GPU_MEM_MGR *mgr);
+VOID FreeBoEntryLocked(SUNXI_GPU_MEM_MGR *mgr, SUNXI_GPU_BO *bo);
 bool OwnedByCaller(HANDLE ownerPid, const char *what, ULONG handle);
 SUNXI_GPU_VM *FindVmLocked(SUNXI_GPU_MEM_MGR *mgr, ULONG handle);
 MEMORY_CACHING_TYPE BoCacheType(ULONG flags);

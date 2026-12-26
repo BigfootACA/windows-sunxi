@@ -10,7 +10,8 @@ source = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(__file__).resolve().pa
 text = source.read_text()
 functions = []
 for signature in ("static void EngIovaDropLocked", "static void IommuUnmapBo",
-                  "VOID FreeBoBackingLocked", "VOID ReleaseBoLocked"):
+                  "VOID FreeBoEntryLocked", "VOID FreeBoBackingLocked",
+                  "VOID ReleaseBoLocked"):
     start = text.index(signature + "(")
     functions.append(text[start:text.index("\n}", start) + 2])
 
@@ -26,7 +27,7 @@ struct SUNXI_GPU_BO {
     ULONG EngIova, EngIovaPages, EngIovaUse, Iova, IovaPages, SizeBytes, Flags, AliasOf, ShareRefs;
     bool InUse, Foreign, Detached;
 };
-struct SUNXI_GPU_MEM_MGR { SUNXI_GPU_BO Bos[2]; };
+struct SUNXI_GPU_MEM_MGR { SUNXI_GPU_BO Bos[2]; ULONG BoFree, BoEnd; };
 static ULONG g_EngIovaPages, engine, unmap, orphan, freed, spares, foreign;
 static bool gone, keep;
 static int self, other, page;
