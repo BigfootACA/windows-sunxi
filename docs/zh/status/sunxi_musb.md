@@ -18,7 +18,7 @@
 
 | 子功能 | 状态 | 说明 |
 |---|---|---|
-| UrsCx 双角色父驱动 + UCX 主机 + UFX 设备 | 🟡 | 源码与 `test_musb_hw.c` 逻辑测试完整，待使用 MUSB OTG 的平台（如 `sun55i`/`sun50i`）实机验收 |
+| UrsCx 双角色父驱动 + UCX 主机 + UFX 设备 | 🟡 | 已加固寄存器/FIFO/EP0/Babble/IRQL/取消与电源生命周期路径并扩展 `test_musb_hw.c` 单测，待使用 MUSB OTG 的平台（如 `sun55i`/`sun50i`）实机验收 |
 
 ## 已知限制与备注
 

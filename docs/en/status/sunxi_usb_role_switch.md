@@ -18,7 +18,7 @@ Legend: ✅ Board-verified · 🟡 Build-only / Partial · 🚧 In progress · �
 
 | Feature | Status | Notes |
 |---|---|---|
-| UrsCx Dual-Role Switch Framework | 🟡 | Build-verified; awaiting non-TCPC hardware |
+| UrsCx Dual-Role Switch Framework | 🟡 | Hardened ISCR/URS event reporting, ISR locking, and role state machine with expanded `test_role_model.c` unit tests; awaiting non-TCPC hardware |
 
 ## Known Limitations & Notes
 

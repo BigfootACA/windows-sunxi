@@ -18,7 +18,7 @@ Legend: ✅ Board-verified · 🟡 Build-only / Partial · 🚧 In progress · �
 
 | Feature | Status | Notes |
 |---|---|---|
-| UrsCx Parent + UCX Host + UFX Function | 🟡 | Complete implementation with `test_musb_hw.c` unit tests; awaiting MUSB-based board verification |
+| UrsCx Parent + UCX Host + UFX Function | 🟡 | Hardened register/FIFO/EP0/babble/IRQL/cancellation paths with expanded `test_musb_hw.c` unit tests; awaiting MUSB-based board verification |
 
 ## Known Limitations & Notes
 
