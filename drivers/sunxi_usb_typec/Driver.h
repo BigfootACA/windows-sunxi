@@ -24,6 +24,8 @@ Environment:
 #include <spb.h>
 #include <UcmTcpciCx.h>
 
+#include "tcpci_logic.h"
+#include "dp_alt_logic.h"
 #include "I2C.h"
 #include "Device.h"
 #include "Vbus.h"

@@ -57,6 +57,7 @@ typedef struct _DEVICE_CONTEXT
 
     // Alert processing.
     WDFINTERRUPT    AlertInterrupt;
+    BOOLEAN         PortControllerReady;
 
     // Role-locked port (sunxi,usb-device-role-locked): no I2C, no interrupt, no UcmTcpci.
     BOOLEAN         Passive;
@@ -71,10 +72,22 @@ typedef struct _DEVICE_CONTEXT
 
     UINT8           I2CAsyncBuffer[I2C_BUFFER_SIZE];
 
-    // Used to perform a device reset.
+    SPB_TRANSFER_LIST_AND_ENTRIES(I2C_TRANSFER_COUNT) I2CAsyncTransferList;
+
+    // Used to perform a device reset and track I2C recovery.
     DEVICE_RESET_INTERFACE_STANDARD ResetInterface;
 
-    UINT8           ResetAttempts;
+    WDFSPINLOCK     I2CRecoveryLock;
+
+    TCPCI_I2C_RECOVERY_STATE I2CRecovery;
+
+    // Dedicated work item for PlatformLevelDeviceReset so client work items
+    // never deadlock if PLDR runs synchronously and flushes them in D0Exit.
+    WDFWORKITEM     ResetWorkItem;
+
+    // Pending DP Alt plug orientation applied only when TCPC_CONTROL write succeeds.
+    BOOLEAN         PendingPlugOrientationValid;
+    BOOLEAN         PendingPlugOrientationCc2;
 
     WDFWORKITEM     I2CWorkItemGetStatus;
 
@@ -85,7 +98,7 @@ typedef struct _DEVICE_CONTEXT
     WDFIOTARGET     VbusTarget;
     WDFWORKITEM     VbusWorkItem;
     UINT8           VbusCommand;        // TCPCI command the work item writes
-    BOOLEAN         VbusSourcing;
+    volatile LONG   VbusSourcing;
 
 } DEVICE_CONTEXT, *PDEVICE_CONTEXT;
 
@@ -114,5 +127,8 @@ EvtDeviceD0Entry;
 
 EVT_WDF_DEVICE_RELEASE_HARDWARE
 EvtReleaseHardware;
+
+EVT_WDF_OBJECT_CONTEXT_CLEANUP
+EvtDeviceContextCleanup;
 
 EXTERN_C_END

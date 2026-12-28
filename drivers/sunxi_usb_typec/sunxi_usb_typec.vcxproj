@@ -50,7 +50,7 @@
     </DriverSign>
   </ItemDefinitionGroup>
   <ItemGroup>
-    <ClCompile Include="Firmware.c;Driver.cpp;Device.cpp;Alert.cpp;Queue.cpp;I2C.cpp;I2CAsync.cpp;PortControllerInterface.cpp;DpAlt.cpp;Vbus.cpp" />
+    <ClCompile Include="Firmware.c;tcpci_logic.c;dp_alt_logic.c;Driver.cpp;Device.cpp;Alert.cpp;Queue.cpp;I2C.cpp;I2CAsync.cpp;PortControllerInterface.cpp;DpAlt.cpp;Vbus.cpp" />
     <ProjectReference Include="..\..\lib\sunxi_common\sunxi_common.vcxproj"><Project>{CF8D19F7-4223-465C-AB49-00B7BB036AD5}</Project></ProjectReference>
     <Inf Include="sunxi_usb_typec.inf" />
     <FilesToPackage Include="$(TargetPath)" />

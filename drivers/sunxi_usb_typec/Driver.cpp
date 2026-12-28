@@ -58,6 +58,8 @@ Return Value:
     WPP_INIT_TRACING(DriverObject, RegistryPath);
     TRACE_FUNC_ENTRY(TRACE_DRIVER);
 
+    I2CResetBudgetInitialize();
+
     NTSTATUS status;
     WDF_DRIVER_CONFIG config;
     WDF_OBJECT_ATTRIBUTES attributes;

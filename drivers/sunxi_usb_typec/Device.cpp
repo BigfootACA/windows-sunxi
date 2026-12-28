@@ -61,6 +61,7 @@ Return Value:
     WDF_OBJECT_ATTRIBUTES attributes;
 
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attributes, DEVICE_CONTEXT);
+    attributes.EvtCleanupCallback = EvtDeviceContextCleanup;
 
     WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&pnpPowerCallbacks);
     pnpPowerCallbacks.EvtDevicePrepareHardware = EvtPrepareHardware;
@@ -91,8 +92,28 @@ Return Value:
     // Save the device in the context so we can access it later.
     deviceContext->Device = device;
 
-    // Initialize platform-level device reset.
-    deviceContext->ResetAttempts = 0;
+    // Initialize platform-level device reset and I2C recovery state.
+    TcpciRecoveryInit(&deviceContext->I2CRecovery);
+    WDF_OBJECT_ATTRIBUTES lockAttributes;
+    WDF_OBJECT_ATTRIBUTES_INIT(&lockAttributes);
+    lockAttributes.ParentObject = device;
+    status = WdfSpinLockCreate(&lockAttributes, &deviceContext->I2CRecoveryLock);
+    if (!NT_SUCCESS(status))
+    {
+        TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE,
+            "[WDFDEVICE: 0x%p] WdfSpinLockCreate failed - %!STATUS!", device, status);
+        goto Exit;
+    }
+
+    WDF_WORKITEM_CONFIG resetWorkConfig;
+    WDF_WORKITEM_CONFIG_INIT(&resetWorkConfig, EvtWorkItemDeviceReset);
+    status = WdfWorkItemCreate(&resetWorkConfig, &lockAttributes, &deviceContext->ResetWorkItem);
+    if (!NT_SUCCESS(status))
+    {
+        TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE,
+            "[WDFDEVICE: 0x%p] WdfWorkItemCreate(ResetWorkItem) failed - %!STATUS!", device, status);
+        goto Exit;
+    }
 
     RtlZeroMemory(&deviceContext->ResetInterface, sizeof(deviceContext->ResetInterface));
     deviceContext->ResetInterface.Size = sizeof(deviceContext->ResetInterface);
@@ -111,15 +132,15 @@ Return Value:
     // Zero the reset interface and ignore the error.
     if (!NT_SUCCESS(status))
     {
-        TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE,
-            "[WDFDEVICE: 0x%p] WdfFdoQueryForInterface for GUID_DEVICE_RESET_INTERFACE_STANDARD failed. Status: %!STATUS!",
+        TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE,
+            "[WDFDEVICE: 0x%p] WdfFdoQueryForInterface for GUID_DEVICE_RESET_INTERFACE_STANDARD unavailable. Status: %!STATUS!",
             device, status);
         RtlZeroMemory(&deviceContext->ResetInterface, sizeof(deviceContext->ResetInterface));
         status = STATUS_SUCCESS;
     }
     else
     {
-        TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE,
+        TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE,
             "[WDFDEVICE: 0x%p] Successfully initialized platform-level device reset.", deviceContext->Device);
     }
 
@@ -186,6 +207,10 @@ Return Value:
     PDEVICE_CONTEXT deviceContext;
 
     deviceContext = DeviceGetContext(Device);
+    deviceContext->PortControllerReady = FALSE;
+    deviceContext->PendingPlugOrientationValid = FALSE;
+    InterlockedExchange(&deviceContext->VbusSourcing, 0);
+    I2CHandleTransferSuccess(deviceContext);
 
     status = EtValidateFirmware(Device, &deviceContext->Passive);
     if (!NT_SUCCESS(status) || deviceContext->Passive) goto Exit;
@@ -196,6 +221,7 @@ Return Value:
     {
         goto Exit;
     }
+    I2CResetBudgetSyncLoad(deviceContext);
 
     status = I2COpen(deviceContext);
     if (!NT_SUCCESS(status))
@@ -267,7 +293,7 @@ NTSTATUS EvtDeviceD0Entry(
     }
 
 
-    if (ident.VendorId != 0x6dcf || ident.ProductId != 0x1711) {
+    if (!TcpciValidateEt7304Id(ident.VendorId, ident.ProductId)) {
         status = STATUS_DEVICE_HARDWARE_ERROR;
         goto Exit;
     }
@@ -314,10 +340,18 @@ NTSTATUS EvtDeviceD0Entry(
     }
 
 Exit:
-    if (!NT_SUCCESS(status) && (portController != WDF_NO_HANDLE))
+    if (!NT_SUCCESS(status))
     {
-        WdfObjectDelete(portController);
-        deviceContext->PortController = WDF_NO_HANDLE;
+        if (portController != WDF_NO_HANDLE)
+        {
+            WdfObjectDelete(portController);
+            deviceContext->PortController = WDF_NO_HANDLE;
+        }
+        if (deviceContext->HardwareQueue != nullptr)
+        {
+            WdfObjectDelete(deviceContext->HardwareQueue);
+            deviceContext->HardwareQueue = nullptr;
+        }
     }
 
     TRACE_FUNC_EXIT(TRACE_DEVICE);
@@ -359,6 +393,21 @@ Return Value:
 
     deviceContext = DeviceGetContext(Device);
 
+    I2CFlushWorkItems(deviceContext);
+    DpAltReset(Device);
+    DpAltFlush(Device);
+
+    if (deviceContext->AlertInterrupt != nullptr)
+    {
+        WdfInterruptAcquireLock(deviceContext->AlertInterrupt);
+        deviceContext->PortControllerReady = FALSE;
+        WdfInterruptReleaseLock(deviceContext->AlertInterrupt);
+    }
+    else
+    {
+        deviceContext->PortControllerReady = FALSE;
+    }
+
     if (deviceContext->PortController != WDF_NO_HANDLE)
     {
         // Direct UcmTcpciCx to stop the port controller and then delete the backing object.
@@ -371,6 +420,8 @@ Return Value:
         WdfObjectDelete(deviceContext->HardwareQueue);
         deviceContext->HardwareQueue = nullptr;
     }
+    deviceContext->IncomingRequest = WDF_NO_HANDLE;
+    deviceContext->PendingPlugOrientationValid = FALSE;
     if (deviceContext->AlertInterrupt) {
         WdfObjectDelete(deviceContext->AlertInterrupt);
         deviceContext->AlertInterrupt = nullptr;
@@ -383,12 +434,38 @@ Return Value:
     return status;
 }
 
+VOID
+EvtDeviceContextCleanup(
+    _In_ WDFOBJECT DeviceObject
+)
+{
+    PDEVICE_CONTEXT deviceContext = DeviceGetContext((WDFDEVICE)DeviceObject);
+    if (deviceContext->ResetInterface.InterfaceDereference != NULL)
+    {
+        deviceContext->ResetInterface.InterfaceDereference(deviceContext->ResetInterface.Context);
+        RtlZeroMemory(&deviceContext->ResetInterface, sizeof(deviceContext->ResetInterface));
+    }
+}
+
 NTSTATUS EtD0Exit(WDFDEVICE device, WDF_POWER_DEVICE_STATE target)
 {
     UNREFERENCED_PARAMETER(target);
     auto context = DeviceGetContext(device);
+    if (context->Passive) {
+        DpAltReset(device);
+        return STATUS_SUCCESS;
+    }
+    // Wait for any in-flight work items before disabling VBUS or tearing down queues.
+    I2CFlushWorkItems(context);
     DpAltReset(device);
-    if (context->VbusSourcing) (void)VbusSet(context, FALSE);
+    if (VbusIsSourcing(context)) (void)VbusSet(context, FALSE);
+    if (context->AlertInterrupt) {
+        WdfInterruptAcquireLock(context->AlertInterrupt);
+        context->PortControllerReady = FALSE;
+        WdfInterruptReleaseLock(context->AlertInterrupt);
+    } else {
+        context->PortControllerReady = FALSE;
+    }
     if (context->PortController) {
         UcmTcpciPortControllerStop(context->PortController);
         WdfObjectDelete(context->PortController);
@@ -398,5 +475,7 @@ NTSTATUS EtD0Exit(WDFDEVICE device, WDF_POWER_DEVICE_STATE target)
         WdfObjectDelete(context->HardwareQueue);
         context->HardwareQueue = nullptr;
     }
+    context->IncomingRequest = WDF_NO_HANDLE;
+    context->PendingPlugOrientationValid = FALSE;
     return STATUS_SUCCESS;
 }
