@@ -1,25 +1,22 @@
-# `sunxi_spi` — Allwinner SPI Master Controller Driver Status Matrix
+# Allwinner SPI controller (`sunxi_spi`)
 
-> [中文](../../zh/status/sunxi_spi.md) | English · [Back to Repository Overview](../../../README.md)
+[中文](../../zh/status/sunxi_spi.md) · [Driver](../../../drivers/sunxi_spi/)
 
-## Overview
+**1.0.0.1 — ARM64 build and host tests only.** No physical SPI peripheral
+was exercised. This KMDF/SpbCx driver matches `ACPI\RADXA160`.
 
-| Property | Details |
+| Path | Offline coverage |
 |---|---|
-| **Source Path** | [`drivers/sunxi_spi/`](../../../drivers/sunxi_spi/) |
-| **Hardware ID / Binding** | `ACPI\RADXA160` |
-| **Windows Setup Class** | System (`{4d36e97d-e325-11ce-bfc1-08002be10318}`) |
-| **Driver Model** | KMDF + SpbCx SPI controller (PIO transfers) |
-| **Verification** | Build-only (base A7Z DTS enables no SPI controller) |
+| Clock and chip select | Firmware supplies a fixed module clock. The target must match it exactly (187.5 kHz to 100 MHz). Modes 0-3, both polarities, native CS 0-3 gated by the firmware mask. |
+| PIO | 8-bit MSB-first four-wire reads/writes, up to 32 transfers sharing one CS assertion, fragmented MDLs and 64-byte bursts. No per-transfer delays. |
+| Full duplex | One write followed by one read descriptor, simultaneous clocks, zero padding for a short write, discarded excess input and caller byte counts. |
+| Recovery | All four FIFO errors, short reads, stuck XCH, timeout, cancellation, soft-reset failure, retry, D0/D3 and a missing MMIO mapping. |
 
-Legend: ✅ Board-verified · 🟡 Build-only / Partial · 🚧 In progress · ⏳ Planned · ⏸️ Paused
+Run `python3 tests/system/test-spi-host.py` from the repository root.
+The test uses the actual transfer and completion routines with mock MMIO and
+OS callbacks. Hardware timing, interrupts and sleep transitions need board
+verification. Firmware owns the clock divider. The driver does not write the
+legacy offset 0x24 or the bit-aligned clock register.
 
-## Feature Sub-Matrix
-
-| Feature | Status | Notes |
-|---|---|---|
-| SpbCx PIO Read/Write & Clock/Mode Config | 🟡 | Implemented and build-verified; awaiting board with enabled SPI peripheral |
-
-## Known Limitations & Notes
-
-- Not yet verified with a physical SPI peripheral.
+References include A733 User Manual v0.91, PDF pp. 1428, 1430-1443 and 1450,
+and Microsoft's [full-duplex transfer requirements](https://learn.microsoft.com/en-us/windows-hardware/drivers/spb/handling-ioctl-spb-full-duplex-requests).
