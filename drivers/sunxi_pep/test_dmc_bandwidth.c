@@ -39,6 +39,31 @@ int main(void)
         assert(DmcPollMs(&quiet,25,0,1,hz[3],0,30)==25 && !quiet);
         assert(DmcPollMs(&quiet,1000,1,1,hz[3],0,30)==1000 && !quiet);
     }
-    puts("PASS DMC thresholds, monotonicity, hysteresis and idle poll deadlines");
+    /* Defensive boundary checks: empty table, out-of-range active, diff > up, overflow saturation. */
+    assert(DmcBandwidthId(NULL,0,0,0,25,50,20)==0);
+    assert(DmcBandwidthId(hz,0,3,1000,25,50,20)==0);
+    assert(DmcBandwidthId(hz,4,99,0,25,50,20)==3);
+    assert(DmcBandwidthId(hz,4,99,UINT64_MAX,25,50,20)==0);
+    assert(DmcBandwidthId(hz,4,3,UINT64_MAX/100+1,25,50,20)==0);
+    assert(DmcBandwidthId(hz,4,2,0,25,10,50)==2);
+    assert(DmcBandwidthId(hz,1,0,0,25,50,20)==0);
+    assert(DmcBandwidthId(hz,1,0,UINT64_MAX,25,50,20)==0);
+
+    /* DmcPollMs saturation and interval edge cases (ms=0, 25, 26, 50, 51, UINT64_MAX). */
+    quiet=3;
+    assert(DmcPollMs(&quiet,25,1,1,hz[3],UINT64_MAX,30)==25 && !quiet);
+    quiet=3;
+    assert(DmcPollMs(&quiet,0,1,1,hz[3],0,30)==0 && !quiet);
+    quiet=3;
+    assert(DmcPollMs(&quiet,25,1,1,hz[3],0,30)==100 && quiet==4);
+    quiet=3;
+    assert(DmcPollMs(&quiet,26,1,1,hz[3],0,30)==52 && quiet==4);
+    quiet=3;
+    assert(DmcPollMs(&quiet,50,1,1,hz[3],0,30)==100 && quiet==4);
+    quiet=3;
+    assert(DmcPollMs(&quiet,51,1,1,hz[3],0,30)==51 && !quiet);
+    quiet=3;
+    assert(DmcPollMs(&quiet,25,1,1,0,0,30)==25 && !quiet);
+    puts("PASS DMC thresholds, monotonicity, hysteresis, saturation and idle poll deadlines");
     return 0;
 }

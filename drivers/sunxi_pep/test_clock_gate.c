@@ -151,6 +151,86 @@ int main(void)
     Expect(PepGateDxOff(&ds, &dx) == SunxiGateRefused && ds.Blocked && !ds.OwnsOff &&
            g.Word == 0x00010001u, "Dx: failed clear stays on and blocks");
     Expect(PepGateDxOff(&ds, &dx) == SunxiGateRefused, "Dx: blocked device is not retried");
-    puts("PASS: PEP F0/F1 ordering, verification, exactly-once worker, removal, reset witness and Dx gate");
+
+    /* Invalid I/O descriptors: NULL, missing callbacks, multi-bit gate, overlapping required bit. */
+    state = (SUNXI_GATE_STATE){0};
+    state.D0 = state.Started = state.Enrolled = 1;
+    f = (struct fake){0x00010001u, 0, 0, 0, 0};
+    Expect(PepGateTransition(&state, NULL, 1, 1) == SunxiGateRefused && !f.Writes,
+           "NULL io refuses F1");
+    Expect(PepGateDxOff(&state, NULL) == SunxiGateRefused && !f.Writes,
+           "NULL io refuses Dx off");
+    SUNXI_GATE_IO badIo = {&f, 3u, 0u, Read, Write};
+    Expect(PepGateTransition(&state, &badIo, 1, 1) == SunxiGateFault && state.Blocked && !f.Writes,
+           "multi-bit gate faults F1 without write");
+    state.Blocked = 0;
+    badIo = (SUNXI_GATE_IO){&f, 1u, 1u, Read, Write};
+    Expect(PepGateTransition(&state, &badIo, 1, 1) == SunxiGateFault && state.Blocked && !f.Writes,
+           "RequiredBits overlapping GateBit faults F1 without write");
+    state.Blocked = 0;
+    Expect(PepGateDxOff(&state, &badIo) == SunxiGateFault && state.Blocked && !f.Writes,
+           "RequiredBits overlapping GateBit faults Dx off without write");
+    state.Blocked = 0;
+    badIo = (SUNXI_GATE_IO){&f, 1u, 0u, NULL, Write};
+    Expect(PepGateTransition(&state, &badIo, 1, 1) == SunxiGateFault && state.Blocked && !f.Writes,
+           "missing Read callback faults safely");
+    state.Blocked = 0;
+    badIo = (SUNXI_GATE_IO){&f, 1u, 0u, Read, NULL};
+    Expect(PepGateTransition(&state, &badIo, 1, 1) == SunxiGateFault && state.Blocked && !f.Writes,
+           "missing Write callback faults safely");
+    state.OwnsOff = 1;
+    Expect(PepGateRestore(&state, NULL) == SunxiGateRecover && state.OwnsOff && state.Blocked,
+           "NULL io on restore keeps OwnsOff and requests recovery");
+
+    /* Transient single write failure succeeds on second attempt (both F1 and F0). */
+    f = (struct fake){0x00010001u, 0, 1, 0, 0};
+    io = (SUNXI_GATE_IO){&f, 1u, 1u << 16, Read, Write};
+    state = (SUNXI_GATE_STATE){0};
+    state.D0 = state.Started = state.Enrolled = 1;
+    Expect(PepGateTransition(&state, &io, 1, 1) == SunxiGateComplete &&
+           state.OwnsOff && !state.Blocked && f.Word == 0x00010000u && f.Writes == 2,
+           "F1 retries once and completes");
+    f.Failures = 1;
+    Expect(PepGateTransition(&state, &io, 0, 0) == SunxiGateComplete &&
+           !state.OwnsOff && !state.Blocked && f.Word == 0x00010001u && f.Writes == 4,
+           "F0 retries once and restores");
+
+    /* Unrelated-bit corruption on write faults and conservatively owns off. */
+    f = (struct fake){0x00010001u, 0, 0, 0, 1};
+    state = (SUNXI_GATE_STATE){0};
+    state.D0 = state.Started = state.Enrolled = 1;
+    Expect(PepGateTransition(&state, &io, 1, 1) == SunxiGateFault &&
+           state.Blocked && state.OwnsOff && f.Writes == 1,
+           "F1 corrupt write faults and retains OwnsOff");
+    Expect(PepGateQueueFault(&state) && !PepGateQueueFault(&state) &&
+           state.Faulted && !state.Enrolled,
+           "fault queues once and disarms enrollment");
+    Expect(PepGateTransition(&state, &io, 1, 1) == SunxiGateRefused,
+           "faulted state refuses subsequent F1");
+    Expect(!PepGateQueueRestore(&state),
+           "faulted state refuses restore queueing");
+    Expect(PepGateNextWork(&state, &io) == SunxiGateClockFault &&
+           state.FaultIssued && PepGateNextWork(&state, &io) == SunxiGateNoWork,
+           "faulted state emits exactly one clock fault work item");
+
+    /* Shared-word Dx gating (e.g. R_TWI1 bit 1 / reset 17 preserving TWI0 bit 0 / reset 16). */
+    f = (struct fake){0x00030003u, 0, 0, 0, 0};
+    SUNXI_GATE_IO twi1 = {&f, 1u << 1, 1u << 17, Read, Write};
+    ds = (SUNXI_GATE_STATE){0};
+    ds.Started = 1;
+    Expect(PepGateDxOff(&ds, &twi1) == SunxiGateComplete &&
+           f.Word == 0x00030001u && ds.OwnsOff && f.Writes == 1,
+           "shared word Dx clears only bit 1 and preserves TWI0 bits");
+    Expect(PepGateRestore(&ds, &twi1) == SunxiGateComplete &&
+           f.Word == 0x00030003u && !ds.OwnsOff && f.Writes == 2,
+           "shared word Dx restores only bit 1 and preserves TWI0 bits");
+
+    /* Corrupt write during Dx off faults and conservatively owns off. */
+    f.Corrupt = 1;
+    Expect(PepGateDxOff(&ds, &twi1) == SunxiGateFault &&
+           ds.Blocked && ds.OwnsOff && f.Writes == 3,
+           "Dx corrupt write faults and retains OwnsOff");
+
+    puts("PASS: PEP F0/F1 ordering, verification, exactly-once worker, removal, reset witness, fault/shared-word and Dx gate");
     return EXIT_SUCCESS;
 }
