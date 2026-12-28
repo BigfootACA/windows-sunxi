@@ -52,6 +52,9 @@ typedef struct _MUSB_UFX_CTX {
     volatile LONG         PendingUsbIrq;
     volatile LONG         PendingTxIrq;
     volatile LONG         PendingRxIrq;
+    SUNXI_MUSB_EP0_STAGE  Ep0Stage;
+    uint8_t               PendingAddress;
+    BOOLEAN               HasPendingAddress;
     BOOLEAN               Mapped;
     BOOLEAN               Connected;
 } MUSB_UFX_CTX;
@@ -62,16 +65,175 @@ typedef struct _MUSB_UFX_QUEUE_CTX {
 } MUSB_UFX_QUEUE_CTX;
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(MUSB_UFX_QUEUE_CTX, MusbUfxQueueCtx)
 
-static VOID UfxCompleteActiveEpLocked(MUSB_UFX_EP *ep, NTSTATUS st, WDFREQUEST *outReq, SIZE_T *outInfo)
+static EVT_WDF_REQUEST_CANCEL UfxEpTransferCancel;
+static EVT_WDF_OBJECT_CONTEXT_CLEANUP UfxEndpointCleanup;
+
+static VOID UfxDetachActiveEpLocked(MUSB_UFX_EP *ep, WDFREQUEST *outReq, SIZE_T *outInfo)
 {
-    *outReq = ep->ActiveReq;
-    *outInfo = (SIZE_T)ep->ActiveDone;
+    *outReq = NULL;
+    *outInfo = 0u;
+    WDFREQUEST req = ep->ActiveReq;
+    SIZE_T done = (SIZE_T)ep->ActiveDone;
+
     ep->ActiveReq = NULL;
     ep->ActiveBuf = NULL;
     ep->ActiveTotal = 0u;
     ep->ActiveDone = 0u;
+    ep->ActiveAppendZlp = FALSE;
     ep->ActiveNeedZlp = FALSE;
-    UNREFERENCED_PARAMETER(st);
+
+    if (req != NULL) {
+        NTSTATUS ust = WdfRequestUnmarkCancelable(req);
+        if (ust != STATUS_CANCELLED) {
+            *outReq = req;
+            *outInfo = done;
+        }
+    }
+}
+
+static VOID UfxAbortAllEndpoints(MUSB_UFX_CTX *d, NTSTATUS status)
+{
+    WDFREQUEST reqs[1u + 2u * SUNXI_MUSB_MAX_EPS];
+    SIZE_T infos[1u + 2u * SUNXI_MUSB_MAX_EPS];
+    ULONG count = 0u;
+
+    WdfSpinLockAcquire(d->Lock);
+    d->Ep0Stage = SunxiMusbEp0Idle;
+    d->HasPendingAddress = FALSE;
+    if (d->Ep0) {
+        WDFREQUEST r = NULL;
+        SIZE_T info = 0u;
+        d->Ep0->Stalled = FALSE;
+        UfxDetachActiveEpLocked(d->Ep0, &r, &info);
+        if (r) { reqs[count] = r; infos[count] = info; ++count; }
+    }
+    for (uint8_t epNum = 1u; epNum < SUNXI_MUSB_MAX_EPS; ++epNum) {
+        if (d->InEps[epNum]) {
+            WDFREQUEST r = NULL;
+            SIZE_T info = 0u;
+            d->InEps[epNum]->Stalled = FALSE;
+            UfxDetachActiveEpLocked(d->InEps[epNum], &r, &info);
+            if (r) { reqs[count] = r; infos[count] = info; ++count; }
+        }
+        if (d->OutEps[epNum]) {
+            WDFREQUEST r = NULL;
+            SIZE_T info = 0u;
+            d->OutEps[epNum]->Stalled = FALSE;
+            UfxDetachActiveEpLocked(d->OutEps[epNum], &r, &info);
+            if (r) { reqs[count] = r; infos[count] = info; ++count; }
+        }
+    }
+    WdfSpinLockRelease(d->Lock);
+
+    for (ULONG i = 0u; i < count; ++i) {
+        WdfRequestCompleteWithInformation(reqs[i], status, infos[i]);
+    }
+}
+
+static VOID UfxReconfigureEndpointsLocked(MUSB_UFX_CTX *d)
+{
+    if (!d || !d->Mapped) return;
+    SUNXI_MUSB_HW_IO io = MusbMakeIo(&d->Mmio);
+    for (uint8_t epNum = 1u; epNum < SUNXI_MUSB_MAX_EPS; ++epNum) {
+        if (d->InEps[epNum]) {
+            MUSB_UFX_EP *ep = d->InEps[epNum];
+            (void)SunxiMusbHwDevConfigureEp(&io, &d->FifoAlloc, epNum, true, ep->XferType, ep->MaxPacket);
+        }
+        if (d->OutEps[epNum]) {
+            MUSB_UFX_EP *ep = d->OutEps[epNum];
+            (void)SunxiMusbHwDevConfigureEp(&io, &d->FifoAlloc, epNum, false, ep->XferType, ep->MaxPacket);
+        }
+    }
+}
+
+static BOOLEAN UfxCheckPendingEp0SetupLocked(
+    MUSB_UFX_CTX *d,
+    USB_DEFAULT_PIPE_SETUP_PACKET *setupOut,
+    UFXENDPOINT *ep0UfxOut)
+{
+    *ep0UfxOut = NULL;
+    if (!d || !d->Mapped || !d->Ep0) return FALSE;
+    if (d->Ep0Stage != SunxiMusbEp0Idle || d->Ep0->ActiveReq != NULL) return FALSE;
+    SUNXI_MUSB_HW_IO io = MusbMakeIo(&d->Mmio);
+    if (SunxiMusbHwDevEp0ReadSetup(&io, (uint8_t *)setupOut)) {
+        d->Ep0Stage = SunxiMusbEp0NextStageFromSetup((const uint8_t *)setupOut);
+        *ep0UfxOut = d->Ep0->UfxEp;
+        return TRUE;
+    }
+    return FALSE;
+}
+
+static VOID UfxEpTransferCancel(_In_ WDFREQUEST Request)
+{
+    WDFQUEUE q = WdfRequestGetIoQueue(Request);
+    MUSB_UFX_EP *ep = q ? MusbUfxQueueCtx(q)->Ep : NULL;
+    MUSB_UFX_CTX *d = ep ? ep->Dev : NULL;
+    USB_DEFAULT_PIPE_SETUP_PACKET setupPkt;
+    UFXENDPOINT ep0Ufx = NULL;
+    BOOLEAN gotSetup = FALSE;
+
+    if (d && ep) {
+        WdfSpinLockAcquire(d->Lock);
+        if (ep->ActiveReq == Request) {
+            BOOLEAN wasIn = ep->ActiveIsIn;
+            ep->ActiveReq = NULL;
+            ep->ActiveBuf = NULL;
+            ep->ActiveTotal = 0u;
+            ep->ActiveDone = 0u;
+            ep->ActiveAppendZlp = FALSE;
+            ep->ActiveNeedZlp = FALSE;
+            if (ep->EpNum == 0u) {
+                d->Ep0Stage = SunxiMusbEp0Idle;
+                gotSetup = UfxCheckPendingEp0SetupLocked(d, &setupPkt, &ep0Ufx);
+            } else if (d->Mapped && ep->EpNum < SUNXI_MUSB_MAX_EPS && wasIn) {
+                SUNXI_MUSB_HW_IO io = MusbMakeIo(&d->Mmio);
+                SunxiMusbHwDevCancelInEp(&io, ep->EpNum);
+            }
+        }
+        WdfSpinLockRelease(d->Lock);
+    }
+
+    WdfRequestComplete(Request, STATUS_CANCELLED);
+    if (gotSetup && ep0Ufx) {
+        UfxEndpointNotifySetup(ep0Ufx, &setupPkt);
+    }
+}
+
+static VOID UfxEndpointCleanup(_In_ WDFOBJECT Object)
+{
+    MUSB_UFX_EP *ep = MusbUfxEp(Object);
+    MUSB_UFX_CTX *d = ep ? ep->Dev : NULL;
+    if (!d) return;
+
+    WDFREQUEST req = NULL;
+    SIZE_T info = 0u;
+
+    WdfSpinLockAcquire(d->Lock);
+    UfxDetachActiveEpLocked(ep, &req, &info);
+    if (ep->EpNum == 0u) {
+        if (d->Ep0 == ep) d->Ep0 = NULL;
+    } else if (ep->EpNum < SUNXI_MUSB_MAX_EPS) {
+        if (ep->IsIn && d->InEps[ep->EpNum] == ep) {
+            d->InEps[ep->EpNum] = NULL;
+            if (d->Mapped) {
+                SUNXI_MUSB_HW_IO io = MusbMakeIo(&d->Mmio);
+                uint16_t txe = io.Read16(io.Context, MUSB_REG_INTRTXE);
+                io.Write16(io.Context, MUSB_REG_INTRTXE, (uint16_t)(txe & ~(1u << ep->EpNum)));
+            }
+        } else if (!ep->IsIn && d->OutEps[ep->EpNum] == ep) {
+            d->OutEps[ep->EpNum] = NULL;
+            if (d->Mapped) {
+                SUNXI_MUSB_HW_IO io = MusbMakeIo(&d->Mmio);
+                uint16_t rxe = io.Read16(io.Context, MUSB_REG_INTRRXE);
+                io.Write16(io.Context, MUSB_REG_INTRRXE, (uint16_t)(rxe & ~(1u << ep->EpNum)));
+            }
+        }
+    }
+    WdfSpinLockRelease(d->Lock);
+
+    if (req) {
+        WdfRequestComplete(req, STATUS_CANCELLED);
+    }
 }
 
 static VOID UfxKickInEpLocked(MUSB_UFX_EP *ep)
@@ -83,14 +245,15 @@ static VOID UfxKickInEpLocked(MUSB_UFX_EP *ep)
     ULONG rem = ep->ActiveTotal - ep->ActiveDone;
     uint16_t mps = (ep->MaxPacket > 0u) ? ep->MaxPacket : 64u;
     uint16_t chunk = (rem > mps) ? mps : (uint16_t)rem;
+    const uint8_t *src = ep->ActiveBuf ? (ep->ActiveBuf + ep->ActiveDone) : NULL;
 
     if (ep->EpNum == 0u) {
-        BOOLEAN dataEnd = (rem <= mps) && (!ep->ActiveNeedZlp);
-        SunxiMusbHwDevEp0WriteIn(&io, ep->ActiveBuf + ep->ActiveDone, chunk, dataEnd ? true : false);
+        BOOLEAN dataEnd = (rem <= mps) && (!ep->ActiveNeedZlp || (chunk == 0u));
+        SunxiMusbHwDevEp0WriteIn(&io, src, chunk, dataEnd ? true : false);
         ep->ActiveDone += chunk;
         if (chunk == 0u) ep->ActiveNeedZlp = FALSE;
     } else {
-        if (SunxiMusbHwDevEpWriteIn(&io, ep->EpNum, ep->ActiveBuf + ep->ActiveDone, chunk)) {
+        if (SunxiMusbHwDevEpWriteIn(&io, ep->EpNum, src, chunk)) {
             ep->ActiveDone += chunk;
             if (chunk == 0u) ep->ActiveNeedZlp = FALSE;
         }
@@ -105,22 +268,33 @@ static VOID UfxDrainOutEpLocked(MUSB_UFX_EP *ep, WDFREQUEST *doneReq, SIZE_T *do
     if (!d || !d->Mapped || !ep->ActiveReq || ep->ActiveIsIn) return;
 
     SUNXI_MUSB_HW_IO io = MusbMakeIo(&d->Mmio);
+    io.Write8(io.Context, MUSB_REG_INDEX, ep->EpNum);
+    uint16_t rdy = (ep->EpNum == 0u)
+        ? (io.Read16(io.Context, MUSB_REG_TXCSR) & MUSB_CSR0_RXPKTRDY)
+        : (io.Read16(io.Context, MUSB_REG_RXCSR) & MUSB_RXCSR_RXPKTRDY);
+    io.Write8(io.Context, MUSB_REG_INDEX, 0u);
+    if (!rdy) return;
+
     ULONG rem = ep->ActiveTotal - ep->ActiveDone;
     uint16_t mps = (ep->MaxPacket > 0u) ? ep->MaxPacket : 64u;
+    uint16_t want = (rem > mps) ? mps : (uint16_t)rem;
+    uint8_t *dst = ep->ActiveBuf ? (ep->ActiveBuf + ep->ActiveDone) : NULL;
     uint16_t got = 0u;
 
     if (ep->EpNum == 0u) {
-        uint16_t want = (rem > mps) ? mps : (uint16_t)rem;
-        BOOLEAN last = (rem <= mps);
-        got = SunxiMusbHwDevEp0ReadOut(&io, ep->ActiveBuf + ep->ActiveDone, want, last ? true : false);
+        /* Hold SVDRXPKTRDY on final OUT packet so HANDSHAKE_IN writes SVDRXPKTRDY|DATAEND */
+        bool isLast = false;
+        got = SunxiMusbHwDevEp0ReadOutHoldLast(&io, dst, want, rem, mps, &isLast);
+        ep->ActiveDone += got;
+        if (isLast || ep->ActiveDone >= ep->ActiveTotal) {
+            UfxDetachActiveEpLocked(ep, doneReq, doneInfo);
+        }
     } else {
-        uint16_t want = (rem > mps) ? mps : (uint16_t)rem;
-        got = SunxiMusbHwDevEpReadOut(&io, ep->EpNum, ep->ActiveBuf + ep->ActiveDone, want);
-    }
-
-    ep->ActiveDone += got;
-    if (ep->ActiveDone >= ep->ActiveTotal || got < mps) {
-        UfxCompleteActiveEpLocked(ep, STATUS_SUCCESS, doneReq, doneInfo);
+        got = SunxiMusbHwDevEpReadOut(&io, ep->EpNum, dst, want);
+        ep->ActiveDone += got;
+        if (ep->ActiveDone >= ep->ActiveTotal || got < mps) {
+            UfxDetachActiveEpLocked(ep, doneReq, doneInfo);
+        }
     }
 }
 
@@ -139,7 +313,7 @@ static VOID UfxEpTransferIoctl(
     UNREFERENCED_PARAMETER(InputBufferLength);
     MUSB_UFX_EP *ep = MusbUfxQueueCtx(Queue)->Ep;
     MUSB_UFX_CTX *d = ep ? ep->Dev : NULL;
-    if (!ep || !d || !d->Mapped) {
+    if (!ep || !d) {
         WdfRequestComplete(Request, STATUS_DEVICE_NOT_READY);
         return;
     }
@@ -147,19 +321,59 @@ static VOID UfxEpTransferIoctl(
     switch (IoControlCode) {
     case IOCTL_INTERNAL_USBFN_CONTROL_STATUS_HANDSHAKE_IN: {
         WdfSpinLockAcquire(d->Lock);
+        if (!d->Mapped) {
+            WdfSpinLockRelease(d->Lock);
+            WdfRequestComplete(Request, STATUS_DEVICE_NOT_READY);
+            return;
+        }
+        if (ep->ActiveReq != NULL) {
+            WdfSpinLockRelease(d->Lock);
+            WdfRequestComplete(Request, STATUS_DEVICE_BUSY);
+            return;
+        }
+        NTSTATUS cst = WdfRequestMarkCancelableEx(Request, UfxEpTransferCancel);
+        if (!NT_SUCCESS(cst)) {
+            WdfSpinLockRelease(d->Lock);
+            WdfRequestComplete(Request, cst);
+            return;
+        }
+        ep->ActiveReq = Request;
+        ep->ActiveBuf = NULL;
+        ep->ActiveTotal = 0u;
+        ep->ActiveDone = 0u;
+        ep->ActiveIsIn = TRUE;
+        ep->ActiveAppendZlp = FALSE;
+        ep->ActiveNeedZlp = FALSE;
+        d->Ep0Stage = SunxiMusbEp0StatusIn;
         SUNXI_MUSB_HW_IO io = MusbMakeIo(&d->Mmio);
         SunxiMusbHwDevEp0StatusStage(&io, true);
         WdfSpinLockRelease(d->Lock);
-        WdfRequestComplete(Request, STATUS_SUCCESS);
         return;
     }
 
     case IOCTL_INTERNAL_USBFN_CONTROL_STATUS_HANDSHAKE_OUT: {
+        USB_DEFAULT_PIPE_SETUP_PACKET setupPkt;
+        UFXENDPOINT ep0Ufx = NULL;
+        BOOLEAN gotSetup = FALSE;
+
         WdfSpinLockAcquire(d->Lock);
+        if (!d->Mapped) {
+            WdfSpinLockRelease(d->Lock);
+            WdfRequestComplete(Request, STATUS_DEVICE_NOT_READY);
+            return;
+        }
         SUNXI_MUSB_HW_IO io = MusbMakeIo(&d->Mmio);
         SunxiMusbHwDevEp0StatusStage(&io, false);
+        if (d->Ep0Stage == SunxiMusbEp0StatusOut) {
+            d->Ep0Stage = SunxiMusbEp0Idle;
+        }
+        gotSetup = UfxCheckPendingEp0SetupLocked(d, &setupPkt, &ep0Ufx);
         WdfSpinLockRelease(d->Lock);
+
         WdfRequestComplete(Request, STATUS_SUCCESS);
+        if (gotSetup && ep0Ufx) {
+            UfxEndpointNotifySetup(ep0Ufx, &setupPkt);
+        }
         return;
     }
 
@@ -175,18 +389,31 @@ static VOID UfxEpTransferIoctl(
             }
         }
         WdfSpinLockAcquire(d->Lock);
+        if (!d->Mapped) {
+            WdfSpinLockRelease(d->Lock);
+            WdfRequestComplete(Request, STATUS_DEVICE_NOT_READY);
+            return;
+        }
         if (ep->ActiveReq != NULL) {
             WdfSpinLockRelease(d->Lock);
             WdfRequestComplete(Request, STATUS_DEVICE_BUSY);
             return;
         }
+        NTSTATUS cst = WdfRequestMarkCancelableEx(Request, UfxEpTransferCancel);
+        if (!NT_SUCCESS(cst)) {
+            WdfSpinLockRelease(d->Lock);
+            WdfRequestComplete(Request, cst);
+            return;
+        }
+        uint16_t mps = (ep->MaxPacket > 0u) ? ep->MaxPacket : 64u;
         ep->ActiveReq = Request;
         ep->ActiveBuf = (PUCHAR)buf;
         ep->ActiveTotal = (ULONG)len;
         ep->ActiveDone = 0u;
         ep->ActiveIsIn = TRUE;
         ep->ActiveAppendZlp = (IoControlCode == IOCTL_INTERNAL_USBFN_TRANSFER_IN_APPEND_ZERO_PKT);
-        ep->ActiveNeedZlp = ep->ActiveAppendZlp && (len > 0u) && ((len % (ep->MaxPacket ? ep->MaxPacket : 64u)) == 0u);
+        ep->ActiveNeedZlp = (len == 0u) || (ep->ActiveAppendZlp && ((len % mps) == 0u));
+        if (ep->EpNum == 0u) d->Ep0Stage = SunxiMusbEp0DataIn;
         UfxKickInEpLocked(ep);
         WdfSpinLockRelease(d->Lock);
         return;
@@ -204,10 +431,28 @@ static VOID UfxEpTransferIoctl(
         }
         WDFREQUEST doneReq = NULL;
         SIZE_T doneInfo = 0u;
+        NTSTATUS doneSt = STATUS_SUCCESS;
+
         WdfSpinLockAcquire(d->Lock);
+        if (!d->Mapped) {
+            WdfSpinLockRelease(d->Lock);
+            WdfRequestComplete(Request, STATUS_DEVICE_NOT_READY);
+            return;
+        }
         if (ep->ActiveReq != NULL) {
             WdfSpinLockRelease(d->Lock);
             WdfRequestComplete(Request, STATUS_DEVICE_BUSY);
+            return;
+        }
+        if (len == 0u) {
+            WdfSpinLockRelease(d->Lock);
+            WdfRequestCompleteWithInformation(Request, STATUS_SUCCESS, 0u);
+            return;
+        }
+        NTSTATUS cst = WdfRequestMarkCancelableEx(Request, UfxEpTransferCancel);
+        if (!NT_SUCCESS(cst)) {
+            WdfSpinLockRelease(d->Lock);
+            WdfRequestComplete(Request, cst);
             return;
         }
         ep->ActiveReq = Request;
@@ -217,23 +462,17 @@ static VOID UfxEpTransferIoctl(
         ep->ActiveIsIn = FALSE;
         ep->ActiveAppendZlp = FALSE;
         ep->ActiveNeedZlp = FALSE;
+        if (ep->EpNum == 0u) d->Ep0Stage = SunxiMusbEp0DataOut;
 
-        /* Check if an OUT packet is already sitting in the FIFO */
-        if (len == 0u) {
-            UfxCompleteActiveEpLocked(ep, STATUS_SUCCESS, &doneReq, &doneInfo);
-        } else {
-            SUNXI_MUSB_HW_IO io = MusbMakeIo(&d->Mmio);
-            io.Write8(io.Context, MUSB_REG_INDEX, ep->EpNum);
-            uint16_t rdy = (ep->EpNum == 0u)
-                ? (io.Read16(io.Context, MUSB_REG_TXCSR) & MUSB_CSR0_RXPKTRDY)
-                : (io.Read16(io.Context, MUSB_REG_RXCSR) & MUSB_RXCSR_RXPKTRDY);
-            if (rdy) {
-                UfxDrainOutEpLocked(ep, &doneReq, &doneInfo);
-            }
+        /* Drain immediately if an OUT packet is already sitting in the FIFO */
+        UfxDrainOutEpLocked(ep, &doneReq, &doneInfo);
+        if (ep->EpNum == 0u && doneReq != NULL) {
+            d->Ep0Stage = SunxiMusbEp0StatusIn;
         }
         WdfSpinLockRelease(d->Lock);
+
         if (doneReq) {
-            WdfRequestCompleteWithInformation(doneReq, STATUS_SUCCESS, doneInfo);
+            WdfRequestCompleteWithInformation(doneReq, doneSt, doneInfo);
         }
         return;
     }
@@ -258,31 +497,50 @@ static VOID UfxEpCommandIoctl(
     NTSTATUS st = STATUS_INVALID_DEVICE_REQUEST;
     SIZE_T info = 0u;
 
-    if (!ep || !d || !d->Mapped) {
+    if (!ep || !d) {
         WdfRequestComplete(Request, STATUS_DEVICE_NOT_READY);
         return;
     }
+
+    USB_DEFAULT_PIPE_SETUP_PACKET setupPkt;
+    UFXENDPOINT ep0Ufx = NULL;
+    BOOLEAN gotSetup = FALSE;
 
     if (IoControlCode == IOCTL_INTERNAL_USBFN_SET_PIPE_STATE) {
         BOOLEAN *stall = NULL;
         st = WdfRequestRetrieveInputBuffer(Request, sizeof(*stall), (PVOID *)&stall, NULL);
         if (NT_SUCCESS(st)) {
             WdfSpinLockAcquire(d->Lock);
-            SUNXI_MUSB_HW_IO io = MusbMakeIo(&d->Mmio);
-            SunxiMusbHwDevSetStall(&io, ep->EpNum, ep->IsIn ? true : false, (*stall) ? true : false);
-            ep->Stalled = *stall;
+            if (!d->Mapped) {
+                st = STATUS_DEVICE_NOT_READY;
+            } else {
+                SUNXI_MUSB_HW_IO io = MusbMakeIo(&d->Mmio);
+                SunxiMusbHwDevSetStall(&io, ep->EpNum, ep->IsIn ? true : false, (*stall) ? true : false);
+                ep->Stalled = *stall;
+                if (ep->EpNum == 0u) {
+                    d->Ep0Stage = SunxiMusbEp0Idle;
+                    if (!(*stall)) {
+                        gotSetup = UfxCheckPendingEp0SetupLocked(d, &setupPkt, &ep0Ufx);
+                    }
+                }
+            }
             WdfSpinLockRelease(d->Lock);
         }
     } else if (IoControlCode == IOCTL_INTERNAL_USBFN_GET_PIPE_STATE) {
         BOOLEAN *outStall = NULL;
         st = WdfRequestRetrieveOutputBuffer(Request, sizeof(*outStall), (PVOID *)&outStall, NULL);
         if (NT_SUCCESS(st)) {
+            WdfSpinLockAcquire(d->Lock);
             *outStall = ep->Stalled;
+            WdfSpinLockRelease(d->Lock);
             info = sizeof(*outStall);
         }
     }
 
     WdfRequestCompleteWithInformation(Request, st, info);
+    if (gotSetup && ep0Ufx) {
+        UfxEndpointNotifySetup(ep0Ufx, &setupPkt);
+    }
 }
 
 /* ---------- UFX Device Callbacks ---------- */
@@ -311,6 +569,8 @@ static VOID UfxOnHostConnect(_In_ UFXDEVICE UfxDevice)
         WdfSpinLockAcquire(d->Lock);
         SUNXI_MUSB_HW_IO io = MusbMakeIo(&d->Mmio);
         SunxiMusbHwEnterDeviceMode(&io, true);
+        d->Ep0Stage = SunxiMusbEp0Idle;
+        d->HasPendingAddress = FALSE;
         d->Connected = TRUE;
         WdfSpinLockRelease(d->Lock);
     }
@@ -320,12 +580,15 @@ static VOID UfxOnHostConnect(_In_ UFXDEVICE UfxDevice)
 static VOID UfxOnHostDisconnect(_In_ UFXDEVICE UfxDevice)
 {
     MUSB_UFX_CTX *d = MusbUfxDevLink(UfxDevice)->Ctx;
-    if (d && d->Mapped) {
+    if (d) {
         WdfSpinLockAcquire(d->Lock);
-        SUNXI_MUSB_HW_IO io = MusbMakeIo(&d->Mmio);
-        SunxiMusbHwDisconnectDevice(&io);
+        if (d->Mapped) {
+            SUNXI_MUSB_HW_IO io = MusbMakeIo(&d->Mmio);
+            SunxiMusbHwDisconnectDevice(&io);
+        }
         d->Connected = FALSE;
         WdfSpinLockRelease(d->Lock);
+        UfxAbortAllEndpoints(d, STATUS_CANCELLED);
     }
     UfxDeviceEventComplete(UfxDevice, STATUS_SUCCESS);
 }
@@ -333,10 +596,20 @@ static VOID UfxOnHostDisconnect(_In_ UFXDEVICE UfxDevice)
 static VOID UfxOnAddressed(_In_ UFXDEVICE UfxDevice, _In_ USHORT UsbAddress)
 {
     MUSB_UFX_CTX *d = MusbUfxDevLink(UfxDevice)->Ctx;
-    if (d && d->Mapped) {
+    if (d) {
         WdfSpinLockAcquire(d->Lock);
-        SUNXI_MUSB_HW_IO io = MusbMakeIo(&d->Mmio);
-        SunxiMusbHwDevSetAddress(&io, (uint8_t)(UsbAddress & 0x7Fu));
+        uint8_t addr = (uint8_t)(UsbAddress & 0x7Fu);
+        if (addr != 0u && d->Ep0Stage == SunxiMusbEp0StatusIn) {
+            /* Mentor MUSB requires FADDR update AFTER SET_ADDRESS status stage */
+            d->PendingAddress = addr;
+            d->HasPendingAddress = TRUE;
+        } else {
+            d->HasPendingAddress = FALSE;
+            if (d->Mapped) {
+                SUNXI_MUSB_HW_IO io = MusbMakeIo(&d->Mmio);
+                SunxiMusbHwDevSetAddress(&io, addr);
+            }
+        }
         WdfSpinLockRelease(d->Lock);
     }
     UfxDeviceEventComplete(UfxDevice, STATUS_SUCCESS);
@@ -357,6 +630,7 @@ static NTSTATUS UfxCreateEndpointInternal(
 
     WDF_OBJECT_ATTRIBUTES epAttr;
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&epAttr, MUSB_UFX_EP);
+    epAttr.EvtCleanupCallback = UfxEndpointCleanup;
 
     WDF_IO_QUEUE_CONFIG xferCfg, cmdCfg;
     WDF_IO_QUEUE_CONFIG_INIT(&xferCfg, WdfIoQueueDispatchSequential);
@@ -388,19 +662,24 @@ static NTSTATUS UfxCreateEndpointInternal(
     MusbUfxQueueCtx(ep->TransferQueue)->Ep = ep;
     MusbUfxQueueCtx(ep->CommandQueue)->Ep = ep;
 
+    NTSTATUS cfgSt = STATUS_SUCCESS;
     WdfSpinLockAcquire(d->Lock);
     if (epNum == 0u) {
         d->Ep0 = ep;
     } else if (epNum < SUNXI_MUSB_MAX_EPS) {
-        if (isIn) d->InEps[epNum] = ep;
-        else      d->OutEps[epNum] = ep;
         if (d->Mapped) {
             SUNXI_MUSB_HW_IO io = MusbMakeIo(&d->Mmio);
-            (void)SunxiMusbHwDevConfigureEp(&io, &d->FifoAlloc, epNum, isIn ? true : false, xferType, maxPacket);
+            if (!SunxiMusbHwDevConfigureEp(&io, &d->FifoAlloc, epNum, isIn ? true : false, xferType, maxPacket)) {
+                cfgSt = STATUS_INSUFFICIENT_RESOURCES;
+            }
+        }
+        if (NT_SUCCESS(cfgSt)) {
+            if (isIn) d->InEps[epNum] = ep;
+            else      d->OutEps[epNum] = ep;
         }
     }
     WdfSpinLockRelease(d->Lock);
-    return STATUS_SUCCESS;
+    return cfgSt;
 }
 
 static VOID UfxOnDefaultEndpointAdd(
@@ -427,7 +706,7 @@ static NTSTATUS UfxOnEndpointAdd(
     uint8_t xferType = (uint8_t)(Descriptor->bmAttributes & 0x03u);
     uint16_t maxPkt = (uint16_t)(Descriptor->wMaxPacketSize & 0x07FFu);
 
-    if (epNum == 0u || epNum >= SUNXI_MUSB_MAX_EPS) return STATUS_INVALID_PARAMETER;
+    if (epNum == 0u || epNum >= SUNXI_MUSB_MAX_EPS || maxPkt == 0u) return STATUS_INVALID_PARAMETER;
     return UfxCreateEndpointInternal(d, UfxDevice, EndpointInit, epNum, isIn, xferType, maxPkt);
 }
 
@@ -452,12 +731,30 @@ static VOID UfxOnPortDetect(_In_ UFXDEVICE UfxDevice)
 static VOID UfxOnRemoteWakeup(_In_ UFXDEVICE UfxDevice)
 {
     MUSB_UFX_CTX *d = MusbUfxDevLink(UfxDevice)->Ctx;
-    if (d && d->Mapped) {
-        SUNXI_MUSB_HW_IO io = MusbMakeIo(&d->Mmio);
-        uint8_t pwr = io.Read8(io.Context, MUSB_REG_POWER);
-        io.Write8(io.Context, MUSB_REG_POWER, (uint8_t)(pwr | MUSB_POWER_RESUME));
-        KeStallExecutionProcessor(10000u);
-        io.Write8(io.Context, MUSB_REG_POWER, (uint8_t)(pwr & ~MUSB_POWER_RESUME));
+    if (d) {
+        BOOLEAN asserted = FALSE;
+        WdfSpinLockAcquire(d->Lock);
+        if (d->Mapped) {
+            SUNXI_MUSB_HW_IO io = MusbMakeIo(&d->Mmio);
+            uint8_t pwr = io.Read8(io.Context, MUSB_REG_POWER);
+            io.Write8(io.Context, MUSB_REG_POWER, (uint8_t)(pwr | MUSB_POWER_RESUME));
+            asserted = TRUE;
+        }
+        WdfSpinLockRelease(d->Lock);
+
+        if (asserted) {
+            LARGE_INTEGER delay;
+            delay.QuadPart = -100000LL; /* 10 ms at PASSIVE_LEVEL */
+            KeDelayExecutionThread(KernelMode, FALSE, &delay);
+
+            WdfSpinLockAcquire(d->Lock);
+            if (d->Mapped) {
+                SUNXI_MUSB_HW_IO io = MusbMakeIo(&d->Mmio);
+                uint8_t pwr = io.Read8(io.Context, MUSB_REG_POWER);
+                io.Write8(io.Context, MUSB_REG_POWER, (uint8_t)(pwr & ~(unsigned)MUSB_POWER_RESUME));
+            }
+            WdfSpinLockRelease(d->Lock);
+        }
     }
     UfxDeviceEventComplete(UfxDevice, STATUS_SUCCESS);
 }
@@ -466,11 +763,15 @@ static VOID UfxOnControllerReset(_In_ UFXDEVICE UfxDevice, _In_opt_ PUFX_HARDWAR
 {
     UNREFERENCED_PARAMETER(Ctx);
     MUSB_UFX_CTX *d = MusbUfxDevLink(UfxDevice)->Ctx;
-    if (d && d->Mapped) {
+    if (d) {
         WdfSpinLockAcquire(d->Lock);
-        SUNXI_MUSB_HW_IO io = MusbMakeIo(&d->Mmio);
-        SunxiMusbHwDevReset(&io, &d->FifoAlloc);
+        if (d->Mapped) {
+            SUNXI_MUSB_HW_IO io = MusbMakeIo(&d->Mmio);
+            SunxiMusbHwDevReset(&io, &d->FifoAlloc);
+            UfxReconfigureEndpointsLocked(d);
+        }
         WdfSpinLockRelease(d->Lock);
+        UfxAbortAllEndpoints(d, STATUS_CANCELLED);
     }
     UfxDeviceEventComplete(UfxDevice, STATUS_SUCCESS);
 }
@@ -478,9 +779,13 @@ static VOID UfxOnControllerReset(_In_ UFXDEVICE UfxDevice, _In_opt_ PUFX_HARDWAR
 static VOID UfxOnTestModeSet(_In_ UFXDEVICE UfxDevice, _In_ ULONG TestMode)
 {
     MUSB_UFX_CTX *d = MusbUfxDevLink(UfxDevice)->Ctx;
-    if (d && d->Mapped) {
-        SUNXI_MUSB_HW_IO io = MusbMakeIo(&d->Mmio);
-        io.Write8(io.Context, MUSB_REG_TESTMODE, (uint8_t)(TestMode & 0xFFu));
+    if (d) {
+        WdfSpinLockAcquire(d->Lock);
+        if (d->Mapped) {
+            SUNXI_MUSB_HW_IO io = MusbMakeIo(&d->Mmio);
+            io.Write8(io.Context, MUSB_REG_TESTMODE, SunxiMusbHwDevEncodeTestMode(TestMode));
+        }
+        WdfSpinLockRelease(d->Lock);
     }
     UfxDeviceEventComplete(UfxDevice, STATUS_SUCCESS);
 }
@@ -512,67 +817,124 @@ static VOID UfxMusbDpc(_In_ WDFINTERRUPT Interrupt, _In_ WDFOBJECT AssociatedObj
 {
     UNREFERENCED_PARAMETER(Interrupt);
     MUSB_UFX_CTX *d = MusbUfxCtx(AssociatedObject);
-    if (!d || !d->Mapped || !d->UfxDevice) return;
+    if (!d || !d->UfxDevice) return;
 
     uint8_t u = (uint8_t)InterlockedExchange(&d->PendingUsbIrq, 0);
     uint16_t tx = (uint16_t)InterlockedExchange(&d->PendingTxIrq, 0);
     uint16_t rx = (uint16_t)InterlockedExchange(&d->PendingRxIrq, 0);
 
-    SUNXI_MUSB_HW_IO io = MusbMakeIo(&d->Mmio);
-
     if (u & MUSB_INTR_RESET) {
+        SUNXI_MUSB_SPEED spd = SunxiMusbSpeedFull;
         WdfSpinLockAcquire(d->Lock);
-        SunxiMusbHwDevReset(&io, &d->FifoAlloc);
-        SUNXI_MUSB_SPEED spd = SunxiMusbHwDevGetSpeed(&io);
+        if (d->Mapped) {
+            SUNXI_MUSB_HW_IO io = MusbMakeIo(&d->Mmio);
+            SunxiMusbHwDevReset(&io, &d->FifoAlloc);
+            UfxReconfigureEndpointsLocked(d);
+            spd = SunxiMusbHwDevGetSpeed(&io);
+        }
         WdfSpinLockRelease(d->Lock);
+        UfxAbortAllEndpoints(d, STATUS_CANCELLED);
         UfxDeviceNotifyReset(d->UfxDevice, (spd == SunxiMusbSpeedHigh) ? UsbHighSpeed : UsbFullSpeed);
     }
     if (u & MUSB_INTR_SUSPEND)    UfxDeviceNotifySuspend(d->UfxDevice);
     if (u & MUSB_INTR_RESUME)     UfxDeviceNotifyResume(d->UfxDevice);
-    if (u & MUSB_INTR_DISCONNECT) UfxDeviceNotifyDetach(d->UfxDevice);
+    if (u & MUSB_INTR_DISCONNECT) {
+        WdfSpinLockAcquire(d->Lock);
+        d->Connected = FALSE;
+        WdfSpinLockRelease(d->Lock);
+        UfxAbortAllEndpoints(d, STATUS_CANCELLED);
+        UfxDeviceNotifyDetach(d->UfxDevice);
+    }
 
     /* EP0 interrupt (SETUP, IN completion, or OUT data arrival) */
-    if ((tx & 0x0001u) && d->Ep0) {
+    if (tx & 0x0001u) {
         WDFREQUEST doneReq = NULL;
         SIZE_T doneInfo = 0u;
+        NTSTATUS doneSt = STATUS_SUCCESS;
         USB_DEFAULT_PIPE_SETUP_PACKET setupPkt;
+        UFXENDPOINT ep0Ufx = NULL;
         BOOLEAN gotSetup = FALSE;
 
         WdfSpinLockAcquire(d->Lock);
         MUSB_UFX_EP *ep0 = d->Ep0;
-        if (ep0->ActiveReq && ep0->ActiveIsIn) {
-            if (ep0->ActiveDone < ep0->ActiveTotal || ep0->ActiveNeedZlp) {
-                UfxKickInEpLocked(ep0);
-            } else {
-                UfxCompleteActiveEpLocked(ep0, STATUS_SUCCESS, &doneReq, &doneInfo);
+        if (d->Mapped && ep0) {
+            SUNXI_MUSB_HW_IO io = MusbMakeIo(&d->Mmio);
+            io.Write8(io.Context, MUSB_REG_INDEX, 0u);
+            uint16_t csr0 = io.Read16(io.Context, MUSB_REG_TXCSR);
+
+            if (csr0 & MUSB_CSR0_P_SENTSTALL) {
+                io.Write16(io.Context, MUSB_REG_TXCSR,
+                           (uint16_t)(csr0 & ~(MUSB_CSR0_P_SENTSTALL | MUSB_CSR0_P_SENDSTALL)));
+                ep0->Stalled = FALSE;
+                d->Ep0Stage = SunxiMusbEp0Idle;
             }
-        } else if (ep0->ActiveReq && !ep0->ActiveIsIn) {
-            UfxDrainOutEpLocked(ep0, &doneReq, &doneInfo);
-        } else if (SunxiMusbHwDevEp0ReadSetup(&io, (uint8_t *)&setupPkt)) {
-            gotSetup = TRUE;
+            if (csr0 & MUSB_CSR0_P_SETUPEND) {
+                io.Write16(io.Context, MUSB_REG_TXCSR, MUSB_CSR0_P_SVDSETUPEND);
+                d->Ep0Stage = SunxiMusbEp0Idle;
+                d->HasPendingAddress = FALSE;
+                if (ep0->ActiveReq) {
+                    UfxDetachActiveEpLocked(ep0, &doneReq, &doneInfo);
+                    doneSt = STATUS_CANCELLED;
+                }
+            }
+
+            if (ep0->ActiveReq && ep0->ActiveIsIn) {
+                if (ep0->ActiveDone < ep0->ActiveTotal || ep0->ActiveNeedZlp) {
+                    UfxKickInEpLocked(ep0);
+                } else {
+                    UfxDetachActiveEpLocked(ep0, &doneReq, &doneInfo);
+                    if (d->Ep0Stage == SunxiMusbEp0StatusIn) {
+                        d->Ep0Stage = SunxiMusbEp0Idle;
+                        if (d->HasPendingAddress) {
+                            SunxiMusbHwDevSetAddress(&io, d->PendingAddress);
+                            d->HasPendingAddress = FALSE;
+                        }
+                    } else if (d->Ep0Stage == SunxiMusbEp0DataIn) {
+                        /*
+                         * On MUSB, DATAEND on the last IN packet lets hardware
+                         * handle the OUT status ZLP; the next SETUP can already
+                         * be waiting in RXPKTRDY right now. Return to Idle so
+                         * this DPC pass parses it immediately.
+                         */
+                        d->Ep0Stage = SunxiMusbEp0Idle;
+                    }
+                }
+            } else if (ep0->ActiveReq && !ep0->ActiveIsIn) {
+                UfxDrainOutEpLocked(ep0, &doneReq, &doneInfo);
+                if (doneReq != NULL) {
+                    d->Ep0Stage = SunxiMusbEp0StatusIn;
+                }
+            }
+
+            /*
+             * Only parse a SETUP packet when EP0 is IDLE; in DATA_OUT, an
+             * early OUT data packet arriving before TRANSFER_OUT must remain
+             * untouched in the FIFO (RXPKTRDY set) for UfxEpTransferIoctl.
+             */
+            gotSetup = UfxCheckPendingEp0SetupLocked(d, &setupPkt, &ep0Ufx);
         }
         WdfSpinLockRelease(d->Lock);
 
         if (doneReq) {
-            WdfRequestCompleteWithInformation(doneReq, STATUS_SUCCESS, doneInfo);
+            WdfRequestCompleteWithInformation(doneReq, doneSt, doneInfo);
         }
-        if (gotSetup) {
-            UfxEndpointNotifySetup(d->Ep0->UfxEp, &setupPkt);
+        if (gotSetup && ep0Ufx) {
+            UfxEndpointNotifySetup(ep0Ufx, &setupPkt);
         }
     }
 
     /* EP1..EP4 IN completions */
     for (uint8_t epNum = 1u; epNum < SUNXI_MUSB_MAX_EPS; ++epNum) {
-        if ((tx & (1u << epNum)) && d->InEps[epNum]) {
+        if (tx & (1u << epNum)) {
             WDFREQUEST doneReq = NULL;
             SIZE_T doneInfo = 0u;
             WdfSpinLockAcquire(d->Lock);
             MUSB_UFX_EP *ep = d->InEps[epNum];
-            if (ep->ActiveReq) {
+            if (d->Mapped && ep && ep->ActiveReq) {
                 if (ep->ActiveDone < ep->ActiveTotal || ep->ActiveNeedZlp) {
                     UfxKickInEpLocked(ep);
                 } else {
-                    UfxCompleteActiveEpLocked(ep, STATUS_SUCCESS, &doneReq, &doneInfo);
+                    UfxDetachActiveEpLocked(ep, &doneReq, &doneInfo);
                 }
             }
             WdfSpinLockRelease(d->Lock);
@@ -582,12 +944,12 @@ static VOID UfxMusbDpc(_In_ WDFINTERRUPT Interrupt, _In_ WDFOBJECT AssociatedObj
 
     /* EP1..EP4 OUT arrivals */
     for (uint8_t epNum = 1u; epNum < SUNXI_MUSB_MAX_EPS; ++epNum) {
-        if ((rx & (1u << epNum)) && d->OutEps[epNum]) {
+        if (rx & (1u << epNum)) {
             WDFREQUEST doneReq = NULL;
             SIZE_T doneInfo = 0u;
             WdfSpinLockAcquire(d->Lock);
             MUSB_UFX_EP *ep = d->OutEps[epNum];
-            if (ep->ActiveReq) {
+            if (d->Mapped && ep && ep->ActiveReq) {
                 UfxDrainOutEpLocked(ep, &doneReq, &doneInfo);
             }
             WdfSpinLockRelease(d->Lock);
@@ -666,13 +1028,16 @@ static NTSTATUS UfxMusbD0Entry(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STAT
 static NTSTATUS UfxMusbD0Exit(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STATE Target)
 {
     MUSB_UFX_CTX *d = MusbUfxCtx(Device);
+    WdfSpinLockAcquire(d->Lock);
     if (d->Mapped) {
-        WdfSpinLockAcquire(d->Lock);
         SUNXI_MUSB_HW_IO io = MusbMakeIo(&d->Mmio);
         SunxiMusbHwDisconnectDevice(&io);
-        d->Connected = FALSE;
-        WdfSpinLockRelease(d->Lock);
     }
+    d->Connected = FALSE;
+    WdfSpinLockRelease(d->Lock);
+
+    UfxAbortAllEndpoints(d, STATUS_CANCELLED);
+
     if (d->UfxDevice) {
         UfxDeviceNotifyDetach(d->UfxDevice);
         if (Target == WdfPowerDeviceD3Final) {
@@ -686,13 +1051,26 @@ static NTSTATUS UfxMusbRelease(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST Translat
 {
     UNREFERENCED_PARAMETER(Translated);
     MUSB_UFX_CTX *d = MusbUfxCtx(Device);
+    PUCHAR regs = NULL;
+    SIZE_T regBytes = 0u;
+
+    UfxAbortAllEndpoints(d, STATUS_CANCELLED);
+
+    WdfSpinLockAcquire(d->Lock);
     if (d->Mapped && d->Mmio.Regs) {
         SUNXI_MUSB_HW_IO io = MusbMakeIo(&d->Mmio);
         SunxiMusbHwQuiesce(&io);
-        MmUnmapIoSpace(d->Mmio.Regs, d->Mmio.RegBytes);
+        regs = d->Mmio.Regs;
+        regBytes = d->Mmio.RegBytes;
         d->Mmio.Regs = NULL;
         d->Mmio.RegBytes = 0u;
         d->Mapped = FALSE;
+    }
+    d->Connected = FALSE;
+    WdfSpinLockRelease(d->Lock);
+
+    if (regs) {
+        MmUnmapIoSpace(regs, regBytes);
     }
     return STATUS_SUCCESS;
 }
