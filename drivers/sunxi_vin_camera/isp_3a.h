@@ -30,6 +30,7 @@ typedef struct _SUNXI_ISP_3A_STATE {
     uint32_t PowerLineHz;         /* 50, 60, or 0; default 50 */
     uint32_t PendingSettleFrames; /* 2-frame sensor latency guard */
     uint32_t FrameCount;
+    uint32_t AwbSamples;          /* valid feedback events since last manual WB */
     uint32_t WbKelvin;            /* manual WB color temperature (default 5000) */
 } SUNXI_ISP_3A_STATE;
 
@@ -44,6 +45,9 @@ void SunxiIsp3aSetMode(
     SUNXI_ISP_3A_STATE *st,
     uint32_t vts,
     uint32_t lineTimeNs);
+
+/* Convert KS exposure (log2 seconds) with the current sensor line period. */
+uint32_t SunxiIspExposureLines(int32_t ev, const SUNXI_ISP_3A_STATE *st);
 
 /* Map color temperature in Kelvin (2800K tungsten .. 7500K shade) to Q8 WB gains. */
 void SunxiIspKelvinToGains(
@@ -67,6 +71,7 @@ bool SunxiIsp3aStep(
 /*
  * Lightweight center-weighted metering on an NV12 frame produced by hardware
  * ISP0 + VIPP0 (subsampled 16x16 grid = 256 samples, pure integer).
+ * Pass the applied ISP gains, or NULL to defer AWB while the new page loads.
  */
 void SunxiIspMeterNv12(
     const uint8_t *yPlane,
@@ -75,4 +80,5 @@ void SunxiIspMeterNv12(
     uint32_t height,
     uint32_t strideY,
     uint32_t strideUv,
+    const SUNXI_ISP_PARAMS *applied,
     SUNXI_ISP_STATS *statsOut);

@@ -87,6 +87,14 @@
 
 /* Byte offsets inside the 0x7700-byte ISP600 load DRAM buffer */
 #define ISP600_LOAD_REG_BYTES           0x1000u
+/* sun60iw2 RGB area follows the register, FE and Bayer sections.
+ * ISP602 uses four additional near-black entries just before the 4 KiB
+ * gamma bank. IMX214 tests verify both the shadow and saturation ends.
+ * Keep RGB DRC disabled when using this load image. */
+#define ISP600_GAMMA_PREFIX_WORDS       4u
+#define ISP600_LOAD_GAMMA_BANK          (ISP600_LOAD_REG_BYTES + 0x1800u + 0x2600u + 0x200u)
+#define ISP600_LOAD_GAMMA_OFFSET        (ISP600_LOAD_GAMMA_BANK - 4u * ISP600_GAMMA_PREFIX_WORDS)
+#define ISP600_LOAD_GAMMA_WORDS         (ISP600_GAMMA_PREFIX_WORDS + 0x1000u / 4u)
 #define ISP600_LOAD_REG_OFFSET          0x0100u
 #define ISP600_LOAD_GLOBAL_CFG0         (ISP600_LOAD_REG_OFFSET + 0x000u) /* 0x100 */
 #define ISP600_LOAD_GLOBAL_CFG1         (ISP600_LOAD_REG_OFFSET + 0x004u) /* 0x104 */
@@ -99,14 +107,14 @@
 #define ISP600_LOAD_D3D_CFG0            (ISP600_LOAD_REG_OFFSET + 0x220u) /* 0x320 */
 
 /*
- * Inferred WB gain register offsets in the ISP600 load buffer (not named in
- * isp600_reg.h; inferred from isp_default_tbl.h words [232..234]:
+ * Q8 WB gain offsets in the ISP600 load buffer, verified on ISP602 with
+ * IMX214 test patterns. BSP isp_default_tbl.h words [232..234] hold
  *   0x3A0 = 0x010001c4 (Gr=256 [31:16], R=452 [15:0]),
  *   0x3A4 = 0x01a20100 (B=418 [31:16], Gb=256 [15:0]),
- *   0x3A8 = 0x00000fff (12-bit clip)).
+ *   0x3A8 = 0x00000fff (12-bit clip).
  */
-#define ISP600_LOAD_WB_GAIN0_INFERRED   0x03A0u
-#define ISP600_LOAD_WB_GAIN1_INFERRED   0x03A4u
+#define ISP600_LOAD_WB_GAIN0            0x03A0u
+#define ISP600_LOAD_WB_GAIN1            0x03A4u
 
 /* Byte offset inside the 0x3400-byte ISP600 save_load DRAM buffer */
 #define ISP600_SAVE_LOAD_RANDOM_SEED    0x0030u
@@ -179,7 +187,8 @@ void SunxiIspDefaultCfg(SUNXI_ISP_CFG *cfg, uint32_t width, uint32_t height);
  * Build a complete 0x7700-byte ISP600 load DRAM buffer from the sun60iw2
  * default register table plus the requested geometry, Bayer phase, expand
  * bit-depths, and module bypass masks. DRAM LUT areas (0x1000..0x76FF) are
- * zero-initialized. Returns false on invalid parameters (leaving buffer untouched).
+ * zero-initialized except for the optional sRGB gamma table.
+ * Returns false on invalid parameters (leaving buffer untouched).
  */
 bool SunxiIspBuildLoadBuf(
     uint32_t *loadBuf,
@@ -196,16 +205,30 @@ bool SunxiIspBuildSaveLoadBuf(
     SUNXI_ISP_BAYER_FMT bayerFmt);
 
 /*
- * Update inferred Q8 white-balance gains in an initialized ISP600 load buffer.
+ * Update Q8 white-balance gains in an initialized ISP600 load buffer.
  * Clamps each gain to 12 bits [1..4095].
  */
-bool SunxiIspSetWbGainsInferred(
+bool SunxiIspSetWbGains(
     uint32_t *loadBuf,
     uint32_t bufBytes,
     uint32_t gainR,
     uint32_t gainGr,
     uint32_t gainGb,
     uint32_t gainB);
+
+/* Serialized by the ISP interrupt lock. LoadIndex is the page currently
+ * owned by hardware. Requests before PARA_LOAD coalesce on the other page. */
+typedef struct {
+    uint32_t LoadIndex;
+    uint32_t Red, Green, Blue;
+    uint32_t SettleLoads;
+    bool Pending;
+} SUNXI_ISP_WB_STATE;
+
+/* Returns the first modified word for cache maintenance, or NULL if unchanged. */
+uint32_t *SunxiIspStageWb(SUNXI_ISP_WB_STATE *state, void *workspace, uint32_t bytes,
+                          uint32_t red, uint32_t green, uint32_t blue);
+uint32_t SunxiIspAdvanceLoad(SUNXI_ISP_WB_STATE *state);
 
 /* Default table inspection helpers for host unit tests. */
 uint32_t SunxiIspDefaultTableCount(void);
@@ -216,6 +239,9 @@ uint32_t SunxiIspDefaultTableWord(uint32_t index);
  * Caller MUST guarantee PCK_VI and ISP clocks are enabled before calling!
  */
 bool SunxiIspReadVersion(const SUNXI_VIN_HW_IO *io, SUNXI_ISP_VERSION *out);
+
+/* Compare full sensor dimensions (before VIPP scaling) with the probed limits. */
+bool SunxiIspFitsOnline(const SUNXI_ISP_VERSION *ver, uint32_t width, uint32_t height);
 
 /* Program ISP0 AHB addresses, enable ONLINE mode, unmask IRQs, and start capture. */
 bool SunxiIspStart(

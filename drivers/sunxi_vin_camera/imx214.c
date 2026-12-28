@@ -444,10 +444,13 @@ NTSTATUS Imx214SetExposureGain(_Inout_ IMX214_SENSOR *Sensor, _In_ ULONG Exposur
     if (gainAna > 480u) gainAna = 480u;
 
     NTSTATUS st = Imx214WriteReg(Sensor, 0x0104u, 0x01u);
-    if (NT_SUCCESS(st)) st = Imx214WriteReg(Sensor, 0x0202u, (UCHAR)((ExposureLines >> 8) & 0xFFu));
+    if (!NT_SUCCESS(st)) return st;
+    st = Imx214WriteReg(Sensor, 0x0202u, (UCHAR)((ExposureLines >> 8) & 0xFFu));
     if (NT_SUCCESS(st)) st = Imx214WriteReg(Sensor, 0x0203u, (UCHAR)(ExposureLines & 0xFFu));
     if (NT_SUCCESS(st)) st = Imx214WriteReg(Sensor, 0x0204u, (UCHAR)((gainAna >> 8) & 0xFFu));
     if (NT_SUCCESS(st)) st = Imx214WriteReg(Sensor, 0x0205u, (UCHAR)(gainAna & 0xFFu));
-    if (NT_SUCCESS(st)) st = Imx214WriteReg(Sensor, 0x0104u, 0x00u);
-    return st;
+    /* Release group hold even on a failed payload write. A subsequent
+     * full update can then recover without a sensor power cycle. */
+    const NTSTATUS release = Imx214WriteReg(Sensor, 0x0104u, 0x00u);
+    return NT_SUCCESS(st) ? release : st;
 }

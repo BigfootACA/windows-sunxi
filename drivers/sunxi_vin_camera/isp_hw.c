@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 #include "isp_hw.h"
+#include "isp_srgb.h"
 
 #ifdef _KERNEL_MODE
 #include <ntddk.h>
@@ -350,11 +351,25 @@ bool SunxiIspBuildLoadBuf(
         return false;
     }
     if (cfg->OutputBits < 8u || cfg->OutputBits > 16u) return false;
+    if ((cfg->ModuleBypass1 & ISP600_MOD1_GAMMA_EN) &&
+        ((cfg->ModuleBypass1 & ISP600_MOD1_DRC_EN) || cfg->InputBits != 10u || !cfg->ExpandBlcEn))
+        return false;
 
     /* Copy the 4 KiB sun60iw2 default register image and zero all DRAM LUTs (0x1000..0x76FF). */
     ISP_MEMCPY(loadBuf, g_Isp600DefaultRegSun60iw2, ISP600_LOAD_REG_BYTES);
     ISP_MEMSET((uint8_t *)loadBuf + ISP600_LOAD_REG_BYTES, 0,
                VIN_ISP600_IMAGE_BYTES - ISP600_LOAD_REG_BYTES);
+
+    if (cfg->ModuleBypass1 & ISP600_MOD1_GAMMA_EN) {
+        /* Identical RGB10 lanes. IMX214 black level is 64, hence
+         * 959 maps to white. Fill through the final saturation entry. */
+        uint32_t *gamma = loadBuf + ISP600_LOAD_GAMMA_OFFSET / 4u;
+        for (uint32_t i = 0u; i < ISP600_LOAD_GAMMA_WORDS; ++i) {
+            const uint32_t linear = i >= 959u ? 1023u : (i * 1023u + 479u) / 959u;
+            const uint32_t v = ((uint32_t)g_SrgbLut[linear] * 1023u + 127u) / 255u;
+            gamma[i] = v | (v << 10u) | (v << 20u);
+        }
+    }
 
     /* GLOBAL_CFG0 (+0x100): input_fmt [2:0] */
     loadBuf[ISP600_LOAD_GLOBAL_CFG0 / 4u] =
@@ -404,7 +419,7 @@ bool SunxiIspBuildSaveLoadBuf(
     return true;
 }
 
-bool SunxiIspSetWbGainsInferred(
+bool SunxiIspSetWbGains(
     uint32_t *loadBuf,
     uint32_t bufBytes,
     uint32_t gainR,
@@ -413,12 +428,42 @@ bool SunxiIspSetWbGainsInferred(
     uint32_t gainB)
 {
     if (!loadBuf || bufBytes < VIN_ISP600_IMAGE_BYTES) return false;
-    /* Inferred layout from isp_default_tbl.h words 232..233 (0x3A0..0x3A4). */
-    loadBuf[ISP600_LOAD_WB_GAIN0_INFERRED / 4u] =
+    /* Layout verified with IMX214 solid colors and manual WB sweeps. */
+    loadBuf[ISP600_LOAD_WB_GAIN0 / 4u] =
         (ClampGain12(gainGr) << 16u) | ClampGain12(gainR);
-    loadBuf[ISP600_LOAD_WB_GAIN1_INFERRED / 4u] =
+    loadBuf[ISP600_LOAD_WB_GAIN1 / 4u] =
         (ClampGain12(gainB) << 16u) | ClampGain12(gainGb);
     return true;
+}
+
+uint32_t *SunxiIspStageWb(SUNXI_ISP_WB_STATE *state, void *workspace, uint32_t bytes,
+                          uint32_t red, uint32_t green, uint32_t blue)
+{
+    if (!state || !workspace || bytes < VIN_ISP600_WORKSPACE_BYTES) return NULL;
+    if (state->Red == red && state->Green == green && state->Blue == blue) return NULL;
+
+    const uint32_t offset = state->LoadIndex ? VIN_ISP600_LOAD0_OFFSET : VIN_ISP600_LOAD1_OFFSET;
+    uint32_t *page = (uint32_t *)((uint8_t *)workspace + offset);
+    if (!SunxiIspSetWbGains(page, VIN_ISP600_IMAGE_BYTES, red, green, green, blue)) return NULL;
+    state->Red = red;
+    state->Green = green;
+    state->Blue = blue;
+    state->Pending = true;
+    return page + ISP600_LOAD_WB_GAIN0 / 4u;
+}
+
+uint32_t SunxiIspAdvanceLoad(SUNXI_ISP_WB_STATE *state)
+{
+    if (state->Pending) {
+        state->LoadIndex ^= 1u;
+        state->Pending = false;
+        /* One load consumes the new page. Allow another frame to reach DMA
+         * before using output chroma to close the AWB loop. */
+        state->SettleLoads = 2u;
+    } else if (state->SettleLoads) {
+        --state->SettleLoads;
+    }
+    return state->LoadIndex;
 }
 
 uint32_t SunxiIspDefaultTableCount(void)
@@ -430,6 +475,28 @@ uint32_t SunxiIspDefaultTableWord(uint32_t index)
 {
     if (index >= SunxiIspDefaultTableCount()) return 0u;
     return g_Isp600DefaultRegSun60iw2[index];
+}
+
+/* ISP602 reports packed decimal dimensions. On the A733, 0x42243328
+ * means 3328 by 4224. Treating the low half as a binary 13096 accepts
+ * 3840-wide input but the last 512 columns then contain invalid data. */
+static uint32_t DecodeDimension(uint32_t bcd)
+{
+    uint32_t value = 0u;
+    for (uint32_t i = 0u; i < 4u; ++i) {
+        const uint32_t digit = (bcd >> (12u - 4u * i)) & 15u;
+        if (digit > 9u) return 0u;
+        value = value * 10u + digit;
+    }
+    return value;
+}
+
+bool SunxiIspFitsOnline(const SUNXI_ISP_VERSION *ver, uint32_t width, uint32_t height)
+{
+    return ver && ver->RawVer != 0u && ver->RawVer != 0xffffffffu &&
+        width >= ISP600_MIN_WIDTH && width <= ISP600_MAX_WIDTH && width <= ver->MaxWidth &&
+        height >= ISP600_MIN_HEIGHT && height <= ISP600_MAX_HEIGHT && height <= ver->MaxHeight &&
+        ((width | height) & 1u) == 0u;
 }
 
 bool SunxiIspReadVersion(const SUNXI_VIN_HW_IO *io, SUNXI_ISP_VERSION *out)
@@ -444,8 +511,8 @@ bool SunxiIspReadVersion(const SUNXI_VIN_HW_IO *io, SUNXI_ISP_VERSION *out)
     out->RawVer = ver;
     out->SmallVer = ver & 0xFFFu;
     out->BigVer = (ver >> 12u) & 0xFFFu;
-    out->MaxWidth = maxSz & 0xFFFFu;
-    out->MaxHeight = (maxSz >> 16u) & 0xFFFFu;
+    out->MaxWidth = DecodeDimension(maxSz);
+    out->MaxHeight = DecodeDimension(maxSz >> 16u);
     out->Features = fet;
     return true;
 }

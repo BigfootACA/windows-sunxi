@@ -223,11 +223,11 @@ typedef struct {
 bool SunxiVinFormatInfo(SUNXI_VIN_FORMAT fmt, SUNXI_VIN_FORMAT_INFO *info);
 /* CH0_CFG value for a format; 0 and *ok = false for an unknown format. */
 uint32_t SunxiVinEncodeFormatCfg(SUNXI_VIN_FORMAT fmt, bool hflip, bool vflip, bool *ok);
-/* Stops the writer, then programs CSIC_DMA_TOP_REG (module off), CFG, sizes and strides. */
+/* With CAP_EN clear, enable BK_TOP and program CFG, sizes and strides. */
 bool SunxiVinHwConfigure(const SUNXI_VIN_HW_IO *io, const SUNXI_VIN_CFG *cfg);
 /* F0/F1_BUFA. false (nothing written) unless both are 4-byte aligned and below 2^34. */
 bool SunxiVinHwSetBuffer(const SUNXI_VIN_HW_IO *io, uint64_t lumaDma, uint64_t chromaDma);
-/* Module on, status cleared, interrupts on (VS, FD, errors; CD too if !continuous), capture on. */
+/* After Configure and SetBuffer, clear status and turn interrupts and capture on. */
 void SunxiVinHwStart(const SUNXI_VIN_HW_IO *io, bool continuous);
 /*
  * CAP_EN = 0 only. In video capture the writer still finishes the frame it is in and then

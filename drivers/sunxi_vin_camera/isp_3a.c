@@ -32,6 +32,16 @@ static uint32_t Srgb8ToLinear10(uint32_t s8)
     return 1023u;
 }
 
+uint32_t SunxiIspExposureLines(int32_t ev, const SUNXI_ISP_3A_STATE *st)
+{
+    if (!st || !st->LineTimeNs) return 0u;
+    if (ev < -11) ev = -11;
+    if (ev > -1) ev = -1;
+    const uint64_t ns = 1000000000ull >> (uint32_t)(-ev);
+    const uint32_t lines = (uint32_t)((ns + st->LineTimeNs / 2u) / st->LineTimeNs);
+    return ClampU32(lines, st->MinExpLines, st->MaxExpLines);
+}
+
 void SunxiIspKelvinToGains(
     uint32_t kelvin,
     uint32_t *gainR,
@@ -89,7 +99,7 @@ void SunxiIsp3aInit(
     st->MaxGain16 = 256u;
     st->ExpLines = ClampU32(initialExpLines, st->MinExpLines, st->MaxExpLines);
     st->Gain16 = ClampU32(initialGain16, st->MinGain16, st->MaxGain16);
-    /* Warm-start at IMX214 D65 daylight preset. */
+    /* Warm-start at the IMX214 5500 K preset. */
     st->AwbGainR = 360u;
     st->AwbGainG = 256u;
     st->AwbGainB = 410u;
@@ -100,6 +110,7 @@ void SunxiIsp3aInit(
     st->PowerLineHz = 50u;
     st->PendingSettleFrames = 0u;
     st->FrameCount = 0u;
+    st->AwbSamples = 0u;
     st->WbKelvin = 5000u;
 }
 
@@ -125,8 +136,7 @@ bool SunxiIsp3aStep(
 {
     if (!st || !stats || stats->SampledBlocks == 0u) return false;
 
-    const uint32_t frameIdx = st->FrameCount;
-    st->FrameCount = frameIdx + 1u;
+    ++st->FrameCount;
 
     /* 1. Grey-world AWB with highlight/dark exclusion and Planckian range clamp [180..768]. */
     const bool awbHasValid = (stats->AwbValidBlocks > 0u) ||
@@ -138,8 +148,9 @@ bool SunxiIsp3aStep(
             (stats->MeanG * 256u + stats->MeanR / 2u) / stats->MeanR, 180u, 768u);
         const uint32_t targetB = ClampU32(
             (stats->MeanG * 256u + stats->MeanB / 2u) / stats->MeanB, 180u, 768u);
-        if (frameIdx < 8u) {
-            /* Fast warm-start convergence: 1/2 IIR for first 8 frames. */
+        if (st->AwbSamples < 8u) {
+            /* Count only usable frames. ISP page changes defer feedback. */
+            ++st->AwbSamples;
             st->AwbGainR = (st->AwbGainR + targetR + 1u) >> 1;
             st->AwbGainB = (st->AwbGainB + targetB + 1u) >> 1;
         } else {
@@ -248,19 +259,20 @@ bool SunxiIsp3aStep(
         }
     }
 
-    if (ispParams) {
-        ispParams->AnalogGain16 = st->Gain16;
-    }
-    if (outExpLines) *outExpLines = st->ExpLines;
-    if (outGain16) *outGain16 = st->Gain16;
-
     const uint32_t expDiff = (st->ExpLines > prevExp)
         ? (st->ExpLines - prevExp)
         : (prevExp - st->ExpLines);
-    const bool changed = (expDiff * 50u >= prevExp && expDiff >= 2u) || (st->Gain16 != prevGain);
+    /* Keep the controller at the exposure actually sent to the sensor.
+     * A one-line correction is significant at short shutter times. */
+    const bool changed = expDiff * 50u >= prevExp || st->Gain16 != prevGain;
     if (changed) {
         st->PendingSettleFrames = 2u;
+    } else {
+        st->ExpLines = prevExp;
     }
+    if (ispParams) ispParams->AnalogGain16 = st->Gain16;
+    if (outExpLines) *outExpLines = st->ExpLines;
+    if (outGain16) *outGain16 = st->Gain16;
     return changed;
 }
 
@@ -271,6 +283,7 @@ void SunxiIspMeterNv12(
     uint32_t height,
     uint32_t strideY,
     uint32_t strideUv,
+    const SUNXI_ISP_PARAMS *applied,
     SUNXI_ISP_STATS *statsOut)
 {
     if (!statsOut) return;
@@ -291,7 +304,8 @@ void SunxiIspMeterNv12(
     statsOut->SumB = 0u;
     statsOut->ClippedBlocks = 0u;
 
-    if (!yPlane || width < 32u || height < 32u || strideY < width) return;
+    if (!yPlane || width < 32u || height < 32u || ((width | height) & 1u) || strideY < width) return;
+    const bool haveWb = applied && applied->GainR && applied->GainG && applied->GainB;
 
     const uint32_t grid = 16u;
     const uint32_t stepX = width / grid;
@@ -311,33 +325,42 @@ void SunxiIspMeterNv12(
             const uint32_t x = (gx * stepX + stepX / 2u) & ~1u;
             const uint32_t w = (centerY && gx >= 4u && gx < 12u) ? 4u : 1u;
             const uint32_t luma = rowY[x];
-            /* Map studio-range Y [16..235] to 0..255 for linear AE estimation. */
-            const uint32_t yFull = (luma <= 16u) ? 0u :
-                ((luma >= 235u) ? 255u : ((luma - 16u) * 255u) / 219u);
+            /* Undo limited-range scaling and the programmed sRGB curve. */
+            const uint32_t yCode = ClampU32(luma, 16u, 235u) - 16u;
+            const int32_t cY = 298 * (int32_t)yCode + 128;
             sumY += (uint64_t)luma * w;
-            sumLin += (uint64_t)Srgb8ToLinear10(yFull) * w;
+            sumLin += Srgb8ToLinear10((uint32_t)cY >> 8u) * w;
             sumW += w;
             ++sampled;
             if (luma >= 230u) ++clipped;
 
-            if (rowUv && luma >= 24u && luma <= 225u) {
-                const int32_t cY = (int32_t)yFull;
+            if (haveWb && rowUv && luma >= 48u && luma <= 225u) {
+                /* Invert limited-range BT.601, then gamma, then the Q8
+                 * white balance. Already balanced RGB would otherwise
+                 * pull grey-world AWB back toward unity. */
                 const int32_t cU = (int32_t)rowUv[x] - 128;
                 const int32_t cV = (int32_t)rowUv[x + 1u] - 128;
-                int32_t r = cY + ((359 * cV) >> 8);
-                int32_t g = cY - ((88 * cU + 183 * cV) >> 8);
-                int32_t b = cY + ((454 * cU) >> 8);
-                if (r < 0) r = 0; else if (r > 255) r = 255;
-                if (g < 0) g = 0; else if (g > 255) g = 255;
-                if (b < 0) b = 0; else if (b > 255) b = 255;
-                sumR += Srgb8ToLinear10((uint32_t)r);
-                sumG += Srgb8ToLinear10((uint32_t)g);
-                sumB += Srgb8ToLinear10((uint32_t)b);
+                const int32_t r8 = (cY + 409 * cV) / 256;
+                const int32_t g8 = (cY - 100 * cU - 208 * cV) / 256;
+                const int32_t b8 = (cY + 516 * cU) / 256;
+                if (r8 < 40 || g8 < 40 || b8 < 40 || r8 > 250 || g8 > 250 || b8 > 250) continue;
+                const uint32_t r = Srgb8ToLinear10((uint32_t)r8);
+                const uint32_t g = Srgb8ToLinear10((uint32_t)g8);
+                const uint32_t b = Srgb8ToLinear10((uint32_t)b8);
+                if (r > 3u * g || b > 3u * g || g > 3u * r || g > 3u * b) continue;
+                sumR += r;
+                sumG += g;
+                sumB += b;
                 ++awbValid;
             }
         }
     }
 
+    if (awbValid) {
+        sumR = (sumR * 256u + applied->GainR / 2u) / applied->GainR;
+        sumG = (sumG * 256u + applied->GainG / 2u) / applied->GainG;
+        sumB = (sumB * 256u + applied->GainB / 2u) / applied->GainB;
+    }
     statsOut->SampledBlocks = sampled;
     statsOut->AwbValidBlocks = awbValid;
     statsOut->SumY = sumY;
@@ -354,9 +377,9 @@ void SunxiIspMeterNv12(
     if (sampled > 0u) {
         statsOut->ClippedPct = (clipped * 100u) / sampled;
     }
-    if (awbValid > 0u) {
-        statsOut->MeanR = (uint32_t)(sumR / awbValid);
-        statsOut->MeanG = (uint32_t)(sumG / awbValid);
-        statsOut->MeanB = (uint32_t)(sumB / awbValid);
+    if (awbValid >= sampled / 16u) {
+        statsOut->MeanR = (uint32_t)((sumR + awbValid / 2u) / awbValid);
+        statsOut->MeanG = (uint32_t)((sumG + awbValid / 2u) / awbValid);
+        statsOut->MeanB = (uint32_t)((sumB + awbValid / 2u) / awbValid);
     }
 }

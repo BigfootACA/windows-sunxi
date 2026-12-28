@@ -116,10 +116,11 @@ bool SunxiVinHwConfigure(const SUNXI_VIN_HW_IO *io, const SUNXI_VIN_CFG *cfg)
     const uint32_t chCfg = SunxiVinEncodeFormatCfg(cfg->Format, cfg->HFlip, cfg->VFlip, &ok);
     if (!ok) return false;
 
-    /* Writer off before anything changes (p.1042 CAP_EN, p.1036 BK_TOP_EN). */
+    /* Match the DMA140 branch of vin_subdev_logic_s_stream: BK_TOP must
+     * be on before programming the first BUFA, while CAP_EN stays off. */
     Wr(io, CSIC_DMA_CH0_EN_REG, 0u);
     Wr(io, CSIC_DMA_CH0_INT_EN_REG, 0u);
-    Wr(io, CSIC_DMA_TOP_REG, CSIC_DMA_TOP_DRIVER_CFG);
+    Wr(io, CSIC_DMA_TOP_REG, CSIC_DMA_TOP_DRIVER_CFG | CSIC_DMA_TOP_BK_TOP_EN);
     Wr(io, CSIC_DMA_MUL_CH_CFG_REG, 0u);            /* one channel */
     Wr(io, CSIC_DMA_CH0_CFG_REG, chCfg);
     Wr(io, CSIC_DMA_CH0_FRM_MSK_CFG_REG, 0u);       /* no frame masked */
@@ -152,8 +153,7 @@ bool SunxiVinHwSetBuffer(const SUNXI_VIN_HW_IO *io, uint64_t lumaDma, uint64_t c
 void SunxiVinHwStart(const SUNXI_VIN_HW_IO *io, bool continuous)
 {
     if (!io || !io->Write32) return;
-    /* BSP vin_video.c order: addresses (caller), module on, clear status, interrupts, CAP_EN. */
-    Wr(io, CSIC_DMA_TOP_REG, CSIC_DMA_TOP_DRIVER_CFG | CSIC_DMA_TOP_BK_TOP_EN);
+    /* DMA140: first address programmed, clear stale status, unmask, start. */
     Wr(io, CSIC_DMA_CH0_INT_STA_REG, CSIC_DMA_INT_ALL);
     uint32_t mask = CSIC_DMA_INT_VS | CSIC_DMA_INT_FD | CSIC_DMA_INT_ERRORS;
     if (!continuous) mask |= CSIC_DMA_INT_CD;
