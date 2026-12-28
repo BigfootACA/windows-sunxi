@@ -13,7 +13,7 @@
 DEFINE_GUID(GUID_SUNXI_CAMERA_KERNEL_INTERFACE,
     0xc930f202, 0x9300, 0x4e12, 0x8b, 0x93, 0x55, 0x72, 0x00, 0x00, 0x09, 0x30);
 
-#define SUNXI_CAMERA_KERNEL_INTERFACE_VERSION   2u
+#define SUNXI_CAMERA_KERNEL_INTERFACE_VERSION   4u
 #define SUNXI_CAMERA_AVSTREAM_HWID              L"SUNXI\\VIN_AVSTREAM"
 
 typedef struct _SUNXI_CAMERA_CAPS {
@@ -96,6 +96,17 @@ typedef NTSTATUS (*PFN_SUNXI_CAM_QUERY_MODE_INFO)(
     _In_ ULONG Fps,
     _Out_ SUNXI_CAMERA_MODE_INFO *ModeOut);
 
+/* V3. Call between AcquireFrame and ReleaseFrame. TRUE means this frame
+ * can be used for feedback with the supplied Q8 gains. Never waits on I2C. */
+typedef BOOLEAN (*PFN_SUNXI_CAM_SET_WB)(
+    _In_ PVOID Context, _In_ ULONG Red, _In_ ULONG Green, _In_ ULONG Blue);
+
+/* V4. The callback runs at DISPATCH_LEVEL. AcquireFrame with TimeoutMs
+ * zero polls the ring. StopStream unregisters and drains notifications. */
+typedef VOID (*PFN_SUNXI_CAM_FRAME_READY)(_In_ PVOID NotifyContext);
+typedef NTSTATUS (*PFN_SUNXI_CAM_REGISTER_READY)(
+    _In_ PVOID Context, _In_ PFN_SUNXI_CAM_FRAME_READY Notify, _In_ PVOID NotifyContext);
+
 typedef struct _SUNXI_CAMERA_KERNEL_INTERFACE {
     INTERFACE Header;
     PFN_SUNXI_CAM_START_STREAM StartStream;
@@ -108,4 +119,8 @@ typedef struct _SUNXI_CAMERA_KERNEL_INTERFACE {
     PFN_SUNXI_CAM_ACQUIRE_FRAME AcquireFrame;
     PFN_SUNXI_CAM_RELEASE_FRAME ReleaseFrame;
     PFN_SUNXI_CAM_QUERY_MODE_INFO QueryModeInfo;
+    /* Version 3 extension */
+    PFN_SUNXI_CAM_SET_WB SetWhiteBalance;
+    /* Version 4 extension */
+    PFN_SUNXI_CAM_REGISTER_READY RegisterFrameReady;
 } SUNXI_CAMERA_KERNEL_INTERFACE;

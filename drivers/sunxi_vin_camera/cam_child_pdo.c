@@ -24,6 +24,9 @@ NTSTATUS CamInternalDequeueFrame(
     _Out_writes_bytes_(BufferBytes) PVOID OutBuffer, _In_ ULONG BufferBytes,
     _Out_ PULONG SequenceOut, _Out_ PULONGLONG TimestampQpcOut, _Out_ PULONG BytesUsedOut);
 NTSTATUS CamInternalSetExposureGain(_In_ PVOID Context, _In_ ULONG ExposureLines, _In_ ULONG Gain16);
+NTSTATUS CamInternalRegisterFrameReady(
+    _In_ PVOID Context, _In_ PFN_SUNXI_CAM_FRAME_READY Notify, _In_ PVOID NotifyContext);
+BOOLEAN CamInternalSetWhiteBalance(_In_ PVOID Context, _In_ ULONG Red, _In_ ULONG Green, _In_ ULONG Blue);
 VOID CamInternalQueryCaps(_In_ PVOID Context, _Out_ SUNXI_CAMERA_CAPS *CapsOut);
 NTSTATUS CamInternalQueryModeInfo(
     _In_ PVOID Context, _In_ ULONG Width, _In_ ULONG Height, _In_ ULONG Fps,
@@ -89,6 +92,8 @@ NTSTATUS CamCreateAvstreamChild(_In_ WDFDEVICE Parent, _In_ PVOID CamContext)
     iface.AcquireFrame = CamInternalAcquireFrame;
     iface.ReleaseFrame = CamInternalReleaseFrame;
     iface.QueryModeInfo = CamInternalQueryModeInfo;
+    iface.SetWhiteBalance = CamInternalSetWhiteBalance;
+    iface.RegisterFrameReady = CamInternalRegisterFrameReady;
 
     WDF_QUERY_INTERFACE_CONFIG qiCfg;
     WDF_QUERY_INTERFACE_CONFIG_INIT(&qiCfg, (PINTERFACE)&iface, &GUID_SUNXI_CAMERA_KERNEL_INTERFACE, NULL);

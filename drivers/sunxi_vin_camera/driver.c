@@ -59,17 +59,24 @@ typedef struct _CAM_DEVICE {
     BOOLEAN FrameRundownArmed;      /* Lock */
     volatile LONG BorrowedSlotMask; /* bitmask of slots currently borrowed via AcquireFrame */
     BOOLEAN DmaRunning;             /* SunxiVinHwStart since the last full stop (Lock) */
-    BOOLEAN StreamHwIsp;            /* TRUE while hardware ISP0 + VIPP0 NV12 pipeline is active */
+    /* Protected by IspInterrupt, independent of the DMA ring interrupt. */
+    BOOLEAN StreamHwIsp;
     SUNXI_VIN_ISP600_ADDRS IspAddrs;
-    ULONG IspLoadIndex;
+    SUNXI_ISP_WB_STATE IspWb;
     /* Under the interrupt lock (WdfInterruptAcquireLock; the ISR holds it): */
     BOOLEAN Streaming;
+    PFN_SUNXI_CAM_FRAME_READY FrameReady;
+    PVOID NotifyContext;
     CAM_RING Ring;
     ULONGLONG SlotTimestampQpc[CAM_RING_MAX_SLOTS];
     ULONG StreamFrameBytes;
     ULONG StreamStrideY;
     ULONG StreamLumaBytes;
     BOOLEAN StreamTwoPlanes;
+    /* One CPU borrower at a time. Read at stop after draining FrameRundown. */
+    ULONGLONG ReturnTicksMax;
+    ULONGLONG ReturnTicksSum;
+    ULONG ReturnedFrames;
     /* ISR -> DPC */
     volatile LONG FrameSignal;
     volatile LONG ErrorBits;
@@ -125,17 +132,34 @@ static VOID CamStopLocked(_Inout_ CAM_DEVICE *d, _In_ BOOLEAN Powered)
     if (d->Interrupt) {
         WdfInterruptAcquireLock(d->Interrupt);
         d->Streaming = FALSE;
+        d->FrameReady = NULL;
+        d->NotifyContext = NULL;
         WdfInterruptReleaseLock(d->Interrupt);
     } else {
         d->Streaming = FALSE;
     }
-    d->StreamHwIsp = FALSE;
+    if (d->IspInterrupt) {
+        WdfInterruptAcquireLock(d->IspInterrupt);
+        d->StreamHwIsp = FALSE;
+        WdfInterruptReleaseLock(d->IspInterrupt);
+    }
 
     /* Wake any waiter blocked in AcquireFrame / DequeueFrame, then drain borrowed VA holders. */
     KeSetEvent(&d->DoneEvent, IO_NO_INCREMENT, FALSE);
     if (d->FrameRundownArmed) {
         ExWaitForRundownProtectionRelease(&d->FrameRundown);
         d->FrameRundownArmed = FALSE;
+        LARGE_INTEGER freq;
+        (VOID)KeQueryPerformanceCounter(&freq);
+        const ULONGLONG hz = (ULONGLONG)freq.QuadPart;
+        const ULONG returned = d->ReturnedFrames;
+        TraceLoggingWrite(SunxiTrace, "SunxiCamStreamEnd",
+            TraceLoggingUInt32((ULONG)d->FramesCaptured, "Captured"),
+            TraceLoggingUInt32(returned, "Returned"),
+            TraceLoggingUInt32((ULONG)d->FramesDropped, "Dropped"),
+            TraceLoggingUInt32((ULONG)d->FifoOverflows, "Fifo"),
+            TraceLoggingUInt64(returned ? (d->ReturnTicksSum / returned) * 1000000ull / hz : 0u, "MeanReturnUs"),
+            TraceLoggingUInt64(d->ReturnTicksMax * 1000000ull / hz, "MaxReturnUs"));
     }
 
     if (d->Interrupt) {
@@ -210,14 +234,25 @@ static BOOLEAN CamIsr(_In_ WDFINTERRUPT Interrupt, _In_ ULONG MessageID)
 
 static VOID CamDpc(_In_ WDFINTERRUPT Interrupt, _In_ WDFOBJECT AssociatedObject)
 {
-    UNREFERENCED_PARAMETER(Interrupt);
     CAM_DEVICE *d = CamDev(AssociatedObject);
     if (!d) return;
     const LONG errors = InterlockedExchange(&d->ErrorBits, 0);
     if (errors != 0) {
         TraceLoggingWrite(SunxiTrace, "SunxiCamDmaErrors", TraceLoggingHexUInt32((ULONG)errors, "IntSta"));
     }
-    if (InterlockedExchange(&d->FrameSignal, 0) != 0) KeSetEvent(&d->DoneEvent, IO_NO_INCREMENT, FALSE);
+    if (InterlockedExchange(&d->FrameSignal, 0) != 0) {
+        KeSetEvent(&d->DoneEvent, IO_NO_INCREMENT, FALSE);
+        /* Stop removes the callback under the interrupt lock, then drains
+         * the rundown reference before the AVStream pin can be closed. */
+        if (ExAcquireRundownProtection(&d->FrameRundown)) {
+            WdfInterruptAcquireLock(Interrupt);
+            PFN_SUNXI_CAM_FRAME_READY notify = d->FrameReady;
+            PVOID context = d->NotifyContext;
+            WdfInterruptReleaseLock(Interrupt);
+            if (notify) notify(context);
+            ExReleaseRundownProtection(&d->FrameRundown);
+        }
+    }
 }
 
 static BOOLEAN CamIspIsr(_In_ WDFINTERRUPT Interrupt, _In_ ULONG MessageID)
@@ -234,7 +269,8 @@ static BOOLEAN CamIspIsr(_In_ WDFINTERRUPT Interrupt, _In_ ULONG MessageID)
         InterlockedIncrement(&d->IspFrames);
     }
     if ((sta & ISP600_INT_PARA_LOAD) && d->StreamHwIsp) {
-        SunxiIspRearmParaLoad(&ispIo, d->IspAddrs.LoadWords[d->IspLoadIndex & 1u], 0u);
+        const uint32_t index = SunxiIspAdvanceLoad(&d->IspWb);
+        SunxiIspRearmParaLoad(&ispIo, d->IspAddrs.LoadWords[index], ISP600_AHB_GAMMA_UPDATE);
     }
     if (sta & ISP600_INT_ERRORS) {
         InterlockedOr(&d->IspErrorBits, (LONG)(sta & ISP600_INT_ERRORS));
@@ -636,10 +672,18 @@ static NTSTATUS CamStartStreamInternal(
 
     const BOOLEAN useHwIsp =
         ((SUNXI_VIN_FORMAT)Format == SunxiVinFmtNv12) &&
-        (d->Pipe.Isp0.Va != NULL) && (d->Pipe.Vipp0.Va != NULL) &&
+        (d->Pipe.Isp0.Va != NULL) && (d->Pipe.Vipp0.Va != NULL) && (d->IspInterrupt != NULL) &&
         (CamReadParameter(L"UseHwIsp", 0u) != 0u);
     const ULONG sensorW = (useHwIsp && Width == 1280u && Height == 720u) ? 1920u : Width;
     const ULONG sensorH = (useHwIsp && Width == 1280u && Height == 720u) ? 1080u : Height;
+
+    /* Reject an unsuitable NV12 request before touching DMA. AVStream can
+     * then explicitly start RAW10 and preserve the entire field of view.
+     * A direct RAW route cannot generate NV12 from the IMX214. */
+    if (((SUNXI_VIN_FORMAT)Format == SunxiVinFmtNv12 && d->Pipe.Sensor.I2c && !useHwIsp) ||
+        (useHwIsp && !SunxiIspFitsOnline(&d->Pipe.IspVer, sensorW, sensorH))) {
+        return STATUS_NOT_SUPPORTED;
+    }
 
     SUNXI_VIN_HW_IO io = MakeVinIo(d);
     KeWaitForSingleObject(&d->Lock, Executive, KernelMode, FALSE, NULL);
@@ -676,8 +720,6 @@ static NTSTATUS CamStartStreamInternal(
         status = STATUS_INVALID_PARAMETER;
     } else {
         if (useHwIsp) {
-            d->IspAddrs = ispAddrs;
-            d->IspLoadIndex = 0u;
             InterlockedExchange(&d->IspErrorBits, 0);
             InterlockedExchange(&d->IspInter0, 0);
             InterlockedExchange(&d->IspInter2, 0);
@@ -700,6 +742,9 @@ static NTSTATUS CamStartStreamInternal(
         InterlockedExchange(&d->FifoOverflows, 0);
         InterlockedExchange(&d->BorrowedSlotMask, 0);
 
+        d->ReturnTicksMax = 0u;
+        d->ReturnTicksSum = 0u;
+        d->ReturnedFrames = 0u;
         ExReInitializeRundownProtection(&d->FrameRundown);
         d->FrameRundownArmed = TRUE;
 
@@ -709,10 +754,16 @@ static NTSTATUS CamStartStreamInternal(
         d->StreamStrideY = StrideY;
         d->StreamLumaBytes = (ULONG)lumaBytes;
         d->StreamTwoPlanes = fmtInfo.TwoPlanes;
-        d->StreamHwIsp = useHwIsp;
         d->Streaming = TRUE;
         WdfInterruptReleaseLock(d->Interrupt);
 
+        if (useHwIsp) {
+            WdfInterruptAcquireLock(d->IspInterrupt);
+            d->IspAddrs = ispAddrs;
+            RtlZeroMemory(&d->IspWb, sizeof(d->IspWb));
+            d->StreamHwIsp = TRUE;
+            WdfInterruptReleaseLock(d->IspInterrupt);
+        }
         KeClearEvent(&d->DoneEvent);
         d->DmaRunning = TRUE;
         SunxiVinHwStart(&io, TRUE);
@@ -794,7 +845,7 @@ NTSTATUS CamInternalAcquireFrame(
     ULONG bytes = 0u, stride = 0u, dropped = 0u;
     ULONGLONG ts = 0ULL;
     BOOLEAN have = FALSE;
-    const ULONGLONG deadline = KeQueryInterruptTime() + 10000ULL * (TimeoutMs ? TimeoutMs : 100u);
+    const ULONGLONG deadline = KeQueryInterruptTime() + 10000ULL * TimeoutMs;
 
     for (;;) {
         WdfInterruptAcquireLock(d->Interrupt);
@@ -851,6 +902,14 @@ VOID CamInternalReleaseFrame(_In_ PVOID Context, _In_ ULONG SlotIndex)
     const LONG prev = InterlockedAnd(&d->BorrowedSlotMask, ~bit);
     if ((prev & bit) == 0) return;
 
+    /* Measure from DMA completion through CPU processing, before the slot
+     * can be recycled. Summarize once at stop, without a per-frame log. */
+    const ULONGLONG elapsed = (ULONGLONG)KeQueryPerformanceCounter(NULL).QuadPart -
+                              d->SlotTimestampQpc[SlotIndex];
+    if (elapsed > d->ReturnTicksMax) d->ReturnTicksMax = elapsed;
+    d->ReturnTicksSum += elapsed;
+    ++d->ReturnedFrames;
+
     WdfInterruptAcquireLock(d->Interrupt);
     (void)CamRingReleaseCpu(&d->Ring, SlotIndex);
     WdfInterruptReleaseLock(d->Interrupt);
@@ -895,6 +954,44 @@ NTSTATUS CamInternalSetExposureGain(_In_ PVOID Context, _In_ ULONG ExposureLines
     return st;
 }
 
+NTSTATUS CamInternalRegisterFrameReady(
+    _In_ PVOID Context, _In_ PFN_SUNXI_CAM_FRAME_READY Notify, _In_ PVOID NotifyContext)
+{
+    CAM_DEVICE *d = (CAM_DEVICE *)Context;
+    if (!d || !d->Interrupt || !Notify || !NotifyContext) return STATUS_INVALID_PARAMETER;
+    NTSTATUS status = STATUS_DEVICE_NOT_READY;
+    WdfInterruptAcquireLock(d->Interrupt);
+    if (d->Streaming && !d->FrameReady) {
+        d->FrameReady = Notify;
+        d->NotifyContext = NotifyContext;
+        status = STATUS_SUCCESS;
+    }
+    WdfInterruptReleaseLock(d->Interrupt);
+    return status;
+}
+
+BOOLEAN CamInternalSetWhiteBalance(_In_ PVOID Context, _In_ ULONG Red, _In_ ULONG Green, _In_ ULONG Blue)
+{
+    CAM_DEVICE *d = (CAM_DEVICE *)Context;
+    if (!d || !d->IspInterrupt) return FALSE;
+
+    /* The caller holds a frame borrow. Stop waits for that borrow under
+     * d->Lock, so only take the ISP interrupt lock here. */
+    BOOLEAN settled = FALSE;
+    WdfInterruptAcquireLock(d->IspInterrupt);
+    CAM_ISP_WORKSPACE *ws = &d->FrameMgr.IspWs;
+    if (d->StreamHwIsp && ws->Va && ws->Bytes >= VIN_ISP600_WORKSPACE_BYTES) {
+        uint32_t *changed = SunxiIspStageWb(&d->IspWb, ws->Va, ws->Bytes, Red, Green, Blue);
+        if (changed) {
+            if (ws->Kind == CamFramesIommu) CamCacheCleanInvalidate(changed, 2u * sizeof(*changed));
+            KeMemoryBarrier();
+        }
+        settled = !d->IspWb.Pending && !d->IspWb.SettleLoads;
+    }
+    WdfInterruptReleaseLock(d->IspInterrupt);
+    return settled;
+}
+
 VOID CamInternalQueryCaps(_In_ PVOID Context, _Out_ SUNXI_CAMERA_CAPS *CapsOut)
 {
     CAM_DEVICE *d = (CAM_DEVICE *)Context;
@@ -906,7 +1003,7 @@ VOID CamInternalQueryCaps(_In_ PVOID Context, _Out_ SUNXI_CAMERA_CAPS *CapsOut)
     CapsOut->NativeHeight = 1080u;
     CapsOut->NativeVts = 2128u;
     CapsOut->NativeLineTimeNs = 15650u;
-    CapsOut->HwIspAvailable = (d->Pipe.Isp0.Va != NULL && d->Pipe.Vipp0.Va != NULL) ? 1u : 0u;
+    CapsOut->HwIspAvailable = (d->Pipe.Isp0.Va && d->Pipe.Vipp0.Va && d->IspInterrupt) ? 1u : 0u;
     CapsOut->HwIspEnabled = (CapsOut->HwIspAvailable && CamReadParameter(L"UseHwIsp", 0u) != 0u) ? 1u : 0u;
 }
 
