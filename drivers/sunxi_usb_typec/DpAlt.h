@@ -31,3 +31,6 @@ VOID DpAltHandleIoctl(_In_ WDFREQUEST Request, _In_ WDFDEVICE Device, _In_ ULONG
 
 /* Port stopped (D0Exit / port controller stop): safe state, consumers told. */
 VOID DpAltReset(_In_ WDFDEVICE Device);
+
+/* PASSIVE_LEVEL. Waits for any queued notification callback to finish. */
+VOID DpAltFlush(_In_ WDFDEVICE Device);

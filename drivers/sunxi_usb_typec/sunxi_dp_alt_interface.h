@@ -10,6 +10,9 @@
  * All calls run at PASSIVE_LEVEL. The consumer holds an interface reference
  * across GetState / RegisterCallback / UnregisterCallback and must call
  * UnregisterCallback before releasing the interface or unloading.
+ * UnregisterCallback must not be called re-entrantly from inside a
+ * PFN_SUNXI_DP_ALT_CALLBACK invocation (the provider holds its callback lock
+ * while invoking registered callbacks).
  *
  * When the port has sunxi,usb-device-role-locked = 1 (e.g. A7Z J4 KDNET),
  * the Type-C provider leaves the connector untouched and reports

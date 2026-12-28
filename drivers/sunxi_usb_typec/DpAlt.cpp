@@ -5,21 +5,20 @@
 
 namespace {
 
-constexpr USHORT kSvidDisplayPort = 0xFF01u;
-constexpr ULONG kMaxCallbacks = 2u;
-
-struct DPALT_CALLBACK {
-    PFN_SUNXI_DP_ALT_CALLBACK Callback;
-    PVOID Context;
-};
+static_assert(static_cast<int>(SunxiDpAltOrientationNone) == static_cast<int>(DpAltOrientationNone), "orientation ABI");
+static_assert(static_cast<int>(SunxiDpAltOrientationNormal) == static_cast<int>(DpAltOrientationNormal), "orientation ABI");
+static_assert(static_cast<int>(SunxiDpAltOrientationReverse) == static_cast<int>(DpAltOrientationReverse), "orientation ABI");
+static_assert(static_cast<int>(SunxiDpAltPinNone) == static_cast<int>(DpAltPinNone), "pin ABI");
+static_assert(static_cast<int>(SunxiDpAltPinC) == static_cast<int>(DpAltPinC), "pin ABI");
+static_assert(static_cast<int>(SunxiDpAltPinD) == static_cast<int>(DpAltPinD), "pin ABI");
+static_assert(static_cast<int>(SunxiDpAltPinE) == static_cast<int>(DpAltPinE), "pin ABI");
+static_assert(static_cast<int>(SunxiDpAltPinF) == static_cast<int>(DpAltPinF), "pin ABI");
 
 struct DPALT_CONTEXT {
-    WDFSPINLOCK StateLock;          /* State, Cc2, Entered: any IRQL <= DISPATCH */
-    SUNXI_DP_ALT_STATE State;
-    BOOLEAN Cc2;
-    BOOLEAN Entered;                /* DisplayPort mode entered (SVID 0xFF01) */
-    WDFWAITLOCK CallbackLock;       /* passive: Callbacks, and held while they run */
-    DPALT_CALLBACK Callbacks[kMaxCallbacks];
+    WDFSPINLOCK StateLock;          /* Sm: any IRQL <= DISPATCH */
+    DPALT_STATE_MACHINE Sm;
+    WDFWAITLOCK CallbackLock;       /* passive: CbTable, and held while callbacks run */
+    DPALT_CB_TABLE CbTable;
     WDFWORKITEM Notify;
 };
 
@@ -29,35 +28,27 @@ WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(DPALT_CONTEXT, DpAltGetContext)
 
 namespace {
 
-VOID SafeStateLocked(DPALT_CONTEXT *c)
+VOID ExportStateLocked(const DPALT_CONTEXT *c, _Out_ SUNXI_DP_ALT_STATE *out)
 {
-    c->State.Orientation = SunxiDpAltOrientationNone;
-    c->State.PinAssignment = SunxiDpAltPinNone;
-    c->State.HpdHigh = FALSE;
-    c->State.HpdIrq = FALSE;
-    c->State.MultiFunction = FALSE;
-}
-
-SUNXI_DP_ALT_ORIENTATION OrientationLocked(const DPALT_CONTEXT *c)
-{
-    return c->Cc2 ? SunxiDpAltOrientationReverse : SunxiDpAltOrientationNormal;
+    RtlZeroMemory(out, sizeof(*out));
+    out->Size = sizeof(*out);
+    out->Orientation = static_cast<SUNXI_DP_ALT_ORIENTATION>(c->Sm.State.Orientation);
+    out->PinAssignment = static_cast<SUNXI_DP_ALT_PIN_ASSIGNMENT>(c->Sm.State.PinAssignment);
+    out->HpdHigh = c->Sm.State.HpdHigh ? TRUE : FALSE;
+    out->HpdIrq = c->Sm.State.HpdIrq ? TRUE : FALSE;
+    out->MultiFunction = c->Sm.State.MultiFunction ? TRUE : FALSE;
 }
 
 /* We are the DisplayPort source (DFP_D); UFP_D and the legacy A/B assignments are not driven. */
-SUNXI_DP_ALT_PIN_ASSIGNMENT MapPin(UCMTCPCI_PORT_CONTROLLER_DISPLAYPORT_PIN_ASSIGNMENT p)
+DPALT_PIN MapPin(UCMTCPCI_PORT_CONTROLLER_DISPLAYPORT_PIN_ASSIGNMENT p)
 {
     switch (p) {
-    case UcmTcpciPortControllerDFPDPinAssignmentC: return SunxiDpAltPinC;
-    case UcmTcpciPortControllerDFPDPinAssignmentD: return SunxiDpAltPinD;
-    case UcmTcpciPortControllerDFPDPinAssignmentE: return SunxiDpAltPinE;
-    case UcmTcpciPortControllerDFPDPinAssignmentF: return SunxiDpAltPinF;
-    default: return SunxiDpAltPinNone;
+    case UcmTcpciPortControllerDFPDPinAssignmentC: return DpAltPinC;
+    case UcmTcpciPortControllerDFPDPinAssignmentD: return DpAltPinD;
+    case UcmTcpciPortControllerDFPDPinAssignmentE: return DpAltPinE;
+    case UcmTcpciPortControllerDFPDPinAssignmentF: return DpAltPinF;
+    default: return DpAltPinNone;
     }
-}
-
-BOOLEAN IsMultiFunction(SUNXI_DP_ALT_PIN_ASSIGNMENT p)
-{
-    return p == SunxiDpAltPinD || p == SunxiDpAltPinF;
 }
 
 EVT_WDF_WORKITEM DpAltNotifyWork;
@@ -67,11 +58,13 @@ VOID DpAltNotifyWork(_In_ WDFWORKITEM WorkItem)
     DPALT_CONTEXT *c = DpAltGetContext(device);
 
     WdfWaitLockAcquire(c->CallbackLock, nullptr);
+    SUNXI_DP_ALT_STATE snap;
     WdfSpinLockAcquire(c->StateLock);
-    SUNXI_DP_ALT_STATE snap = c->State;
+    ExportStateLocked(c, &snap);
     WdfSpinLockRelease(c->StateLock);
-    for (ULONG i = 0u; i < kMaxCallbacks; ++i) {
-        if (c->Callbacks[i].Callback) c->Callbacks[i].Callback(c->Callbacks[i].Context, &snap);
+    for (ULONG i = 0u; i < DPALT_MAX_CALLBACKS; ++i) {
+        auto cb = reinterpret_cast<PFN_SUNXI_DP_ALT_CALLBACK>(c->CbTable.Slots[i].Callback);
+        if (cb) cb(c->CbTable.Slots[i].Context, &snap);
     }
     WdfWaitLockRelease(c->CallbackLock);
 }
@@ -86,7 +79,7 @@ NTSTATUS IfGetState(_In_ PVOID Context, _Out_ SUNXI_DP_ALT_STATE *State)
     if (!Context || !State) return STATUS_INVALID_PARAMETER;
     DPALT_CONTEXT *c = DpAltGetContext(static_cast<WDFDEVICE>(Context));
     WdfSpinLockAcquire(c->StateLock);
-    *State = c->State;
+    ExportStateLocked(c, State);
     WdfSpinLockRelease(c->StateLock);
     return STATUS_SUCCESS;
 }
@@ -97,13 +90,19 @@ NTSTATUS IfRegisterCallback(_In_ PVOID Context, _In_ PFN_SUNXI_DP_ALT_CALLBACK C
     DPALT_CONTEXT *c = DpAltGetContext(static_cast<WDFDEVICE>(Context));
     NTSTATUS s = STATUS_INSUFFICIENT_RESOURCES;
     WdfWaitLockAcquire(c->CallbackLock, nullptr);
-    for (ULONG i = 0u; i < kMaxCallbacks; ++i) {
-        if (!c->Callbacks[i].Callback) {
-            c->Callbacks[i].Callback = Callback;
-            c->Callbacks[i].Context = CallbackContext;
-            s = STATUS_SUCCESS;
-            break;
-        }
+    switch (DpAltCbRegister(&c->CbTable, reinterpret_cast<void*>(Callback), CallbackContext)) {
+    case DpAltCbOk:
+        s = STATUS_SUCCESS;
+        break;
+    case DpAltCbDuplicate:
+        s = STATUS_OBJECT_NAME_COLLISION;
+        break;
+    case DpAltCbFull:
+        s = STATUS_INSUFFICIENT_RESOURCES;
+        break;
+    default:
+        s = STATUS_INVALID_PARAMETER;
+        break;
     }
     WdfWaitLockRelease(c->CallbackLock);
     /* The new consumer gets the current state once, like every later change. */
@@ -114,15 +113,10 @@ NTSTATUS IfRegisterCallback(_In_ PVOID Context, _In_ PFN_SUNXI_DP_ALT_CALLBACK C
 /* Returns once no call of this callback is running (CallbackLock is held around them). */
 VOID IfUnregisterCallback(_In_ PVOID Context, _In_ PFN_SUNXI_DP_ALT_CALLBACK Callback, _In_ PVOID CallbackContext)
 {
-    if (!Context || KeGetCurrentIrql() != PASSIVE_LEVEL) return;
+    if (!Context || !Callback || KeGetCurrentIrql() != PASSIVE_LEVEL) return;
     DPALT_CONTEXT *c = DpAltGetContext(static_cast<WDFDEVICE>(Context));
     WdfWaitLockAcquire(c->CallbackLock, nullptr);
-    for (ULONG i = 0u; i < kMaxCallbacks; ++i) {
-        if (c->Callbacks[i].Callback == Callback && c->Callbacks[i].Context == CallbackContext) {
-            c->Callbacks[i].Callback = nullptr;
-            c->Callbacks[i].Context = nullptr;
-        }
-    }
+    (void)DpAltCbUnregister(&c->CbTable, reinterpret_cast<void*>(Callback), CallbackContext);
     WdfWaitLockRelease(c->CallbackLock);
 }
 
@@ -136,8 +130,8 @@ NTSTATUS DpAltCreate(_In_ WDFDEVICE Device)
     NTSTATUS s = WdfObjectAllocateContext(Device, &attr, reinterpret_cast<PVOID*>(&c));
     if (!NT_SUCCESS(s)) return s;
     RtlZeroMemory(c, sizeof(*c));
-    c->State.Size = sizeof(c->State);
-    SafeStateLocked(c);
+    DpAltSmInit(&c->Sm);
+    DpAltCbInit(&c->CbTable);
 
     WDF_OBJECT_ATTRIBUTES_INIT(&attr);
     attr.ParentObject = Device;
@@ -176,13 +170,7 @@ VOID DpAltSetPlugOrientation(_In_ WDFDEVICE Device, _In_ BOOLEAN Cc2)
     DPALT_CONTEXT *c = DpAltGetContext(Device);
     BOOLEAN changed = FALSE;
     WdfSpinLockAcquire(c->StateLock);
-    if (c->Cc2 != Cc2) {
-        c->Cc2 = Cc2;
-        if (c->Entered) {
-            c->State.Orientation = OrientationLocked(c);
-            changed = TRUE;
-        }
-    }
+    changed = DpAltSmSetPlugOrientation(&c->Sm, Cc2 ? 1 : 0) ? TRUE : FALSE;
     WdfSpinLockRelease(c->StateLock);
     if (changed) Changed(c);
 }
@@ -226,55 +214,29 @@ VOID DpAltHandleIoctl(_In_ WDFREQUEST Request, _In_ WDFDEVICE Device, _In_ ULONG
         switch (IoControlCode) {
         case IOCTL_UCMTCPCI_PORT_CONTROLLER_ALTERNATE_MODE_ENTERED: {
             auto *p = static_cast<PUCMTCPCI_PORT_CONTROLLER_ALTERNATE_MODE_ENTERED_IN_PARAMS>(in);
-            if (p->SVID == kSvidDisplayPort && !c->Entered) {
-                /* Lanes stay in the safe state until DP Configure names a pin assignment. */
-                c->Entered = TRUE;
-                c->State.Orientation = OrientationLocked(c);
-                c->State.PinAssignment = SunxiDpAltPinNone;
-                changed = TRUE;
-            }
+            changed = DpAltSmAltModeEntered(&c->Sm, p->SVID) ? TRUE : FALSE;
             break;
         }
         case IOCTL_UCMTCPCI_PORT_CONTROLLER_ALTERNATE_MODE_EXITED: {
             auto *p = static_cast<PUCMTCPCI_PORT_CONTROLLER_ALTERNATE_MODE_EXITED_IN_PARAMS>(in);
-            if (p->SVID == kSvidDisplayPort && c->Entered) {
-                c->Entered = FALSE;
-                SafeStateLocked(c);
-                changed = TRUE;
-            }
+            changed = DpAltSmAltModeExited(&c->Sm, p->SVID) ? TRUE : FALSE;
             break;
         }
         case IOCTL_UCMTCPCI_PORT_CONTROLLER_DISPLAYPORT_CONFIGURED: {
             auto *p = static_cast<PUCMTCPCI_PORT_CONTROLLER_DISPLAYPORT_CONFIGURED_IN_PARAMS>(in);
-            c->Entered = TRUE;
-            c->State.Orientation = OrientationLocked(c);
-            c->State.PinAssignment = MapPin(p->PinAssignment);
-            c->State.MultiFunction = IsMultiFunction(c->State.PinAssignment);
-            changed = TRUE;
+            changed = DpAltSmDisplayPortConfigured(&c->Sm, MapPin(p->PinAssignment)) ? TRUE : FALSE;
             break;
         }
         case IOCTL_UCMTCPCI_PORT_CONTROLLER_DISPLAYPORT_HPD_STATUS_CHANGED: {
             auto *p = static_cast<PUCMTCPCI_PORT_CONTROLLER_DISPLAYPORT_HPD_STATUS_CHANGED_IN_PARAMS>(in);
-            const BOOLEAN high = (p->HPDStatus == UcmTcpciPortControllerHPDStatusHigh);
-            if (c->State.HpdHigh != high) {
-                c->State.HpdHigh = high;
-                changed = TRUE;
-            }
+            const int high = (p->HPDStatus == UcmTcpciPortControllerHPDStatusHigh) ? 1 : 0;
+            changed = DpAltSmHpdStatusChanged(&c->Sm, high) ? TRUE : FALSE;
             break;
         }
         default: {
             auto *p = static_cast<PUCMTCPCI_PORT_CONTROLLER_DISPLAYPORT_DISPLAY_OUT_STATUS_CHANGED_IN_PARAMS>(in);
-            if (p->DisplayOutStatus == UcmTcpciPortControllerDisplayOutStatusOn) {
-                c->Entered = TRUE;
-                c->State.Orientation = OrientationLocked(c);
-                c->State.PinAssignment = MapPin(p->PinAssignment);
-                c->State.MultiFunction = IsMultiFunction(c->State.PinAssignment);
-            } else {
-                c->State.PinAssignment = SunxiDpAltPinNone;
-                c->State.MultiFunction = FALSE;
-                c->State.HpdHigh = FALSE;
-            }
-            changed = TRUE;
+            const int on = (p->DisplayOutStatus == UcmTcpciPortControllerDisplayOutStatusOn) ? 1 : 0;
+            changed = DpAltSmDisplayOutStatusChanged(&c->Sm, on, MapPin(p->PinAssignment)) ? TRUE : FALSE;
             break;
         }
         }
@@ -290,9 +252,16 @@ VOID DpAltReset(_In_ WDFDEVICE Device)
     DPALT_CONTEXT *c = DpAltGetContext(Device);
     BOOLEAN changed;
     WdfSpinLockAcquire(c->StateLock);
-    changed = c->Entered || c->State.PinAssignment != SunxiDpAltPinNone || c->State.HpdHigh;
-    c->Entered = FALSE;
-    SafeStateLocked(c);
+    changed = DpAltSmReset(&c->Sm) ? TRUE : FALSE;
     WdfSpinLockRelease(c->StateLock);
     if (changed) Changed(c);
+}
+
+VOID DpAltFlush(_In_ WDFDEVICE Device)
+{
+    PAGED_CODE();
+    DPALT_CONTEXT *c = DpAltGetContext(Device);
+    if (c && c->Notify) {
+        WdfWorkItemFlush(c->Notify);
+    }
 }
