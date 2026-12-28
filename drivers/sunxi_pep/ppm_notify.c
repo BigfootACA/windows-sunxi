@@ -12,7 +12,7 @@ typedef struct {
 
 static PPM_CPU Cpus[PPM_MAX_CPUS];
 static KSPIN_LOCK CpuLock;
-static ULONG SeenIds;
+static volatile LONG SeenIds;
 
 VOID PpmInitCpus(VOID)
 {
@@ -39,7 +39,7 @@ static BOOLEAN Classify(PCUNICODE_STRING Id, ULONG *Domain, ULONG *Uid)
         ULONG uid = 0, digits = 0;
         for (p += 9; *p >= '0' && *p <= '9' && digits < 6; ++p, ++digits)
             uid = uid * 10 + (ULONG)(*p - '0');
-        if (!digits)
+        if (!digits || (*p >= '0' && *p <= '9'))
             return FALSE;
         for (ULONG d = 0; d < PPM_DOMAINS; ++d)
             for (ULONG i = 0; i < Domains[d].CpuCount; ++i)
@@ -68,10 +68,19 @@ static PPM_CPU *FindCpu(ULONG Uid)
     return NULL;
 }
 
+static PPM_CPU *CpuSlot(PEPHANDLE h)
+{
+    ULONG_PTR addr = (ULONG_PTR)h;
+    ULONG_PTR base = (ULONG_PTR)Cpus;
+    if (addr < base || addr >= base + sizeof(Cpus) || (addr - base) % sizeof(PPM_CPU))
+        return NULL;
+    return (PPM_CPU *)addr;
+}
+
 static PPM_CPU *Handle(PEPHANDLE h)
 {
-    PPM_CPU *cpu = (PPM_CPU *)h;
-    if (cpu < Cpus || cpu >= Cpus + PPM_MAX_CPUS || !cpu->Registered)
+    PPM_CPU *cpu = CpuSlot(h);
+    if (!cpu || !cpu->Registered)
         return NULL;
     return cpu;
 }
@@ -80,8 +89,7 @@ BOOLEAN PpmPrepareDevice(PEP_PREPARE_DEVICE *Prepare)
 {
     ULONG d, uid;
     KIRQL irql;
-    if (SeenIds < 48) {
-        SeenIds++;
+    if (ReadNoFence(&SeenIds) < 48 && InterlockedIncrement(&SeenIds) <= 48) {
         TraceLoggingWrite(SunxiTrace, "PpmDeviceSeen",
             TraceLoggingUnicodeString(Prepare->DeviceId, "DeviceId"));
     }
@@ -149,14 +157,18 @@ BOOLEAN PpmRegisterDevice(PEP_REGISTER_DEVICE_V2 *Register)
 BOOLEAN PpmUnregisterDevice(PEP_UNREGISTER_DEVICE *Unregister)
 {
     KIRQL irql;
-    PPM_CPU *cpu = Handle(Unregister->DeviceHandle);
+    PPM_CPU *cpu = CpuSlot(Unregister->DeviceHandle);
+    BOOLEAN was;
     if (!cpu)
         return FALSE;
     KeAcquireSpinLock(&CpuLock, &irql);
-    cpu->Registered = FALSE;
-    cpu->Kernel = NULL;
+    was = cpu->Registered;
+    if (was) {
+        cpu->Registered = FALSE;
+        cpu->Kernel = NULL;
+    }
     KeReleaseSpinLock(&CpuLock, irql);
-    return TRUE;
+    return was;
 }
 
 /* ---- PPM notifications ---- */

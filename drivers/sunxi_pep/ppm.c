@@ -39,6 +39,7 @@ static VOID DsuRestore(VOID);
 
 /* vreg.inc */
 static VOID VregParse(SUNXI_DSD Dsd, const ULONG Source[PPM_DOMAINS][PPM_MAX_OPPS]);
+static VOID VregReset(VOID);
 static ULONG VregClamp(const PPM_DOMAIN *Dom, ULONG Opp);
 static VOID VregKick(VOID);
 static VOID VregStart(VOID);
@@ -51,6 +52,12 @@ static VOID SetBase(PUCHAR Base)
     KeAcquireSpinLock(&Domains[0].Lock, &irql);
     KeAcquireSpinLockAtDpcLevel(&Domains[1].Lock);
     PllBase = Base;
+    if (!Base) {
+        for (ULONG d = 0; d < PPM_DOMAINS; ++d) {
+            Domains[d].PendingOpp = -1;
+            Domains[d].Retries = 0;
+        }
+    }
     KeReleaseSpinLockFromDpcLevel(&Domains[1].Lock);
     KeReleaseSpinLock(&Domains[0].Lock, irql);
 }
@@ -85,6 +92,7 @@ NTSTATUS PpmParse(SUNXI_DSD Dsd)
     CHAR name[48];
     NTSTATUS status;
 
+    Parsed = FALSE;
     PpmInitCpus();
     status = SunxiProperty(Dsd, "sunxi,dvfs-reference-hz", &arg);
     if (!NT_SUCCESS(status))
@@ -151,6 +159,12 @@ BOOLEAN PpmReady(VOID)
     return Parsed;
 }
 
+VOID PpmReset(VOID)
+{
+    Parsed = FALSE;
+    VregReset();
+}
+
 static ULONG ReadReg(ULONG Domain, ULONG Offset)
 {
     return READ_REGISTER_ULONG((PULONG)(PllBase + (Domain + 1) * PLL_STRIDE + Offset));
@@ -208,10 +222,18 @@ VOID PpmAttachResources(PCM_RESOURCE_LIST Raw, PCM_RESOURCE_LIST Translated)
                     current[d] = i;
         }
         if (usable) {
-            for (ULONG d = 0; d < PPM_DOMAINS; ++d)
+            KIRQL irql;
+            KeAcquireSpinLock(&Domains[0].Lock, &irql);
+            KeAcquireSpinLockAtDpcLevel(&Domains[1].Lock);
+            for (ULONG d = 0; d < PPM_DOMAINS; ++d) {
                 Domains[d].CurrentOpp = Domains[d].Desired = current[d];
+                Domains[d].PendingOpp = -1;
+                Domains[d].Retries = 0;
+            }
             DsuAttach(base);
-            SetBase(base);
+            PllBase = base;
+            KeReleaseSpinLockFromDpcLevel(&Domains[1].Lock);
+            KeReleaseSpinLock(&Domains[0].Lock, irql);
             /* Rails start at the firmware voltage, which covers every OPP; scaling begins once the PMIC answers. */
             VregStart();
         } else if (base) {
@@ -310,6 +332,7 @@ static VOID DsuAttach(PUCHAR Base)
     ULONG clk = READ_REGISTER_ULONG((PULONG)(block + PLL_CLUSTER));
     ULONG ctrl = READ_REGISTER_ULONG((PULONG)(block + PLL_CTRL));
     ULONG n = (ctrl & PLL_N_MASK) >> PLL_N_SHIFT;
+    KeAcquireSpinLockAtDpcLevel(&Dsu.Lock);
     Dsu.Usable = FALSE;
     for (ULONG d = 0; d < PPM_DOMAINS; ++d)
         Dsu.CpuOpp[d] = Domains[d].CurrentOpp;
@@ -319,13 +342,18 @@ static VOID DsuAttach(PUCHAR Base)
             Dsu.Usable = CLUSTER_MUX(clk) == 3 && CLUSTER_P(clk) == 0 && (ctrl & PLL_EN) && (ctrl & PLL_LOCK) &&
                          Dsu.Mhz[i] == Dsu.BootMhz;
         }
+    ULONG count = Dsu.Count;
+    ULONG lowestMhz = count ? Dsu.Mhz[0] : 0;
+    ULONG bootMhz = Dsu.BootMhz;
+    BOOLEAN usable = Dsu.Usable;
+    KeReleaseSpinLockFromDpcLevel(&Dsu.Lock);
     TraceLoggingWrite(SunxiTrace, "PpmDsu",
         TraceLoggingHexUInt32(ctrl, "Ctrl"),
         TraceLoggingHexUInt32(clk, "Clk"),
-        TraceLoggingUInt32(Dsu.Count, "Opps"),
-        TraceLoggingUInt32(Dsu.Count ? Dsu.Mhz[0] : 0, "LowestMhz"),
-        TraceLoggingUInt32(Dsu.BootMhz, "BootMhz"),
-        TraceLoggingBoolean(Dsu.Usable, "Scaling"));
+        TraceLoggingUInt32(count, "Opps"),
+        TraceLoggingUInt32(lowestMhz, "LowestMhz"),
+        TraceLoggingUInt32(bootMhz, "BootMhz"),
+        TraceLoggingBoolean(usable, "Scaling"));
 }
 
 /* One store of DSU OPP i if the PLL is idle; FALSE when it is busy (the next CPU change retries). */

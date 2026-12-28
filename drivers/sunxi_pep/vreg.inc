@@ -88,6 +88,8 @@ static KEVENT Detached;         /* notification event: worker -> removal callbac
 static volatile LONG DetachRequest;
 static volatile LONG Paused;    /* query-removed: no probing until the removal settles */
 static volatile LONG Exited;    /* worker gone: nobody left to wait for */
+static volatile LONG Draining;  /* worker detached and unregistering its PnP notification */
+static volatile LONG UnregisterNotify; /* removal fired before Notify published */
 
 VOID PpmSetConsumer(PDEVICE_OBJECT Pdo)
 {
@@ -106,6 +108,15 @@ static ULONG DsuSharedBootUv(VOID)
     return VregParsed && DsuSharesLittle ? Rails[Domains[0].Rail].BootUv : 0;
 }
 
+static VOID VregReset(VOID)
+{
+    VregParsed = FALSE;
+    DsuSharesLittle = FALSE;
+    RtlZeroMemory(Rails, sizeof(Rails));
+    RailCount = 0;
+    GpuRail = MAXULONG;
+}
+
 static VOID VregParse(SUNXI_DSD Dsd, const ULONG Source[PPM_DOMAINS][PPM_MAX_OPPS])
 {
     static const PCSTR names[3] = { "cpu-l", "cpu-b", "dsu" };
@@ -120,9 +131,7 @@ static VOID VregParse(SUNXI_DSD Dsd, const ULONG Source[PPM_DOMAINS][PPM_MAX_OPP
     KeInitializeEvent(&VregGate, SynchronizationEvent, TRUE);
     KeInitializeEvent(&Wake, SynchronizationEvent, FALSE);
     KeInitializeEvent(&Detached, NotificationEvent, TRUE);
-    RtlZeroMemory(Rails, sizeof(Rails));
-    RailCount = 0;
-    GpuRail = MAXULONG;
+    VregReset();
 
     if (!NT_SUCCESS(ReadIntegers(Dsd, "sunxi,dvfs-boot-khz", bootKhz, 3, &count)) || count != 3 ||
         !NT_SUCCESS(ReadIntegers(Dsd, "sunxi,dvfs-boot-uv", bootUv, 3, &count)) || count != 3) {
@@ -447,6 +456,17 @@ static VOID DropNotify(VOID)
         (void)IoUnregisterPlugPlayNotificationEx(entry);
 }
 
+/* Worker thread only, after Disconnect(): signal Detached and set Draining so
+   IoUnregisterPlugPlayNotificationEx cannot deadlock with VregTargetChange
+   waiting on Detached. */
+static VOID DrainDropNotify(VOID)
+{
+    InterlockedExchange(&Draining, 1);
+    KeSetEvent(&Detached, IO_NO_INCREMENT, FALSE);
+    DropNotify();
+    InterlockedExchange(&Draining, 0);
+}
+
 /* PnP thread, PASSIVE_LEVEL. Never vetoes; returns once the worker has let go of the PMIC. */
 static DRIVER_NOTIFICATION_CALLBACK_ROUTINE VregTargetChange;
 static NTSTATUS VregTargetChange(PVOID Structure, PVOID Context)
@@ -467,10 +487,11 @@ static NTSTATUS VregTargetChange(PVOID Structure, PVOID Context)
         KeClearEvent(&Detached);
         InterlockedExchange(&DetachRequest, 1);
         KeSetEvent(&Wake, IO_NO_INCREMENT, FALSE);
-        if (!ReadNoFence(&Exited))
+        if (!ReadAcquire(&Exited) && !ReadAcquire(&Draining))
             KeWaitForSingleObject(&Detached, Executive, KernelMode, FALSE, NULL);
     }
     if (complete || cancelled) {
+        InterlockedExchange(&UnregisterNotify, 1);
         DropNotify();               /* the Ex form may be called from its own callback */
         InterlockedExchange(&Paused, 0);
         KeSetEvent(&Wake, IO_NO_INCREMENT, FALSE);
@@ -536,8 +557,16 @@ static NTSTATUS ClaimAll(VOID)
         NTSTATUS status = Pmic.Claim(Pmic.Header.Context, VregPdo, Rails[r].Name, &Rails[r].Token);
         if (NT_SUCCESS(status))
             status = Pmic.Info(Pmic.Header.Context, Rails[r].Token, &info);
-        if (NT_SUCCESS(status) && (!(info.Flags & 1) || !info.CurrentUv || info.MinimumUv > info.MaximumUv))
+        if (NT_SUCCESS(status) && (!(info.Flags & 1) || !info.CurrentUv ||
+            info.MinimumUv > info.MaximumUv || info.MinimumUv > MAXULONG - 9999))
             status = STATUS_DEVICE_CONFIGURATION_ERROR;
+        ULONG minUv = 0, maxUv = 0;
+        if (NT_SUCCESS(status)) {
+            minUv = (info.MinimumUv + 9999) / 10000 * 10000;   /* on the PMIC grid (review #6) */
+            maxUv = info.MaximumUv / 10000 * 10000;
+            if (minUv > maxUv)
+                status = STATUS_DEVICE_CONFIGURATION_ERROR;
+        }
         if (NT_SUCCESS(status))
             status = Pmic.Vote(Pmic.Header.Context, Rails[r].Token, TRUE, info.CurrentUv);
         if (!NT_SUCCESS(status) && r == GpuRail) {
@@ -546,8 +575,8 @@ static NTSTATUS ClaimAll(VOID)
         }
         if (!NT_SUCCESS(status))
             return status;
-        Rails[r].MinUv = (info.MinimumUv + 9999) / 10000 * 10000;   /* on the PMIC grid (review #6) */
-        Rails[r].MaxUv = info.MaximumUv / 10000 * 10000;
+        Rails[r].MinUv = minUv;
+        Rails[r].MaxUv = maxUv;
         Rails[r].VotedUv = info.CurrentUv;
         SetGrant(r, info.CurrentUv);
         TraceLoggingWrite(SunxiTrace, "VregRail",
@@ -592,6 +621,7 @@ static VOID Connect(VOID)
         }
         /* Without a removal notification a PMIC driver update would unload code we call into. */
         PVOID entry = NULL;
+        InterlockedExchange(&UnregisterNotify, 0);
         status = VregDriver ? IoRegisterPlugPlayNotification(EventCategoryTargetDeviceChange, 0, file,
             VregDriver, VregTargetChange, NULL, &entry) : STATUS_INVALID_DEVICE_STATE;
         if (!NT_SUCCESS(status)) {
@@ -600,13 +630,23 @@ static VOID Connect(VOID)
             GaveUp = TRUE;
             break;
         }
-        DropNotify();               /* a stale entry from a cancelled removal */
-        Notify = entry;
+        PVOID prev = InterlockedExchangePointer((PVOID volatile *)&Notify, entry);
+        if (prev) {
+            InterlockedExchange(&Draining, 1);
+            KeSetEvent(&Detached, IO_NO_INCREMENT, FALSE);
+            (void)IoUnregisterPlugPlayNotificationEx(prev);
+            InterlockedExchange(&Draining, 0);
+        }
+        if (InterlockedExchange(&UnregisterNotify, 0)) {
+            Disconnect();
+            DrainDropNotify();
+            break;
+        }
         Connected = TRUE;
         claim = ClaimAll();
         if (!NT_SUCCESS(claim)) {
             Disconnect();
-            DropNotify();
+            DrainDropNotify();
             GaveUp = TRUE;          /* no authorization (old firmware) or an unusable rail */
             /* Grants stay at min(boot, read-back): safe; re-apply so no clock waits on them. */
             for (ULONG r = 0; r < RailCount; ++r)
@@ -692,6 +732,8 @@ static VOID VregStart(VOID)
     if (!Worker) {
         Stopping = 0;
         Exited = 0;
+        Draining = 0;
+        UnregisterNotify = 0;
         DetachRequest = 0;
         Paused = 0;
         Connected = GaveUp = Halted = FALSE;

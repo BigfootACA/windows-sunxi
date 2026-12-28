@@ -28,6 +28,7 @@ NTSTATUS PpmParse(SUNXI_DSD Dsd);
 /* Claim the CPU PLL aperture (raw 0x08870000) from the start resources, if present. */
 VOID PpmAttachResources(PCM_RESOURCE_LIST Raw, PCM_RESOURCE_LIST Translated);
 VOID PpmDetachResources(VOID);
+VOID PpmReset(VOID);
 
 BOOLEAN PpmReady(VOID);
 
