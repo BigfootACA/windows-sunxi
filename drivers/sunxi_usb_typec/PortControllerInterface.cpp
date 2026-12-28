@@ -19,6 +19,17 @@ Environment:
 #include "Driver.h"
 #include "portcontrollerinterface.tmh"
 
+static void
+CompleteIncomingRequest(
+    _In_ PDEVICE_CONTEXT DeviceContext,
+    _In_ WDFREQUEST Request,
+    _In_ NTSTATUS Status
+)
+{
+    DeviceContext->IncomingRequest = WDF_NO_HANDLE;
+    WdfRequestComplete(Request, Status);
+}
+
 void
 PostponeToWorkitem(
     _In_ WDFREQUEST Request,
@@ -112,12 +123,18 @@ Arguments:
     }
 
     // The TCPC cannot see the board switch: report the source state we drive.
-    if (VbusAvailable(deviceContext)) outParams->PowerStatus.SourcingVbus = deviceContext->VbusSourcing ? 1 : 0;
+    if (VbusAvailable(deviceContext))
+    {
+        UINT8 rawPower = 0;
+        RtlCopyMemory(&rawPower, &outParams->PowerStatus, sizeof(rawPower));
+        rawPower = TcpciPatchPowerStatus(rawPower, 1, VbusIsSourcing(deviceContext) ? 1 : 0);
+        RtlCopyMemory(&outParams->PowerStatus, &rawPower, sizeof(rawPower));
+    }
 
     WdfRequestSetInformation(request, sizeof(*outParams));
 
 Exit:
-    WdfRequestComplete(request, status);
+    CompleteIncomingRequest(deviceContext, request, status);
 
     TRACE_FUNC_EXIT(TRACE_PORTCONTROLLERINTERFACE);
 }
@@ -183,7 +200,7 @@ Arguments:
     WdfRequestSetInformation(request, sizeof(*outParams));
 
 Exit:
-    WdfRequestComplete(request, status);
+    CompleteIncomingRequest(deviceContext, request, status);
 
     TRACE_FUNC_EXIT(TRACE_PORTCONTROLLERINTERFACE);
 }
@@ -234,13 +251,15 @@ Arguments:
     {
     case UcmTcpciPortControllerTcpcControl:
     {
-        DpAltSetPlugOrientation(Device, inParams->TCPCControl.PlugOrientation ? TRUE : FALSE);
+        deviceContext->PendingPlugOrientationValid = TRUE;
+        deviceContext->PendingPlugOrientationCc2 = inParams->TCPCControl.PlugOrientation ? TRUE : FALSE;
         status = I2CWriteAsynchronously(deviceContext,
             TCPC_CONTROL,
             &inParams->TCPCControl,
             sizeof(inParams->TCPCControl));
         if (!NT_SUCCESS(status))
         {
+            deviceContext->PendingPlugOrientationValid = FALSE;
             goto Exit;
         }
 
@@ -292,7 +311,7 @@ Arguments:
     }
 
 Exit:
-    if (!NT_SUCCESS(status)) WdfRequestComplete(Request, status);
+    if (!NT_SUCCESS(status)) CompleteIncomingRequest(deviceContext, Request, status);
     TRACE_FUNC_EXIT(TRACE_PORTCONTROLLERINTERFACE);
 }
 
@@ -339,14 +358,14 @@ Arguments:
     // Thus sizeof() typically returns 4 bytes, instead of 1 byte as required by TCPCI spec.
     // The workaround is to copy it to a local 1-byte variable before writing it down.
     cmd = static_cast<UINT8>(inParams->Command);
-    if (cmd == UcmTcpciPortControllerCommandSourceVbusHighVoltage ||
-        (cmd == UcmTcpciPortControllerCommandSourceVbusDefaultVoltage && !VbusAvailable(deviceContext))) {
+    TCPCI_CMD_ACTION action = TcpciClassifyCommand(cmd, VbusAvailable(deviceContext) ? 1 : 0);
+    if (action == TcpciCmdRejectNotSupported)
+    {
         status = STATUS_NOT_SUPPORTED;
         goto Exit;
     }
-    if (VbusAvailable(deviceContext) &&
-        (cmd == UcmTcpciPortControllerCommandSourceVbusDefaultVoltage ||
-         cmd == UcmTcpciPortControllerCommandDisableSourceVbus)) {
+    if (action == TcpciCmdVbusSourceOn || action == TcpciCmdVbusSourceOff)
+    {
         // The switch is a GPIO behind the resource hub: drive it at PASSIVE_LEVEL.
         deviceContext->VbusCommand = cmd;
         PostponeToWorkitem(Request, Device, deviceContext->VbusWorkItem);
@@ -364,7 +383,7 @@ Arguments:
     }
 
 Exit:
-    if (!NT_SUCCESS(status)) WdfRequestComplete(Request, status);
+    if (!NT_SUCCESS(status)) CompleteIncomingRequest(deviceContext, Request, status);
     TRACE_FUNC_EXIT(TRACE_PORTCONTROLLERINTERFACE);
 }
 
@@ -417,7 +436,7 @@ Arguments:
     }
 
 Exit:
-    if (!NT_SUCCESS(status)) WdfRequestComplete(Request, status);
+    if (!NT_SUCCESS(status)) CompleteIncomingRequest(deviceContext, Request, status);
     TRACE_FUNC_EXIT(TRACE_PORTCONTROLLERINTERFACE);
 }
 
@@ -469,7 +488,7 @@ Arguments:
     }
 
 Exit:
-    if (!NT_SUCCESS(status)) WdfRequestComplete(Request, status);
+    if (!NT_SUCCESS(status)) CompleteIncomingRequest(deviceContext, Request, status);
     TRACE_FUNC_EXIT(TRACE_PORTCONTROLLERINTERFACE);
 }
 
@@ -521,7 +540,7 @@ Arguments:
     }
 
 Exit:
-    if (!NT_SUCCESS(status)) WdfRequestComplete(Request, status);
+    if (!NT_SUCCESS(status)) CompleteIncomingRequest(deviceContext, Request, status);
     TRACE_FUNC_EXIT(TRACE_PORTCONTROLLERINTERFACE);
 }
 
@@ -573,7 +592,7 @@ Arguments:
     }
 
 Exit:
-    if (!NT_SUCCESS(status)) WdfRequestComplete(Request, status);
+    if (!NT_SUCCESS(status)) CompleteIncomingRequest(deviceContext, Request, status);
     TRACE_FUNC_EXIT(TRACE_PORTCONTROLLERINTERFACE);
 }
 
@@ -615,7 +634,10 @@ Arguments:
         goto Exit;
     }
 
-    if (inParams->TransmitBuffer.TransmitByteCount >= sizeof(inParams->TransmitBuffer)) {
+    if (!TcpciValidateTransmitByteCount(
+            inParams->TransmitBuffer.TransmitByteCount,
+            sizeof(inParams->TransmitBuffer)))
+    {
         status = STATUS_INVALID_PARAMETER;
         goto Exit;
     }
@@ -629,6 +651,6 @@ Arguments:
     }
 
 Exit:
-    if (!NT_SUCCESS(status)) WdfRequestComplete(Request, status);
+    if (!NT_SUCCESS(status)) CompleteIncomingRequest(deviceContext, Request, status);
     TRACE_FUNC_EXIT(TRACE_PORTCONTROLLERINTERFACE);
 }

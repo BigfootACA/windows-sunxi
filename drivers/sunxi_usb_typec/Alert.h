@@ -60,7 +60,13 @@ EXTERN_C_START
 EVT_WDF_INTERRUPT_ISR
 OnInterruptPassiveIsr;
 
-void
+EVT_WDF_INTERRUPT_ENABLE
+OnInterruptEnable;
+
+EVT_WDF_INTERRUPT_DISABLE
+OnInterruptDisable;
+
+NTSTATUS
 ProcessAndSendAlerts(
     _In_ PALERT_REGISTER AlertRegister,
     _In_ PDEVICE_CONTEXT DeviceContext

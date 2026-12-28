@@ -5,7 +5,7 @@ Class=UCM
 ClassGuid={e6f1aa1c-7f3b-4473-b2e8-c97d8ac71d53}
 Provider=%ProviderName%
 CatalogFile=sunxi_usb_typec.cat
-DriverVer=12/18/2026,13.46.21.605
+DriverVer=12/26/2026,13.46.21.606
 PnpLockdown=1
 
 [Manufacturer]
