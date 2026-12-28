@@ -86,7 +86,14 @@ VbusOpen(
     }
 
     // Start from a known state: never leave a stale source on the connector.
-    return VbusSet(DeviceContext, FALSE);
+    status = VbusSet(DeviceContext, FALSE);
+    if (!NT_SUCCESS(status))
+    {
+        WdfIoTargetClose(DeviceContext->VbusTarget);
+        WdfObjectDelete(DeviceContext->VbusTarget);
+        DeviceContext->VbusTarget = nullptr;
+    }
+    return status;
 }
 
 NTSTATUS
@@ -100,13 +107,16 @@ VbusSet(
     NTSTATUS status;
     UCHAR value = On ? 1 : 0;
     WDF_MEMORY_DESCRIPTOR input;
+    WDF_REQUEST_SEND_OPTIONS options;
 
     if (!DeviceContext->VbusTarget) return STATUS_NOT_SUPPORTED;
 
     WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(&input, &value, sizeof(value));
+    WDF_REQUEST_SEND_OPTIONS_INIT(&options, WDF_REQUEST_SEND_OPTION_TIMEOUT);
+    options.Timeout = WDF_REL_TIMEOUT_IN_MS(I2C_SYNCHRONOUS_TIMEOUT);
     status = WdfIoTargetSendIoctlSynchronously(DeviceContext->VbusTarget, NULL,
-        IOCTL_GPIO_WRITE_PINS, &input, NULL, NULL, NULL);
-    if (NT_SUCCESS(status)) DeviceContext->VbusSourcing = On;
+        IOCTL_GPIO_WRITE_PINS, &input, NULL, &options, NULL);
+    if (NT_SUCCESS(status)) InterlockedExchange(&DeviceContext->VbusSourcing, On ? 1 : 0);
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "VBUS source %s: %!STATUS!", On ? "on" : "off", status);
     return status;
 }
@@ -118,13 +128,49 @@ VbusClose(
 {
     PAGED_CODE();
 
-    if (!DeviceContext->VbusTarget) return;
-    (VOID)VbusSet(DeviceContext, FALSE);
-    WdfIoTargetClose(DeviceContext->VbusTarget);
-    WdfObjectDelete(DeviceContext->VbusTarget);
-    DeviceContext->VbusTarget = nullptr;
-    DeviceContext->VbusSourcing = FALSE;
+    if (DeviceContext->VbusTarget)
+    {
+        (VOID)VbusSet(DeviceContext, FALSE);
+        WdfIoTargetClose(DeviceContext->VbusTarget);
+        WdfObjectDelete(DeviceContext->VbusTarget);
+        DeviceContext->VbusTarget = nullptr;
+    }
+    InterlockedExchange(&DeviceContext->VbusSourcing, 0);
+    DeviceContext->VbusConnectionId.QuadPart = 0;
 }
+
+typedef struct _VBUS_EXEC_CONTEXT {
+    PDEVICE_CONTEXT DeviceContext;
+    NTSTATUS LastStatus;
+} VBUS_EXEC_CONTEXT;
+
+EXTERN_C_START
+
+static int VbusExecSetSwitch(void *ctx, int on)
+{
+    VBUS_EXEC_CONTEXT *ec = static_cast<VBUS_EXEC_CONTEXT *>(ctx);
+    NTSTATUS s = VbusSet(ec->DeviceContext, on ? TRUE : FALSE);
+    if (!NT_SUCCESS(s) && NT_SUCCESS(ec->LastStatus))
+    {
+        ec->LastStatus = s;
+    }
+    return NT_SUCCESS(s) ? 1 : 0;
+}
+
+static int VbusExecWriteCommand(void *ctx, TYPEC_U8 command)
+{
+    VBUS_EXEC_CONTEXT *ec = static_cast<VBUS_EXEC_CONTEXT *>(ctx);
+    UINT8 cmd = command;
+    NTSTATUS s = I2CWriteSynchronously(ec->DeviceContext,
+        I2CRequestSourceClient, COMMAND, &cmd, sizeof(cmd));
+    if (!NT_SUCCESS(s))
+    {
+        ec->LastStatus = s;
+    }
+    return NT_SUCCESS(s) ? 1 : 0;
+}
+
+EXTERN_C_END
 
 void
 EvtWorkItemSetVbusCommand(
@@ -136,20 +182,36 @@ Routine Description:
 
     IOCTL_UCMTCPCI_PORT_CONTROLLER_SET_COMMAND for SourceVbusDefaultVoltage
     and DisableSourceVbus, at PASSIVE_LEVEL: drive the switch, then write
-    the command. The I2C completion routine completes the request.
+    the command synchronously so an I2C failure rolls back a newly enabled
+    VBUS source before completing the request.
 
 --*/
 {
+    PAGED_CODE();
+
     PWORKITEM_CONTEXT workItemContext = WorkitemGetContext(WorkItem);
     PDEVICE_CONTEXT deviceContext = DeviceGetContext(workItemContext->Device);
     WDFREQUEST request = workItemContext->Request;
     UINT8 cmd = deviceContext->VbusCommand;
+    VBUS_EXEC_CONTEXT ec = { deviceContext, STATUS_SUCCESS };
+    TCPCI_VBUS_OPS ops = { VbusExecSetSwitch, VbusExecWriteCommand };
+    TCPCI_VBUS_EXEC_RESULT res;
     NTSTATUS status;
 
-    status = VbusSet(deviceContext, cmd == UcmTcpciPortControllerCommandSourceVbusDefaultVoltage);
-    if (NT_SUCCESS(status))
+    res = TcpciExecuteVbusCommand(cmd, VbusAvailable(deviceContext) ? 1 : 0, &ops, &ec);
+    if (res == TcpciVbusExecOk)
     {
-        status = I2CWriteAsynchronously(deviceContext, COMMAND, &cmd, sizeof(cmd));
+        status = STATUS_SUCCESS;
     }
-    if (!NT_SUCCESS(status)) WdfRequestComplete(request, status);
+    else if (res == TcpciVbusExecNotSupported)
+    {
+        status = STATUS_NOT_SUPPORTED;
+    }
+    else
+    {
+        status = NT_SUCCESS(ec.LastStatus) ? STATUS_UNSUCCESSFUL : ec.LastStatus;
+    }
+
+    deviceContext->IncomingRequest = WDF_NO_HANDLE;
+    WdfRequestComplete(request, status);
 }

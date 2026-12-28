@@ -37,4 +37,10 @@ inline BOOLEAN VbusAvailable(_In_ PDEVICE_CONTEXT DeviceContext)
     return DeviceContext->VbusConnectionId.QuadPart != 0;
 }
 
+// Any IRQL. TRUE when the external VBUS source switch is driven on.
+inline BOOLEAN VbusIsSourcing(_In_ PDEVICE_CONTEXT DeviceContext)
+{
+    return InterlockedCompareExchange(&DeviceContext->VbusSourcing, 0, 0) != 0;
+}
+
 EVT_WDF_WORKITEM EvtWorkItemSetVbusCommand;

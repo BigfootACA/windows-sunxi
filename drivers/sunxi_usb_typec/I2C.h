@@ -68,6 +68,11 @@ I2COpen(
 );
 
 void
+I2CFlushWorkItems(
+    _In_ PDEVICE_CONTEXT DeviceContext
+);
+
+void
 I2CClose(
     _In_ PDEVICE_CONTEXT DeviceContext
 );
@@ -106,6 +111,15 @@ I2CWriteSynchronously(
 );
 
 NTSTATUS
+I2CWriteSynchronouslyNoRecovery(
+    _In_ PDEVICE_CONTEXT DeviceContext,
+    _In_ I2C_REQUEST_SOURCE requestSource,
+    _In_ UINT8 RegisterAddress,
+    _In_reads_(Length) PVOID Data,
+    _In_ ULONG Length
+);
+
+NTSTATUS
 I2CReadSynchronouslyMultiple(
     _In_ PDEVICE_CONTEXT DeviceContext,
     _In_ I2C_REQUEST_SOURCE requestSource,
@@ -120,8 +134,33 @@ EVT_WDF_REQUEST_COMPLETION_ROUTINE
 I2COnWriteCompletion;
 
 void
+I2CResetBudgetInitialize(
+    void
+);
+
+void
+I2CResetBudgetSyncLoad(
+    _In_ PDEVICE_CONTEXT DeviceContext
+);
+
+void
 I2CPerformDeviceReset(
     _In_ PDEVICE_CONTEXT DeviceContext
+);
+
+EVT_WDF_WORKITEM
+EvtWorkItemDeviceReset;
+
+void
+I2CHandleTransferSuccess(
+    _In_ PDEVICE_CONTEXT DeviceContext
+);
+
+void
+I2CHandleTransferFailure(
+    _In_ PDEVICE_CONTEXT DeviceContext,
+    _In_ NTSTATUS Status,
+    _In_ BOOLEAN InIsrOrDpc
 );
 
 EXTERN_C_END

@@ -22,15 +22,77 @@ Environment:
 #include "Driver.h"
 #include "I2C.tmh"
 
+// Driver-global PLDR attempt budget keyed by SPB I2CConnectionId so the
+// 3-attempt bound survives FDO teardown and rebuild across PLDR / restart.
+static KSPIN_LOCK gResetBudgetLock;
+static TCPCI_RESET_BUDGET_TABLE gResetBudgetTable;
+
 #ifdef ALLOC_PRAGMA
+#pragma alloc_text (INIT, I2CResetBudgetInitialize)
 #pragma alloc_text (PAGE, I2CInitialize)
 #pragma alloc_text (PAGE, I2COpen)
+#pragma alloc_text (PAGE, I2CFlushWorkItems)
 #pragma alloc_text (PAGE, I2CClose)
 #pragma alloc_text (PAGE, I2CReadSynchronously)
 #pragma alloc_text (PAGE, I2CWriteSynchronously)
+#pragma alloc_text (PAGE, I2CWriteSynchronouslyNoRecovery)
 #pragma alloc_text (PAGE, I2CPerformDeviceReset)
+#pragma alloc_text (PAGE, EvtWorkItemDeviceReset)
 #pragma alloc_text (PAGE, I2CReadSynchronouslyMultiple)
 #endif
+
+void
+I2CResetBudgetInitialize(
+    void
+)
+{
+    KeInitializeSpinLock(&gResetBudgetLock);
+    TcpciResetBudgetInit(&gResetBudgetTable);
+}
+
+void
+I2CResetBudgetSyncLoad(
+    _In_ PDEVICE_CONTEXT DeviceContext
+)
+{
+    KIRQL oldIrql;
+    TYPEC_U8 attempts;
+
+    KeAcquireSpinLock(&gResetBudgetLock, &oldIrql);
+    attempts = TcpciResetBudgetLoad(
+        &gResetBudgetTable,
+        DeviceContext->I2CConnectionId.LowPart,
+        static_cast<TYPEC_U32>(DeviceContext->I2CConnectionId.HighPart));
+    KeReleaseSpinLock(&gResetBudgetLock, oldIrql);
+
+    if (DeviceContext->I2CRecoveryLock != WDF_NO_HANDLE)
+    {
+        WdfSpinLockAcquire(DeviceContext->I2CRecoveryLock);
+        DeviceContext->I2CRecovery.ResetAttempts = attempts;
+        WdfSpinLockRelease(DeviceContext->I2CRecoveryLock);
+    }
+    else
+    {
+        DeviceContext->I2CRecovery.ResetAttempts = attempts;
+    }
+}
+
+static void
+I2CResetBudgetSyncStore(
+    _In_ PDEVICE_CONTEXT DeviceContext,
+    _In_ TYPEC_U8 ResetAttempts
+)
+{
+    KIRQL oldIrql;
+
+    KeAcquireSpinLock(&gResetBudgetLock, &oldIrql);
+    TcpciResetBudgetStore(
+        &gResetBudgetTable,
+        DeviceContext->I2CConnectionId.LowPart,
+        static_cast<TYPEC_U32>(DeviceContext->I2CConnectionId.HighPart),
+        ResetAttempts);
+    KeReleaseSpinLock(&gResetBudgetLock, oldIrql);
+}
 
 NTSTATUS
 I2CInitialize(
@@ -139,6 +201,8 @@ Return Value:
     WDF_INTERRUPT_CONFIG_INIT(&interruptConfig, OnInterruptPassiveIsr, NULL);
 
     interruptConfig.PassiveHandling = TRUE;
+    interruptConfig.EvtInterruptEnable = OnInterruptEnable;
+    interruptConfig.EvtInterruptDisable = OnInterruptDisable;
     interruptConfig.InterruptTranslated = WdfCmResourceListGetDescriptor(ResourcesTranslated, interruptIndex);
     interruptConfig.InterruptRaw = WdfCmResourceListGetDescriptor(ResourcesRaw, interruptIndex);
 
@@ -226,11 +290,15 @@ Return Value:
         goto Exit;
     }
 
-    // Create a WDFMEMORY object. Do call WdfMemoryAssignBuffer before use it,
+    // Create a WDFMEMORY object parented to I2CIoTarget.
+    WDF_OBJECT_ATTRIBUTES memoryAttributes;
+    WDF_OBJECT_ATTRIBUTES_INIT(&memoryAttributes);
+    memoryAttributes.ParentObject = DeviceContext->I2CIoTarget;
+
     status = WdfMemoryCreatePreallocated(
-        WDF_NO_OBJECT_ATTRIBUTES,
+        &memoryAttributes,
         DeviceContext->I2CAsyncBuffer,
-        sizeof(status),
+        sizeof(DeviceContext->I2CAsyncBuffer),
         &DeviceContext->I2CMemory);
     if (!NT_SUCCESS(status))
     {
@@ -289,6 +357,27 @@ Exit:
 }
 
 void
+I2CFlushWorkItems(
+    _In_ PDEVICE_CONTEXT DeviceContext
+)
+{
+    PAGED_CODE();
+
+    if (DeviceContext->I2CWorkItemGetStatus != WDF_NO_HANDLE)
+    {
+        WdfWorkItemFlush(DeviceContext->I2CWorkItemGetStatus);
+    }
+    if (DeviceContext->I2CWorkItemGetControl != WDF_NO_HANDLE)
+    {
+        WdfWorkItemFlush(DeviceContext->I2CWorkItemGetControl);
+    }
+    if (DeviceContext->VbusWorkItem != WDF_NO_HANDLE)
+    {
+        WdfWorkItemFlush(DeviceContext->VbusWorkItem);
+    }
+}
+
+void
 I2CClose(
     _In_ PDEVICE_CONTEXT DeviceContext
 )
@@ -308,6 +397,14 @@ Arguments:
 
     PAGED_CODE();
 
+    I2CFlushWorkItems(DeviceContext);
+
+    if (DeviceContext->I2CMemory != WDF_NO_HANDLE)
+    {
+        WdfObjectDelete(DeviceContext->I2CMemory);
+        DeviceContext->I2CMemory = nullptr;
+    }
+
     if (DeviceContext->I2CIoTarget != WDF_NO_HANDLE)
     {
         TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_I2C, "Closing handle to I2C target");
@@ -315,12 +412,84 @@ Arguments:
         WdfObjectDelete(DeviceContext->I2CIoTarget);
         DeviceContext->I2CIoTarget = nullptr;
     }
-    if (DeviceContext->I2CMemory) {
-        WdfObjectDelete(DeviceContext->I2CMemory);
-        DeviceContext->I2CMemory = nullptr;
+
+    for (ULONG i = 0; i < I2CRequestSourceMax; i++)
+    {
+        DeviceContext->OutgoingRequests[i] = WDF_NO_HANDLE;
     }
+    DeviceContext->I2CWorkItemGetStatus = WDF_NO_HANDLE;
+    DeviceContext->I2CWorkItemGetControl = WDF_NO_HANDLE;
+    DeviceContext->VbusWorkItem = WDF_NO_HANDLE;
+    DeviceContext->IncomingRequest = WDF_NO_HANDLE;
 
     TRACE_FUNC_EXIT(TRACE_I2C);
+}
+
+void
+I2CHandleTransferSuccess(
+    _In_ PDEVICE_CONTEXT DeviceContext
+)
+{
+    if (DeviceContext->I2CRecoveryLock != WDF_NO_HANDLE)
+    {
+        WdfSpinLockAcquire(DeviceContext->I2CRecoveryLock);
+        TcpciRecoveryRecordSuccess(&DeviceContext->I2CRecovery);
+        WdfSpinLockRelease(DeviceContext->I2CRecoveryLock);
+    }
+}
+
+void
+I2CHandleTransferFailure(
+    _In_ PDEVICE_CONTEXT DeviceContext,
+    _In_ NTSTATUS Status,
+    _In_ BOOLEAN InIsrOrDpc
+)
+{
+    TCPCI_RECOVERY_ACTION action = TcpciRecoveryNone;
+    TYPEC_U8 persistedAttempts = 0;
+    int hasReset = (DeviceContext->ResetInterface.DeviceReset != NULL) ? 1 : 0;
+
+    if (DeviceContext->I2CRecoveryLock != WDF_NO_HANDLE)
+    {
+        WdfSpinLockAcquire(DeviceContext->I2CRecoveryLock);
+        action = TcpciRecoveryRecordFailure(
+            &DeviceContext->I2CRecovery,
+            static_cast<TYPEC_I32>(Status),
+            hasReset,
+            InIsrOrDpc ? 1 : 0);
+        persistedAttempts = DeviceContext->I2CRecovery.ResetAttempts;
+        WdfSpinLockRelease(DeviceContext->I2CRecoveryLock);
+    }
+
+    if (action == TcpciRecoveryPldr)
+    {
+        I2CResetBudgetSyncStore(DeviceContext, persistedAttempts);
+        if (DeviceContext->ResetWorkItem != WDF_NO_HANDLE)
+        {
+            WdfWorkItemEnqueue(DeviceContext->ResetWorkItem);
+        }
+        else
+        {
+            WdfDeviceSetFailed(DeviceContext->Device, WdfDeviceFailedAttemptRestart);
+        }
+    }
+    else if (action == TcpciRecoveryAttemptRestart)
+    {
+        TraceEvents(TRACE_LEVEL_ERROR, TRACE_I2C,
+            "[WDFDEVICE: 0x%p] Unrecoverable I2C failure (%!STATUS!); requesting device restart.",
+            DeviceContext->Device, Status);
+        WdfDeviceSetFailed(DeviceContext->Device, WdfDeviceFailedAttemptRestart);
+    }
+}
+
+void
+EvtWorkItemDeviceReset(
+    _In_ WDFWORKITEM WorkItem
+)
+{
+    PAGED_CODE();
+    WDFDEVICE device = static_cast<WDFDEVICE>(WdfWorkItemGetParentObject(WorkItem));
+    I2CPerformDeviceReset(DeviceGetContext(device));
 }
 
 NTSTATUS
@@ -360,7 +529,7 @@ Return Value:
 
     PAGED_CODE();
 
-    NTSTATUS status;
+    NTSTATUS status = STATUS_UNSUCCESSFUL;
     WDF_REQUEST_SEND_OPTIONS requestOptions;
     WDF_MEMORY_DESCRIPTOR memoryDescriptor;
     WDF_REQUEST_REUSE_PARAMS reuseParams;
@@ -371,88 +540,103 @@ Return Value:
     // size but using an index variable quiets the warning.
     ULONG index = 0;
 
+    if (DeviceContext->I2CIoTarget == WDF_NO_HANDLE ||
+        static_cast<ULONG>(RequestSource) >= static_cast<ULONG>(I2CRequestSourceMax) ||
+        DeviceContext->OutgoingRequests[RequestSource] == WDF_NO_HANDLE)
+    {
+        status = STATUS_INVALID_DEVICE_STATE;
+        goto Exit;
+    }
+
+    if (!TcpciValidateI2cReadLength(Length, sizeof(transferBuffer)))
+    {
+        TraceEvents(TRACE_LEVEL_ERROR, TRACE_I2C,
+            "Invalid I2C read length: %lu (buffer: %Iu).", Length, sizeof(transferBuffer));
+        status = STATUS_INVALID_PARAMETER;
+        goto Exit;
+    }
+
     WDFREQUEST request = DeviceContext->OutgoingRequests[RequestSource];
 
-    // Reuse the preallocated WDFREQUEST for internal requests.
-    WDF_REQUEST_REUSE_PARAMS_INIT(&reuseParams, WDF_REQUEST_REUSE_NO_FLAGS, STATUS_SUCCESS);
-    status = WdfRequestReuse(request, &reuseParams);
-    if (!NT_SUCCESS(status))
+    for (ULONG attempt = 0; attempt < TCPCI_I2C_MAX_RETRIES; ++attempt)
     {
-        TraceEvents(TRACE_LEVEL_ERROR, TRACE_I2C,
-            "[WDFREQUEST: 0x%p] WdfRequestReuse for I2CSyncRequest failed with status %!STATUS!",
-            request, status);
-        goto Exit;
+        // Reuse the preallocated WDFREQUEST for internal requests.
+        WDF_REQUEST_REUSE_PARAMS_INIT(&reuseParams, WDF_REQUEST_REUSE_NO_FLAGS, STATUS_SUCCESS);
+        status = WdfRequestReuse(request, &reuseParams);
+        if (!NT_SUCCESS(status))
+        {
+            TraceEvents(TRACE_LEVEL_ERROR, TRACE_I2C,
+                "[WDFREQUEST: 0x%p] WdfRequestReuse for I2CSyncRequest failed with status %!STATUS!",
+                request, status);
+            goto Exit;
+        }
+
+        // Prepare the I2C transfer.
+        SPB_TRANSFER_LIST_AND_ENTRIES(I2C_TRANSFER_COUNT) transferList;
+        SPB_TRANSFER_LIST_INIT(&(transferList.List), I2C_TRANSFER_COUNT);
+
+        // Static analysis can't figure out the relationship between the transfer array size
+        // and the transfer count.
+        _Analysis_assume_(ARRAYSIZE(transferList.List.Transfers) == I2C_TRANSFER_COUNT);
+
+        transferList.List.Transfers[index] = SPB_TRANSFER_LIST_ENTRY_INIT_SIMPLE(
+            SpbTransferDirectionToDevice,
+            0,
+            &RegisterAddress,
+            REGISTER_ADDR_SIZE);
+
+        transferList.List.Transfers[index + 1] = SPB_TRANSFER_LIST_ENTRY_INIT_SIMPLE(
+            SpbTransferDirectionFromDevice,
+            0,
+            transferBuffer,
+            Length);
+
+        // Initialize the memory descriptor with the transfer list.
+        WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(&memoryDescriptor, &transferList, sizeof(transferList));
+
+        WDF_REQUEST_SEND_OPTIONS_INIT(&requestOptions, WDF_REQUEST_SEND_OPTION_TIMEOUT);
+        requestOptions.Timeout = WDF_REL_TIMEOUT_IN_MS(I2C_SYNCHRONOUS_TIMEOUT);
+
+        bytesTransferred = 0;
+
+        // Send the request to the I2C I/O Target.
+        status = WdfIoTargetSendIoctlSynchronously(DeviceContext->I2CIoTarget,
+            request,
+            IOCTL_SPB_EXECUTE_SEQUENCE,
+            &memoryDescriptor,
+            NULL,
+            &requestOptions,
+            &bytesTransferred);
+        if (NT_SUCCESS(status))
+        {
+            if (bytesTransferred != REGISTER_ADDR_SIZE + Length)
+            {
+                TraceEvents(TRACE_LEVEL_ERROR, TRACE_I2C,
+                    "Unexpected number of bytes transferred. Expected %lu, transferred %Iu.",
+                    REGISTER_ADDR_SIZE + Length, bytesTransferred);
+                status = STATUS_INFO_LENGTH_MISMATCH;
+            }
+            else
+            {
+                I2CHandleTransferSuccess(DeviceContext);
+                RtlCopyMemory(Data, transferBuffer, Length);
+                goto Exit;
+            }
+        }
+        else
+        {
+            TraceEvents(TRACE_LEVEL_ERROR, TRACE_I2C,
+                "[WDFREQUEST: 0x%p] WdfIoTargetSendIoctlSynchronously failed (attempt %lu) with status %!STATUS!",
+                request, attempt + 1, status);
+        }
+
+        if (!TcpciShouldRetryI2cStatus(static_cast<TYPEC_I32>(status), attempt))
+        {
+            break;
+        }
     }
 
-    if (Length == 0)
-    {
-        TraceEvents(TRACE_LEVEL_ERROR, TRACE_I2C, "Parameter 'Length' cannot be 0.");
-        status = STATUS_INVALID_PARAMETER;
-        goto Exit;
-    }
-
-    if (Length > sizeof(transferBuffer))
-    {
-        TraceEvents(TRACE_LEVEL_ERROR, TRACE_I2C, "Unexpected value of data length. Length: %lu. Size of buffer: %lu", Length, sizeof(transferBuffer));
-        status = STATUS_INVALID_PARAMETER;
-        goto Exit;
-    }
-
-    // Prepare the I2C transfer.
-    SPB_TRANSFER_LIST_AND_ENTRIES(I2C_TRANSFER_COUNT) transferList;
-    SPB_TRANSFER_LIST_INIT(&(transferList.List), I2C_TRANSFER_COUNT);
-
-    // Static analysis can't figure out the relationship between the transfer array size
-    // and the transfer count.
-    _Analysis_assume_(ARRAYSIZE(transferList.List.Transfers) == I2C_TRANSFER_COUNT);
-
-    transferList.List.Transfers[index] = SPB_TRANSFER_LIST_ENTRY_INIT_SIMPLE(
-        SpbTransferDirectionToDevice,
-        0,
-        &RegisterAddress,
-        REGISTER_ADDR_SIZE);
-
-    transferList.List.Transfers[index + 1] = SPB_TRANSFER_LIST_ENTRY_INIT_SIMPLE(
-        SpbTransferDirectionFromDevice,
-        0,
-        transferBuffer,
-        Length);
-
-    // Initialize the memory descriptor with the transfer list.
-    WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(&memoryDescriptor, &transferList, sizeof(transferList));
-
-    WDF_REQUEST_SEND_OPTIONS_INIT(&requestOptions, WDF_REQUEST_SEND_OPTION_TIMEOUT);
-    requestOptions.Timeout = WDF_REL_TIMEOUT_IN_MS(I2C_SYNCHRONOUS_TIMEOUT);
-
-    // Send the request to the I2C I/O Target.
-    status = WdfIoTargetSendIoctlSynchronously(DeviceContext->I2CIoTarget,
-        request,
-        IOCTL_SPB_EXECUTE_SEQUENCE,
-        &memoryDescriptor,
-        NULL,
-        &requestOptions,
-        &bytesTransferred);
-    if (!NT_SUCCESS(status))
-    {
-        TraceEvents(TRACE_LEVEL_ERROR, TRACE_I2C,
-            "[WDFREQUEST: 0x%p] WdfIoTargetSendIoctlSynchronously failed with status %!STATUS!",
-            request, status);
-
-        // A synchronous I2C request failing is a good indicator that I2C is unresponsive.
-        WdfDeviceSetFailed(DeviceContext->Device, WdfDeviceFailedNoRestart);
-
-        goto Exit;
-    }
-
-    if (bytesTransferred != REGISTER_ADDR_SIZE + Length)
-    {
-        TraceEvents(TRACE_LEVEL_ERROR, TRACE_I2C, "Unexpected number of bytes transferred. Expected %lu, transferred %Iu.", REGISTER_ADDR_SIZE + Length, bytesTransferred);
-        status = STATUS_INFO_LENGTH_MISMATCH;
-        goto Exit;
-    }
-
-    // Get the returned data out of the buffer.
-    RtlCopyMemory(Data, transferBuffer, Length);
+    I2CHandleTransferFailure(DeviceContext, status, RequestSource == I2CRequestSourceAlertIsr);
 Exit:
     TRACE_FUNC_EXIT(TRACE_I2C);
     return status;
@@ -514,6 +698,118 @@ Exit:
     return status;
 }
 
+static NTSTATUS
+I2CWriteSynchronouslyInternal(
+    _In_ PDEVICE_CONTEXT DeviceContext,
+    _In_ I2C_REQUEST_SOURCE RequestSource,
+    _In_ UINT8 RegisterAddress,
+    _In_reads_(Length) PVOID Data,
+    _In_ ULONG Length,
+    _In_ BOOLEAN AllowRecovery
+)
+{
+    TRACE_FUNC_ENTRY(TRACE_I2C);
+
+    PAGED_CODE();
+
+    NTSTATUS status = STATUS_UNSUCCESSFUL;
+    WDF_REQUEST_SEND_OPTIONS requestOptions;
+    WDF_MEMORY_DESCRIPTOR memoryDescriptor;
+    WDF_REQUEST_REUSE_PARAMS reuseParams;
+    ULONG_PTR bytesTransferred = 0;
+    UINT8 transferBuffer[I2C_BUFFER_SIZE];
+
+    if (DeviceContext->I2CIoTarget == WDF_NO_HANDLE ||
+        static_cast<ULONG>(RequestSource) >= static_cast<ULONG>(I2CRequestSourceMax) ||
+        DeviceContext->OutgoingRequests[RequestSource] == WDF_NO_HANDLE)
+    {
+        status = STATUS_INVALID_DEVICE_STATE;
+        goto Exit;
+    }
+
+    if (!TcpciValidateI2cWriteLength(Length, sizeof(transferBuffer)))
+    {
+        TraceEvents(TRACE_LEVEL_ERROR, TRACE_I2C,
+            "Invalid I2C write length: %lu (buffer: %Iu).", Length, sizeof(transferBuffer));
+        status = STATUS_INVALID_PARAMETER;
+        goto Exit;
+    }
+
+    WDFREQUEST request = DeviceContext->OutgoingRequests[RequestSource];
+    transferBuffer[0] = RegisterAddress;
+    RtlCopyMemory(&transferBuffer[REGISTER_ADDR_SIZE], Data, Length);
+
+    ULONG maxAttempts = AllowRecovery ? TCPCI_I2C_MAX_RETRIES : 1u;
+    for (ULONG attempt = 0; attempt < maxAttempts; ++attempt)
+    {
+        // Reuse the preallocated WDFREQUEST for internal requests.
+        WDF_REQUEST_REUSE_PARAMS_INIT(&reuseParams, WDF_REQUEST_REUSE_NO_FLAGS, STATUS_SUCCESS);
+        status = WdfRequestReuse(request, &reuseParams);
+        if (!NT_SUCCESS(status))
+        {
+            TraceEvents(TRACE_LEVEL_ERROR, TRACE_I2C,
+                "[WDFREQUEST: 0x%p] WdfRequestReuse failed with status %!STATUS!",
+                request, status);
+            goto Exit;
+        }
+
+        // Initialize the memory descriptor with the write buffer.
+        WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(&memoryDescriptor, &transferBuffer, REGISTER_ADDR_SIZE + Length);
+
+        WDF_REQUEST_SEND_OPTIONS_INIT(&requestOptions, WDF_REQUEST_SEND_OPTION_TIMEOUT);
+        requestOptions.Timeout = WDF_REL_TIMEOUT_IN_MS(I2C_SYNCHRONOUS_TIMEOUT);
+
+        bytesTransferred = 0;
+
+        // Send the write request to the I2C I/O Target.
+        status = WdfIoTargetSendWriteSynchronously(
+            DeviceContext->I2CIoTarget,
+            request,
+            &memoryDescriptor,
+            NULL,
+            &requestOptions,
+            &bytesTransferred);
+        if (NT_SUCCESS(status))
+        {
+            if (bytesTransferred != REGISTER_ADDR_SIZE + Length)
+            {
+                TraceEvents(TRACE_LEVEL_ERROR, TRACE_I2C,
+                    "Unexpected number of bytes transferred. Expected %lu, transferred %Iu.",
+                    REGISTER_ADDR_SIZE + Length, bytesTransferred);
+                status = STATUS_INFO_LENGTH_MISMATCH;
+            }
+            else
+            {
+                if (AllowRecovery)
+                {
+                    I2CHandleTransferSuccess(DeviceContext);
+                }
+                goto Exit;
+            }
+        }
+        else
+        {
+            TraceEvents(TRACE_LEVEL_ERROR, TRACE_I2C,
+                "[WDFREQUEST: 0x%p] WdfIoTargetSendWriteSynchronously failed (attempt %lu) with status %!STATUS!",
+                request, attempt + 1, status);
+        }
+
+        if (!AllowRecovery || !TcpciShouldRetryI2cStatus(static_cast<TYPEC_I32>(status), attempt))
+        {
+            break;
+        }
+    }
+
+    if (AllowRecovery)
+    {
+        I2CHandleTransferFailure(DeviceContext, status, RequestSource == I2CRequestSourceAlertIsr);
+    }
+
+Exit:
+    TRACE_FUNC_EXIT(TRACE_I2C);
+    return status;
+}
+
 NTSTATUS
 I2CWriteSynchronously(
     _In_ PDEVICE_CONTEXT DeviceContext,
@@ -522,109 +818,24 @@ I2CWriteSynchronously(
     _In_reads_(Length) PVOID Data,
     _In_ ULONG Length
 )
-/*++
-
-Routine Description:
-
-    Synchronously writes data from the port controller's registers over the I2C controller
-    for a request originating from the client driver.
-
-Arguments:
-
-    DeviceContext - Context information for the port controller device.
-
-    RequestSource - Identify the caller so the correct WDFREQUEST can be re-used
-
-    RegisterAddress - The I2C register address from which to write data.
-
-    Data - The data to write.
-
-    Length - Length of the data to write.
-
-Return Value:
-
-    NTSTATUS
-
---*/
 {
-    TRACE_FUNC_ENTRY(TRACE_I2C);
-
     PAGED_CODE();
+    return I2CWriteSynchronouslyInternal(
+        DeviceContext, RequestSource, RegisterAddress, Data, Length, TRUE);
+}
 
-    NTSTATUS status;
-    WDF_REQUEST_SEND_OPTIONS requestOptions;
-    WDF_MEMORY_DESCRIPTOR memoryDescriptor;
-    WDF_REQUEST_REUSE_PARAMS reuseParams;
-    ULONG_PTR bytesTransferred = 0;
-    UINT8 transferBuffer[I2C_BUFFER_SIZE];
-
-    WDFREQUEST request = DeviceContext->OutgoingRequests[RequestSource];
-
-    if (Length == 0)
-    {
-        TraceEvents(TRACE_LEVEL_ERROR, TRACE_I2C, "Parameter 'Length' cannot be 0.");
-        status = STATUS_INVALID_PARAMETER;
-        goto Exit;
-    }
-
-    // Reuse the preallocated WDFREQUEST for internal requests.
-    WDF_REQUEST_REUSE_PARAMS_INIT(&reuseParams, WDF_REQUEST_REUSE_NO_FLAGS, STATUS_SUCCESS);
-    status = WdfRequestReuse(request, &reuseParams);
-    if (!NT_SUCCESS(status))
-    {
-        TraceEvents(TRACE_LEVEL_ERROR, TRACE_I2C,
-            "[WDFREQUEST: 0x%p] WdfRequestReuse failed with status %!STATUS!",
-            request, status);
-        goto Exit;
-    }
-
-    transferBuffer[0] = RegisterAddress;
-
-    if (REGISTER_ADDR_SIZE + Length > sizeof(transferBuffer))
-    {
-        TraceEvents(TRACE_LEVEL_ERROR, TRACE_I2C, "Unexpected value of length. Length: %lu. Size of buffer: %lu", Length, sizeof(transferBuffer));
-        status = STATUS_INVALID_PARAMETER;
-        goto Exit;
-    }
-
-    RtlCopyMemory(&transferBuffer[REGISTER_ADDR_SIZE], Data, Length);
-
-    // Initialize the memory descriptor with the write buffer.
-    WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(&memoryDescriptor, &transferBuffer, REGISTER_ADDR_SIZE + Length);
-
-    WDF_REQUEST_SEND_OPTIONS_INIT(&requestOptions, WDF_REQUEST_SEND_OPTION_TIMEOUT);
-    requestOptions.Timeout = WDF_REL_TIMEOUT_IN_MS(I2C_SYNCHRONOUS_TIMEOUT);
-
-    // Send the write request to the I2C I/O Target.
-    status = WdfIoTargetSendWriteSynchronously(
-        DeviceContext->I2CIoTarget,
-        request,
-        &memoryDescriptor,
-        NULL,
-        &requestOptions,
-        &bytesTransferred);
-    if (!NT_SUCCESS(status))
-    {
-        TraceEvents(TRACE_LEVEL_ERROR, TRACE_I2C,
-            "[WDFREQUEST: 0x%p] WdfIoTargetSendWriteSynchronously failed with status %!STATUS!",
-            request, status);
-
-        // A synchronous I2C request failing is a good indicator that I2C is unresponsive.
-        WdfDeviceSetFailed(DeviceContext->Device, WdfDeviceFailedNoRestart);
-
-        goto Exit;
-    }
-
-    if (bytesTransferred != REGISTER_ADDR_SIZE + Length)
-    {
-        TraceEvents(TRACE_LEVEL_ERROR, TRACE_I2C, "Unexpected number of bytes transferred. Expected %lu, transferred %Iu.", REGISTER_ADDR_SIZE + Length, bytesTransferred);
-        status = STATUS_INFO_LENGTH_MISMATCH;
-        goto Exit;
-    }
-
-Exit:
-    TRACE_FUNC_EXIT(TRACE_I2C);
-    return status;
+NTSTATUS
+I2CWriteSynchronouslyNoRecovery(
+    _In_ PDEVICE_CONTEXT DeviceContext,
+    _In_ I2C_REQUEST_SOURCE RequestSource,
+    _In_ UINT8 RegisterAddress,
+    _In_reads_(Length) PVOID Data,
+    _In_ ULONG Length
+)
+{
+    PAGED_CODE();
+    return I2CWriteSynchronouslyInternal(
+        DeviceContext, RequestSource, RegisterAddress, Data, Length, FALSE);
 }
 
 void
@@ -637,7 +848,7 @@ Routine Description:
 
     Recovery mechanism for a malfunctioning I2C bus.
     Attempt a platform-level device reset.
-    If unsuccessful or we have exceeded the maximum number of reset attempts, call WdfDeviceSetFailed.
+    If unsuccessful, call WdfDeviceSetFailed with WdfDeviceFailedAttemptRestart.
 
 Arguments:
 
@@ -651,47 +862,28 @@ Arguments:
 
     NTSTATUS status;
 
-    if (DeviceContext->ResetInterface.DeviceReset != NULL && DeviceContext->ResetAttempts <= MAX_DEVICE_RESET_ATTEMPTS)
+    if (DeviceContext->ResetInterface.DeviceReset != NULL)
     {
-        // Attempt a platform-level device reset (PLDR) to recover from an I2C error.
-        // This will disconnect the device from the power rail and reconnect it.
-
-        ++DeviceContext->ResetAttempts;
-
         TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_I2C,
             "[WDFDEVICE: 0x%p] Performing PlatformLevelDeviceReset", DeviceContext->Device);
-        status = DeviceContext->ResetInterface.DeviceReset(DeviceContext->ResetInterface.Context, PlatformLevelDeviceReset, 0, NULL);
+        status = DeviceContext->ResetInterface.DeviceReset(
+            DeviceContext->ResetInterface.Context, PlatformLevelDeviceReset, 0, NULL);
         if (!NT_SUCCESS(status))
         {
             TraceEvents(TRACE_LEVEL_ERROR, TRACE_I2C,
-                "[WDFDEVICE: 0x%p] PlatformLevelDeviceReset failed with status: %!STATUS!", DeviceContext->Device, status);
-
-            // If PLDR fails, perform WdfDeviceSetFailed.
-
-            TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_I2C,
-                "[WDFDEVICE: 0x%p] Performing WdfDeviceSetFailed with WdfDeviceFailedAttemptRestart", DeviceContext->Device);
+                "[WDFDEVICE: 0x%p] PlatformLevelDeviceReset failed with status: %!STATUS!",
+                DeviceContext->Device, status);
 
             WdfDeviceSetFailed(DeviceContext->Device, WdfDeviceFailedAttemptRestart);
-
-            TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_I2C,
-                "[WDFDEVICE: 0x%p] WdfDeviceSetFailed complete", DeviceContext->Device);
         }
     }
     else
     {
-        // Either platform-level device reset failed or DEVICE_RESET_INTERFACE_STANDARD was not
-        // supported by the bus driver. Use WdfDeviceSetFailed and attempt to restart the device.
-        // When the driver is reloaded, it will reinitialize I2C.
-        // If several consecutive restart attempts fail (because the restarted driver again reports an error),
-        // the framework stops trying to restart the device.
-
         TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_I2C,
-            "[WDFDEVICE: 0x%p] Performing WdfDeviceSetFailed with WdfDeviceFailedAttemptRestart",DeviceContext->Device);
+            "[WDFDEVICE: 0x%p] Performing WdfDeviceSetFailed with WdfDeviceFailedAttemptRestart",
+            DeviceContext->Device);
 
         WdfDeviceSetFailed(DeviceContext->Device, WdfDeviceFailedAttemptRestart);
-
-        TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_I2C,
-            "[WDFDEVICE: 0x%p] WdfDeviceSetFailed complete", DeviceContext->Device);
     }
 
     TRACE_FUNC_EXIT(TRACE_I2C);

@@ -57,16 +57,19 @@ Return Value:
     NTSTATUS status;
     WDF_REQUEST_REUSE_PARAMS reuseParams;
 
-    if (Length == 0)
+    if (DeviceContext->I2CIoTarget == WDF_NO_HANDLE ||
+        DeviceContext->I2CAsyncRequest == WDF_NO_HANDLE ||
+        DeviceContext->I2CMemory == WDF_NO_HANDLE)
     {
-        TraceEvents(TRACE_LEVEL_ERROR, TRACE_I2C, "Parameter 'Length' cannot be 0.");
-        status = STATUS_INVALID_PARAMETER;
+        status = STATUS_INVALID_DEVICE_STATE;
         goto Exit;
     }
 
-    if (REGISTER_ADDR_SIZE + Length > sizeof(DeviceContext->I2CAsyncBuffer))
+    if (!TcpciValidateI2cWriteLength(Length, sizeof(DeviceContext->I2CAsyncBuffer)))
     {
-        TraceEvents(TRACE_LEVEL_ERROR, TRACE_I2C, "Unexpected value of data length. Length: %lu. Size of buffer: %lu", Length, sizeof(DeviceContext->I2CAsyncBuffer));
+        TraceEvents(TRACE_LEVEL_ERROR, TRACE_I2C,
+            "Invalid async I2C write length: %lu (buffer: %Iu).",
+            Length, sizeof(DeviceContext->I2CAsyncBuffer));
         status = STATUS_INVALID_PARAMETER;
         goto Exit;
     }
@@ -168,15 +171,25 @@ Return Value:
     // size but using an index variable quiets the warning.
     ULONG index = 0;
 
-    // Store the address.
-    DeviceContext->I2CRegisterAddress = RegisterAddress;
-
-    if (Length == 0)
+    if (DeviceContext->I2CIoTarget == WDF_NO_HANDLE ||
+        DeviceContext->I2CAsyncRequest == WDF_NO_HANDLE ||
+        DeviceContext->I2CMemory == WDF_NO_HANDLE)
     {
-        TraceEvents(TRACE_LEVEL_ERROR, TRACE_I2C, "Parameter 'Length' cannot be 0.");
+        status = STATUS_INVALID_DEVICE_STATE;
+        goto Exit;
+    }
+
+    if (!TcpciValidateI2cReadLength(Length, sizeof(DeviceContext->I2CAsyncBuffer)))
+    {
+        TraceEvents(TRACE_LEVEL_ERROR, TRACE_I2C,
+            "Invalid async I2C read length: %lu (buffer: %Iu).",
+            Length, sizeof(DeviceContext->I2CAsyncBuffer));
         status = STATUS_INVALID_PARAMETER;
         goto Exit;
     }
+
+    // Store the address.
+    DeviceContext->I2CRegisterAddress = RegisterAddress;
 
     // Reuse the specified WDFREQUEST
     WDF_REQUEST_REUSE_PARAMS_INIT(&reuseParams, WDF_REQUEST_REUSE_NO_FLAGS, STATUS_SUCCESS);
@@ -190,40 +203,29 @@ Return Value:
 
     WdfRequestSetCompletionRoutine(DeviceContext->I2CAsyncRequest, I2COnReadCompletion, DeviceContext);
 
-    // Prepare the I2C transfer.
-
-    if (Length > sizeof(DeviceContext->I2CAsyncBuffer))
-    {
-        TraceEvents(TRACE_LEVEL_ERROR, TRACE_I2C, "Unexpected value of data length. Length: %lu. Size of buffer: %lu", Length, sizeof(DeviceContext->I2CAsyncBuffer));
-        status = STATUS_INVALID_PARAMETER;
-        goto Exit;
-    }
-
-    SPB_TRANSFER_LIST_AND_ENTRIES(I2C_TRANSFER_COUNT) transferList;
-    SPB_TRANSFER_LIST_INIT(&(transferList.List), I2C_TRANSFER_COUNT);
+    // Prepare the I2C transfer in DeviceContext so it persists for the async IOCTL lifetime.
+    SPB_TRANSFER_LIST_INIT(&(DeviceContext->I2CAsyncTransferList.List), I2C_TRANSFER_COUNT);
 
     // Static analysis can't figure out the relationship between the transfer array size
     // and the transfer count.
-    _Analysis_assume_(ARRAYSIZE(transferList.List.Transfers) == I2C_TRANSFER_COUNT);
+    _Analysis_assume_(ARRAYSIZE(DeviceContext->I2CAsyncTransferList.List.Transfers) == I2C_TRANSFER_COUNT);
 
-    transferList.List.Transfers[index] = SPB_TRANSFER_LIST_ENTRY_INIT_SIMPLE(
+    DeviceContext->I2CAsyncTransferList.List.Transfers[index] = SPB_TRANSFER_LIST_ENTRY_INIT_SIMPLE(
         SpbTransferDirectionToDevice,
         0,
         &DeviceContext->I2CRegisterAddress,
         REGISTER_ADDR_SIZE);
 
-    transferList.List.Transfers[index + 1] = SPB_TRANSFER_LIST_ENTRY_INIT_SIMPLE(
+    DeviceContext->I2CAsyncTransferList.List.Transfers[index + 1] = SPB_TRANSFER_LIST_ENTRY_INIT_SIMPLE(
         SpbTransferDirectionFromDevice,
         0,
         DeviceContext->I2CAsyncBuffer,
         Length);
 
-    // The IOCTL is METHOD_BUFFERED, so the memory (transferList) doesn't
-    // have to persist until the request is completed.
     status = WdfMemoryAssignBuffer(
         DeviceContext->I2CMemory,
-        static_cast<PVOID>(&transferList),
-        sizeof(transferList));
+        static_cast<PVOID>(&DeviceContext->I2CAsyncTransferList),
+        sizeof(DeviceContext->I2CAsyncTransferList));
     if (!NT_SUCCESS(status))
     {
         TraceEvents(TRACE_LEVEL_ERROR, TRACE_I2C,
@@ -298,7 +300,11 @@ Arguments:
     PVOID outputBuffer;
     size_t readLength = 0;
 
+    WDFREQUEST incomingRequest;
+
     deviceContext = (PDEVICE_CONTEXT)Context;
+    incomingRequest = deviceContext->IncomingRequest;
+    deviceContext->IncomingRequest = WDF_NO_HANDLE;
 
     status = Params->IoStatus.Status;
     if (!NT_SUCCESS(status))
@@ -306,25 +312,31 @@ Arguments:
         TraceEvents(TRACE_LEVEL_ERROR, TRACE_I2C,
             "[WDFREQUEST: 0x%p] I2CTcpciRequestOnReadCompletion - WDFREQUEST completed with failure status: %!STATUS!",
             Request, status);
+        I2CHandleTransferFailure(deviceContext, status, TRUE);
         goto Exit;
     }
 
-    readLength = Params->IoStatus.Information;
-    if (readLength <= REGISTER_ADDR_SIZE)
+    if (!TcpciValidateAsyncReadCompletion(
+        Params->IoStatus.Information,
+        sizeof(deviceContext->I2CAsyncBuffer),
+        &readLength))
     {
         status = STATUS_BUFFER_TOO_SMALL;
         TraceEvents(TRACE_LEVEL_ERROR, TRACE_I2C,
             "[WDFREQUEST: 0x%p] Invalid output buffer length: %Ix",
-            Request, readLength);
-        readLength = 0;
+            Request, Params->IoStatus.Information);
         goto Exit;
     }
 
-    // Subtract REGISTER_ADDR_SIZE from readLength to account for only the read bytes.
-    readLength -= REGISTER_ADDR_SIZE;
+    I2CHandleTransferSuccess(deviceContext);
+
+    if (incomingRequest == WDF_NO_HANDLE)
+    {
+        goto Exit;
+    }
 
     // Retrieve the output buffer of the pending UcmTcpciCx request
-    status = WdfRequestRetrieveOutputBuffer(deviceContext->IncomingRequest, readLength, &outputBuffer, NULL);
+    status = WdfRequestRetrieveOutputBuffer(incomingRequest, readLength, &outputBuffer, NULL);
     if (!NT_SUCCESS(status))
     {
         TraceEvents(TRACE_LEVEL_ERROR, TRACE_I2C,
@@ -335,13 +347,17 @@ Arguments:
     // Copy the read bytes into the output buffer of the WDFREQUEST from UcmTcpciCx.
     RtlCopyMemory(outputBuffer, deviceContext->I2CAsyncBuffer, readLength);
 
-    WdfRequestSetInformation(deviceContext->IncomingRequest, readLength);
+    WdfRequestSetInformation(incomingRequest, readLength);
 
 Exit:
 
-    WdfRequestComplete(deviceContext->IncomingRequest, status);
-    TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_I2C,
-        "[WDFREQUEST: 0x%p] WDFREQUEST from UcmTcpciCx completed with status: %!STATUS!", deviceContext->IncomingRequest, status);
+    if (incomingRequest != WDF_NO_HANDLE)
+    {
+        TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_I2C,
+            "[WDFREQUEST: 0x%p] WDFREQUEST from UcmTcpciCx completed with status: %!STATUS!",
+            incomingRequest, status);
+        WdfRequestComplete(incomingRequest, status);
+    }
 
     TRACE_FUNC_EXIT(TRACE_I2C);
 }
@@ -380,8 +396,16 @@ Arguments:
 
     NTSTATUS status;
     PDEVICE_CONTEXT deviceContext;
+    WDFREQUEST incomingRequest;
+    BOOLEAN applyOrientation;
+    BOOLEAN orientationCc2;
 
     deviceContext = (PDEVICE_CONTEXT)Context;
+    incomingRequest = deviceContext->IncomingRequest;
+    deviceContext->IncomingRequest = WDF_NO_HANDLE;
+    applyOrientation = deviceContext->PendingPlugOrientationValid;
+    orientationCc2 = deviceContext->PendingPlugOrientationCc2;
+    deviceContext->PendingPlugOrientationValid = FALSE;
 
     status = Params->IoStatus.Status;
     if (!NT_SUCCESS(status))
@@ -389,15 +413,27 @@ Arguments:
         TraceEvents(TRACE_LEVEL_ERROR, TRACE_I2C,
             "[WDFREQUEST: 0x%p] I2COnWriteCompletion - WDFREQUEST completed with failure status: %!STATUS!",
             Request, status);
+        I2CHandleTransferFailure(deviceContext, status, TRUE);
         goto Exit;
     }
 
+    I2CHandleTransferSuccess(deviceContext);
+    if (applyOrientation)
+    {
+        // Publish DP Alt orientation only after TCPC_CONTROL write succeeded,
+        // and before WdfRequestComplete releases the next sequential IOCTL.
+        DpAltSetPlugOrientation(deviceContext->Device, orientationCc2);
+    }
+
 Exit:
-    // Complete the WDFREQUEST from UcmTcpciCx.
-    WdfRequestComplete(deviceContext->IncomingRequest, status);
-    TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_I2C,
-        "[WDFREQUEST: 0x%p] WDFREQUEST from UcmTcpciCx completed with status: %!STATUS!",
-        deviceContext->IncomingRequest, status);
+    if (incomingRequest != WDF_NO_HANDLE)
+    {
+        TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_I2C,
+            "[WDFREQUEST: 0x%p] WDFREQUEST from UcmTcpciCx completed with status: %!STATUS!",
+            incomingRequest, status);
+        // Complete the WDFREQUEST from UcmTcpciCx.
+        WdfRequestComplete(incomingRequest, status);
+    }
 
     TRACE_FUNC_EXIT(TRACE_I2C);
 }
