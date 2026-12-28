@@ -115,6 +115,7 @@ bool SunxiMusbFifoAlloc(
     uint16_t *outAddReg)
 {
     if (!alloc || !outSzReg || !outAddReg || maxPacket == 0u) return false;
+    if (alloc->NextOffsetUnits8 > alloc->MaxUnits8) return false;
     uint8_t szCode = 0u;
     uint32_t slotBytes = 8u;
     while (slotBytes < (uint32_t)maxPacket && szCode < 9u) {
@@ -123,18 +124,59 @@ bool SunxiMusbFifoAlloc(
     }
     if (slotBytes < (uint32_t)maxPacket) return false;
 
-    uint16_t needUnits8 = (uint16_t)((slotBytes / 8u) * (doubleBuf ? 2u : 1u));
-    /* Align offset to slot size in 8-byte units */
-    uint16_t alignUnits8 = (uint16_t)(slotBytes / 8u);
-    uint16_t start = (uint16_t)((alloc->NextOffsetUnits8 + alignUnits8 - 1u) & ~(alignUnits8 - 1u));
-    if ((uint32_t)start + (uint32_t)needUnits8 > (uint32_t)alloc->MaxUnits8) {
+    uint32_t needUnits8 = (slotBytes / 8u) * (doubleBuf ? 2u : 1u);
+    /* Align offset to slot size in 8-byte units (32-bit math avoids 16-bit wrap) */
+    uint32_t alignUnits8 = slotBytes / 8u;
+    uint32_t start = ((uint32_t)alloc->NextOffsetUnits8 + alignUnits8 - 1u) & ~(alignUnits8 - 1u);
+    if (start + needUnits8 > (uint32_t)alloc->MaxUnits8) {
         return false;
     }
 
     *outSzReg = (uint8_t)(szCode | (doubleBuf ? MUSB_FIFOSZ_DPB : 0u));
-    *outAddReg = start;
+    *outAddReg = (uint16_t)start;
     alloc->NextOffsetUnits8 = (uint16_t)(start + needUnits8);
     return true;
+}
+
+static void DrainFifoBytes(const SUNXI_MUSB_HW_IO *io, uint8_t ep, uint32_t len)
+{
+    if (!io || ep >= SUNXI_MUSB_MAX_EPS || len == 0u) return;
+    uint32_t fifoReg = MUSB_REG_FIFO(ep);
+    uint32_t i = 0u;
+    while (i + 4u <= len) {
+        (void)io->Read32(io->Context, fifoReg);
+        i += 4u;
+    }
+    while (i < len) {
+        (void)io->Read8(io->Context, fifoReg);
+        ++i;
+    }
+}
+
+static void FlushEp0Fifo(const SUNXI_MUSB_HW_IO *io)
+{
+    uint16_t csr0 = io->Read16(io->Context, MUSB_REG_TXCSR);
+    if (csr0 & (MUSB_CSR0_TXPKTRDY | MUSB_CSR0_RXPKTRDY)) {
+        io->Write16(io->Context, MUSB_REG_TXCSR, MUSB_CSR0_FLUSHFIFO);
+    }
+}
+
+static void FlushTxFifo(const SUNXI_MUSB_HW_IO *io, uint16_t baseCsr)
+{
+    for (int pass = 0; pass < 2; ++pass) {
+        uint16_t csr = io->Read16(io->Context, MUSB_REG_TXCSR);
+        if ((csr & (MUSB_TXCSR_TXPKTRDY | MUSB_TXCSR_FIFONOTEMPTY)) == 0u) break;
+        io->Write16(io->Context, MUSB_REG_TXCSR, (uint16_t)(baseCsr | MUSB_TXCSR_FLUSHFIFO));
+    }
+}
+
+static void FlushRxFifo(const SUNXI_MUSB_HW_IO *io, uint16_t baseCsr)
+{
+    for (int pass = 0; pass < 2; ++pass) {
+        uint16_t csr = io->Read16(io->Context, MUSB_REG_RXCSR);
+        if ((csr & MUSB_RXCSR_RXPKTRDY) == 0u) break;
+        io->Write16(io->Context, MUSB_REG_RXCSR, (uint16_t)(baseCsr | MUSB_RXCSR_FLUSHFIFO));
+    }
 }
 
 void SunxiMusbHwWriteFifo(const SUNXI_MUSB_HW_IO *io, uint8_t ep, const uint8_t *data, uint32_t len)
@@ -232,16 +274,24 @@ void SunxiMusbHwDevReset(const SUNXI_MUSB_HW_IO *io, SUNXI_MUSB_FIFO_ALLOC *allo
     if (!io) return;
     io->Write8(io->Context, MUSB_REG_FADDR, 0u);
     io->Write8(io->Context, MUSB_REG_INDEX, 0u);
-    io->Write16(io->Context, MUSB_REG_TXCSR, MUSB_CSR0_FLUSHFIFO);
+    FlushEp0Fifo(io);
 
     for (uint8_t ep = 1u; ep < SUNXI_MUSB_MAX_EPS; ++ep) {
         io->Write8(io->Context, MUSB_REG_INDEX, ep);
         io->Write16(io->Context, MUSB_REG_TXMAXP, 0u);
-        io->Write16(io->Context, MUSB_REG_TXCSR, MUSB_TXCSR_FLUSHFIFO | MUSB_TXCSR_CLRDATATOG);
+        FlushTxFifo(io, MUSB_TXCSR_CLRDATATOG);
+        io->Write16(io->Context, MUSB_REG_TXCSR, MUSB_TXCSR_CLRDATATOG);
+        io->Write8(io->Context, MUSB_REG_TXFIFOSZ, 0u);
+        io->Write16(io->Context, MUSB_REG_TXFIFOADD, 0u);
         io->Write16(io->Context, MUSB_REG_RXMAXP, 0u);
-        io->Write16(io->Context, MUSB_REG_RXCSR, MUSB_RXCSR_FLUSHFIFO | MUSB_RXCSR_CLRDATATOG);
+        FlushRxFifo(io, MUSB_RXCSR_CLRDATATOG);
+        io->Write16(io->Context, MUSB_REG_RXCSR, MUSB_RXCSR_CLRDATATOG);
+        io->Write8(io->Context, MUSB_REG_RXFIFOSZ, 0u);
+        io->Write16(io->Context, MUSB_REG_RXFIFOADD, 0u);
     }
     io->Write8(io->Context, MUSB_REG_INDEX, 0u);
+    io->Write16(io->Context, MUSB_REG_INTRTX, 0xFFFFu);
+    io->Write16(io->Context, MUSB_REG_INTRRX, 0xFFFFu);
     io->Write16(io->Context, MUSB_REG_INTRTXE, 0x0001u);
     io->Write16(io->Context, MUSB_REG_INTRRXE, 0x0000u);
     if (alloc) SunxiMusbFifoReset(alloc);
@@ -278,16 +328,18 @@ bool SunxiMusbHwDevConfigureEp(
         io->Write16(io->Context, MUSB_REG_TXMAXP, maxPacket);
         io->Write8(io->Context, MUSB_REG_TXFIFOSZ, szReg);
         io->Write16(io->Context, MUSB_REG_TXFIFOADD, addReg);
-        uint16_t csr = MUSB_TXCSR_MODE | MUSB_TXCSR_CLRDATATOG | MUSB_TXCSR_FLUSHFIFO | (isIso ? MUSB_TXCSR_P_ISO : 0u);
-        io->Write16(io->Context, MUSB_REG_TXCSR, csr);
+        uint16_t base = (uint16_t)(MUSB_TXCSR_MODE | MUSB_TXCSR_CLRDATATOG | (isIso ? MUSB_TXCSR_P_ISO : 0u));
+        FlushTxFifo(io, base);
+        io->Write16(io->Context, MUSB_REG_TXCSR, base);
         uint16_t txe = io->Read16(io->Context, MUSB_REG_INTRTXE);
         io->Write16(io->Context, MUSB_REG_INTRTXE, (uint16_t)(txe | (1u << epNum)));
     } else {
         io->Write16(io->Context, MUSB_REG_RXMAXP, maxPacket);
         io->Write8(io->Context, MUSB_REG_RXFIFOSZ, szReg);
         io->Write16(io->Context, MUSB_REG_RXFIFOADD, addReg);
-        uint16_t csr = MUSB_RXCSR_CLRDATATOG | MUSB_RXCSR_FLUSHFIFO | (isIso ? MUSB_RXCSR_P_ISO : 0u);
-        io->Write16(io->Context, MUSB_REG_RXCSR, csr);
+        uint16_t base = (uint16_t)(MUSB_RXCSR_CLRDATATOG | (isIso ? MUSB_RXCSR_P_ISO : 0u));
+        FlushRxFifo(io, base);
+        io->Write16(io->Context, MUSB_REG_RXCSR, base);
         uint16_t rxe = io->Read16(io->Context, MUSB_REG_INTRRXE);
         io->Write16(io->Context, MUSB_REG_INTRRXE, (uint16_t)(rxe | (1u << epNum)));
     }
@@ -295,15 +347,30 @@ bool SunxiMusbHwDevConfigureEp(
     return true;
 }
 
+void SunxiMusbHwDevCancelInEp(const SUNXI_MUSB_HW_IO *io, uint8_t epNum)
+{
+    if (!io || epNum == 0u || epNum >= SUNXI_MUSB_MAX_EPS) return;
+    io->Write8(io->Context, MUSB_REG_INDEX, epNum);
+    for (int pass = 0; pass < 2; ++pass) {
+        uint16_t csr = io->Read16(io->Context, MUSB_REG_TXCSR);
+        if ((csr & (MUSB_TXCSR_TXPKTRDY | MUSB_TXCSR_FIFONOTEMPTY)) == 0u) break;
+        uint16_t keep = (uint16_t)(csr & (MUSB_TXCSR_P_ISO | MUSB_TXCSR_P_SENDSTALL | MUSB_TXCSR_MODE));
+        io->Write16(io->Context, MUSB_REG_TXCSR,
+                    (uint16_t)(keep | MUSB_TXCSR_P_WZC_BITS | MUSB_TXCSR_FLUSHFIFO));
+    }
+    io->Write8(io->Context, MUSB_REG_INDEX, 0u);
+}
+
 void SunxiMusbHwDevSetStall(const SUNXI_MUSB_HW_IO *io, uint8_t epNum, bool isIn, bool stall)
 {
     if (!io || epNum >= SUNXI_MUSB_MAX_EPS) return;
     io->Write8(io->Context, MUSB_REG_INDEX, epNum);
     if (epNum == 0u) {
+        uint16_t csr = io->Read16(io->Context, MUSB_REG_TXCSR);
         if (stall) {
-            io->Write16(io->Context, MUSB_REG_TXCSR, MUSB_CSR0_P_SVDRXPKTRDY | MUSB_CSR0_P_SENDSTALL);
+            uint16_t val = MUSB_CSR0_P_SENDSTALL | ((csr & MUSB_CSR0_RXPKTRDY) ? MUSB_CSR0_P_SVDRXPKTRDY : 0u);
+            io->Write16(io->Context, MUSB_REG_TXCSR, val);
         } else {
-            uint16_t csr = io->Read16(io->Context, MUSB_REG_TXCSR);
             io->Write16(io->Context, MUSB_REG_TXCSR, (uint16_t)(csr & ~(MUSB_CSR0_P_SENDSTALL | MUSB_CSR0_P_SENTSTALL)));
         }
     } else if (isIn) {
@@ -311,7 +378,8 @@ void SunxiMusbHwDevSetStall(const SUNXI_MUSB_HW_IO *io, uint8_t epNum, bool isIn
         if (stall) {
             csr = (uint16_t)((csr | MUSB_TXCSR_P_WZC_BITS | MUSB_TXCSR_P_SENDSTALL) & ~MUSB_TXCSR_P_SENTSTALL);
         } else {
-            csr = (uint16_t)((csr & ~(MUSB_TXCSR_P_SENDSTALL | MUSB_TXCSR_P_SENTSTALL)) | MUSB_TXCSR_CLRDATATOG);
+            csr = (uint16_t)(((csr | MUSB_TXCSR_P_WZC_BITS) & ~(MUSB_TXCSR_P_SENDSTALL | MUSB_TXCSR_P_SENTSTALL)) |
+                             MUSB_TXCSR_CLRDATATOG);
         }
         io->Write16(io->Context, MUSB_REG_TXCSR, csr);
     } else {
@@ -319,11 +387,31 @@ void SunxiMusbHwDevSetStall(const SUNXI_MUSB_HW_IO *io, uint8_t epNum, bool isIn
         if (stall) {
             csr = (uint16_t)((csr | MUSB_RXCSR_P_WZC_BITS | MUSB_RXCSR_P_SENDSTALL) & ~MUSB_RXCSR_P_SENTSTALL);
         } else {
-            csr = (uint16_t)((csr & ~(MUSB_RXCSR_P_SENDSTALL | MUSB_RXCSR_P_SENTSTALL)) | MUSB_RXCSR_CLRDATATOG);
+            csr = (uint16_t)(((csr | MUSB_RXCSR_P_WZC_BITS) & ~(MUSB_RXCSR_P_SENDSTALL | MUSB_RXCSR_P_SENTSTALL)) |
+                             MUSB_RXCSR_CLRDATATOG);
         }
         io->Write16(io->Context, MUSB_REG_RXCSR, csr);
     }
     io->Write8(io->Context, MUSB_REG_INDEX, 0u);
+}
+
+uint8_t SunxiMusbHwDevEncodeTestMode(uint32_t selector)
+{
+    switch (selector) {
+    case 1u: return MUSB_TEST_J;
+    case 2u: return MUSB_TEST_K;
+    case 3u: return MUSB_TEST_SE0_NAK;
+    case 4u: return MUSB_TEST_PACKET;
+    default: return 0u;
+    }
+}
+
+SUNXI_MUSB_EP0_STAGE SunxiMusbEp0NextStageFromSetup(const uint8_t setup[8])
+{
+    if (!setup) return SunxiMusbEp0Idle;
+    uint16_t wLength = (uint16_t)((uint16_t)setup[6] | (uint16_t)((uint16_t)setup[7] << 8));
+    if (wLength == 0u) return SunxiMusbEp0StatusIn;
+    return (setup[0] & 0x80u) ? SunxiMusbEp0DataIn : SunxiMusbEp0DataOut;
 }
 
 bool SunxiMusbHwDevEp0ReadSetup(const SUNXI_MUSB_HW_IO *io, uint8_t setupOut[8])
@@ -332,7 +420,8 @@ bool SunxiMusbHwDevEp0ReadSetup(const SUNXI_MUSB_HW_IO *io, uint8_t setupOut[8])
     io->Write8(io->Context, MUSB_REG_INDEX, 0u);
     uint16_t csr0 = io->Read16(io->Context, MUSB_REG_TXCSR);
     if (csr0 & MUSB_CSR0_P_SENTSTALL) {
-        io->Write16(io->Context, MUSB_REG_TXCSR, (uint16_t)(csr0 & ~MUSB_CSR0_P_SENTSTALL));
+        io->Write16(io->Context, MUSB_REG_TXCSR,
+                    (uint16_t)(csr0 & ~(MUSB_CSR0_P_SENTSTALL | MUSB_CSR0_P_SENDSTALL)));
     }
     if (csr0 & MUSB_CSR0_P_SETUPEND) {
         io->Write16(io->Context, MUSB_REG_TXCSR, MUSB_CSR0_P_SVDSETUPEND);
@@ -340,19 +429,33 @@ bool SunxiMusbHwDevEp0ReadSetup(const SUNXI_MUSB_HW_IO *io, uint8_t setupOut[8])
     if ((csr0 & MUSB_CSR0_RXPKTRDY) == 0u) return false;
 
     uint16_t cnt = io->Read16(io->Context, MUSB_REG_RXCOUNT) & 0x7Fu;
-    if (cnt < 8u) return false;
+    if (cnt < 8u) {
+        /* Leave RXPKTRDY intact: caller may not be in IDLE or packet may be short OUT data */
+        return false;
+    }
 
     SunxiMusbHwReadFifo(io, 0u, setupOut, 8u);
-    /* Acknowledge SETUP packet reception; DATAEND set later by status stage */
-    io->Write16(io->Context, MUSB_REG_TXCSR, MUSB_CSR0_P_SVDRXPKTRDY);
+    if (cnt > 8u) {
+        DrainFifoBytes(io, 0u, (uint32_t)(cnt - 8u));
+    }
+    /*
+     * For transfers with a DATA stage (wLength > 0), acknowledge SETUP now so
+     * the DATA phase can proceed. For zero-data requests (wLength == 0), hold
+     * SVDRXPKTRDY until the status stage (SVDRXPKTRDY|DATAEND) or stall so
+     * Mentor MUSB completes cleanly without SETUPEND.
+     */
+    uint16_t wLength = (uint16_t)((uint16_t)setupOut[6] | (uint16_t)((uint16_t)setupOut[7] << 8));
+    if (wLength > 0u) {
+        io->Write16(io->Context, MUSB_REG_TXCSR, MUSB_CSR0_P_SVDRXPKTRDY);
+    }
     return true;
 }
 
 void SunxiMusbHwDevEp0WriteIn(const SUNXI_MUSB_HW_IO *io, const uint8_t *data, uint16_t len, bool dataEnd)
 {
-    if (!io) return;
+    if (!io || (len > 0u && !data)) return;
     io->Write8(io->Context, MUSB_REG_INDEX, 0u);
-    if (len > 0u && data) {
+    if (len > 0u) {
         SunxiMusbHwWriteFifo(io, 0u, data, len);
     }
     uint16_t csr = MUSB_CSR0_TXPKTRDY | (dataEnd ? MUSB_CSR0_P_DATAEND : 0u);
@@ -366,20 +469,70 @@ uint16_t SunxiMusbHwDevEp0ReadOut(const SUNXI_MUSB_HW_IO *io, uint8_t *data, uin
     uint16_t csr0 = io->Read16(io->Context, MUSB_REG_TXCSR);
     if ((csr0 & MUSB_CSR0_RXPKTRDY) == 0u) return 0u;
     uint16_t cnt = io->Read16(io->Context, MUSB_REG_RXCOUNT) & 0x7Fu;
-    uint16_t take = (cnt < maxLen) ? cnt : maxLen;
-    if (take > 0u && data) {
+    uint16_t take = (data && maxLen > 0u) ? ((cnt < maxLen) ? cnt : maxLen) : 0u;
+    if (take > 0u) {
         SunxiMusbHwReadFifo(io, 0u, data, take);
+    }
+    if (cnt > take) {
+        DrainFifoBytes(io, 0u, (uint32_t)(cnt - take));
     }
     uint16_t ack = MUSB_CSR0_P_SVDRXPKTRDY | (dataEnd ? MUSB_CSR0_P_DATAEND : 0u);
     io->Write16(io->Context, MUSB_REG_TXCSR, ack);
     return take;
 }
 
+uint16_t SunxiMusbHwDevEp0ReadOutHoldLast(
+    const SUNXI_MUSB_HW_IO *io,
+    uint8_t *data,
+    uint16_t maxLen,
+    uint32_t remainingTotal,
+    uint16_t maxPacket,
+    bool *outIsLast)
+{
+    if (outIsLast) *outIsLast = false;
+    if (!io) return 0u;
+    io->Write8(io->Context, MUSB_REG_INDEX, 0u);
+    uint16_t csr0 = io->Read16(io->Context, MUSB_REG_TXCSR);
+    if ((csr0 & MUSB_CSR0_RXPKTRDY) == 0u) return 0u;
+    uint16_t cnt = io->Read16(io->Context, MUSB_REG_RXCOUNT) & 0x7Fu;
+    uint16_t take = (data && maxLen > 0u) ? ((cnt < maxLen) ? cnt : maxLen) : 0u;
+    if (take > 0u) {
+        SunxiMusbHwReadFifo(io, 0u, data, take);
+    }
+    if (cnt > take) {
+        DrainFifoBytes(io, 0u, (uint32_t)(cnt - take));
+    }
+    uint16_t mps = (maxPacket > 0u) ? maxPacket : SUNXI_MUSB_EP0_MAX_PACKET;
+    bool isLast = (cnt < mps) || ((uint32_t)take >= remainingTotal);
+    if (outIsLast) *outIsLast = isLast;
+    /*
+     * Acknowledge intermediate OUT data packets immediately so the host can
+     * send the next packet; hold SVDRXPKTRDY on the final OUT packet so
+     * CONTROL_STATUS_HANDSHAKE_IN writes SVDRXPKTRDY|DATAEND (or stall writes
+     * SVDRXPKTRDY|SENDSTALL) cleanly without SETUPEND.
+     */
+    if (!isLast) {
+        io->Write16(io->Context, MUSB_REG_TXCSR, MUSB_CSR0_P_SVDRXPKTRDY);
+    }
+    return take;
+}
+
 void SunxiMusbHwDevEp0StatusStage(const SUNXI_MUSB_HW_IO *io, bool inDirection)
 {
     if (!io) return;
+    if (!inDirection) {
+        /*
+         * OUT status stage (after DATA IN): MUSB handles the host's OUT ZLP
+         * automatically once DATAEND was set on the last IN packet. Any
+         * RXPKTRDY now present belongs to the next SETUP and must NOT be
+         * drained or acknowledged here.
+         */
+        return;
+    }
     io->Write8(io->Context, MUSB_REG_INDEX, 0u);
-    if (inDirection) {
+    uint16_t csr0 = io->Read16(io->Context, MUSB_REG_TXCSR);
+    /* IN status stage (Device -> Host ZLP): after zero-data SETUP or OUT DATA */
+    if (csr0 & MUSB_CSR0_RXPKTRDY) {
         io->Write16(io->Context, MUSB_REG_TXCSR, MUSB_CSR0_P_SVDRXPKTRDY | MUSB_CSR0_P_DATAEND);
     } else {
         io->Write16(io->Context, MUSB_REG_TXCSR, MUSB_CSR0_TXPKTRDY | MUSB_CSR0_P_DATAEND);
@@ -388,14 +541,14 @@ void SunxiMusbHwDevEp0StatusStage(const SUNXI_MUSB_HW_IO *io, bool inDirection)
 
 bool SunxiMusbHwDevEpWriteIn(const SUNXI_MUSB_HW_IO *io, uint8_t epNum, const uint8_t *data, uint16_t len)
 {
-    if (!io || epNum == 0u || epNum >= SUNXI_MUSB_MAX_EPS) return false;
+    if (!io || epNum == 0u || epNum >= SUNXI_MUSB_MAX_EPS || (len > 0u && !data)) return false;
     io->Write8(io->Context, MUSB_REG_INDEX, epNum);
     uint16_t csr = io->Read16(io->Context, MUSB_REG_TXCSR);
     if (csr & MUSB_TXCSR_TXPKTRDY) {
         io->Write8(io->Context, MUSB_REG_INDEX, 0u);
         return false;
     }
-    if (len > 0u && data) {
+    if (len > 0u) {
         SunxiMusbHwWriteFifo(io, epNum, data, len);
     }
     csr = (uint16_t)((csr | MUSB_TXCSR_P_WZC_BITS | MUSB_TXCSR_TXPKTRDY) & ~MUSB_TXCSR_P_UNDERRUN);
@@ -414,9 +567,12 @@ uint16_t SunxiMusbHwDevEpReadOut(const SUNXI_MUSB_HW_IO *io, uint8_t epNum, uint
         return 0u;
     }
     uint16_t cnt = io->Read16(io->Context, MUSB_REG_RXCOUNT) & 0x1FFFu;
-    uint16_t take = (cnt < maxLen) ? cnt : maxLen;
-    if (take > 0u && data) {
+    uint16_t take = (data && maxLen > 0u) ? ((cnt < maxLen) ? cnt : maxLen) : 0u;
+    if (take > 0u) {
         SunxiMusbHwReadFifo(io, epNum, data, take);
+    }
+    if (cnt > take) {
+        DrainFifoBytes(io, epNum, (uint32_t)(cnt - take));
     }
     csr = (uint16_t)((csr | MUSB_RXCSR_P_WZC_BITS) & ~MUSB_RXCSR_RXPKTRDY);
     io->Write16(io->Context, MUSB_REG_RXCSR, csr);
@@ -485,7 +641,122 @@ bool SunxiMusbHwHostIsConnected(const SUNXI_MUSB_HW_IO *io)
            (((devctl & (MUSB_DEVCTL_FSDEV | MUSB_DEVCTL_LSDEV)) != 0u));
 }
 
-void SunxiMusbHwHostConfigEp(
+void SunxiMusbHwHostRecoverBabble(const SUNXI_MUSB_HW_IO *io)
+{
+    if (!io) return;
+    /* Clear any stuck bus reset and flush all non-empty host endpoints */
+    uint8_t pwr = io->Read8(io->Context, MUSB_REG_POWER);
+    io->Write8(io->Context, MUSB_REG_POWER, (uint8_t)(pwr & ~(unsigned)MUSB_POWER_RESET));
+
+    io->Write8(io->Context, MUSB_REG_INDEX, 0u);
+    FlushEp0Fifo(io);
+    for (uint8_t ep = 1u; ep < SUNXI_MUSB_MAX_EPS; ++ep) {
+        io->Write8(io->Context, MUSB_REG_INDEX, ep);
+        FlushTxFifo(io, MUSB_TXCSR_MODE | MUSB_TXCSR_CLRDATATOG);
+        io->Write16(io->Context, MUSB_REG_TXCSR, MUSB_TXCSR_MODE | MUSB_TXCSR_CLRDATATOG);
+        FlushRxFifo(io, MUSB_RXCSR_CLRDATATOG);
+        io->Write16(io->Context, MUSB_REG_RXCSR, MUSB_RXCSR_CLRDATATOG);
+    }
+    io->Write8(io->Context, MUSB_REG_INDEX, 0u);
+
+    /* Clear latched interrupt flags and restart OTG Host session */
+    io->Write8(io->Context, MUSB_REG_INTRUSB, 0xFFu);
+    io->Write16(io->Context, MUSB_REG_INTRTX, 0xFFFFu);
+    io->Write16(io->Context, MUSB_REG_INTRRX, 0xFFFFu);
+    io->Write8(io->Context, MUSB_REG_DEVCTL, MUSB_DEVCTL_SESSION);
+}
+
+void SunxiMusbHwHostResetEp(const SUNXI_MUSB_HW_IO *io, uint8_t localEp, bool isIn)
+{
+    if (!io || localEp >= SUNXI_MUSB_MAX_EPS) return;
+    io->Write8(io->Context, MUSB_REG_INDEX, localEp);
+    if (localEp == 0u) {
+        FlushEp0Fifo(io);
+    } else if (isIn) {
+        FlushRxFifo(io, MUSB_RXCSR_CLRDATATOG);
+        io->Write16(io->Context, MUSB_REG_RXCSR, MUSB_RXCSR_CLRDATATOG);
+    } else {
+        FlushTxFifo(io, MUSB_TXCSR_MODE | MUSB_TXCSR_CLRDATATOG);
+        io->Write16(io->Context, MUSB_REG_TXCSR, MUSB_TXCSR_MODE | MUSB_TXCSR_CLRDATATOG);
+    }
+    io->Write8(io->Context, MUSB_REG_INDEX, 0u);
+}
+
+bool SunxiMusbHwHostGetToggle(const SUNXI_MUSB_HW_IO *io, uint8_t localEp, bool isIn)
+{
+    if (!io || localEp == 0u || localEp >= SUNXI_MUSB_MAX_EPS) return false;
+    io->Write8(io->Context, MUSB_REG_INDEX, localEp);
+    bool tog;
+    if (isIn) {
+        tog = ((io->Read16(io->Context, MUSB_REG_RXCSR) & MUSB_RXCSR_H_DATATOGGLE) != 0u);
+    } else {
+        tog = ((io->Read16(io->Context, MUSB_REG_TXCSR) & MUSB_TXCSR_H_DATATOGGLE) != 0u);
+    }
+    io->Write8(io->Context, MUSB_REG_INDEX, 0u);
+    return tog;
+}
+
+void SunxiMusbHwHostSetToggle(const SUNXI_MUSB_HW_IO *io, uint8_t localEp, bool isIn, bool toggle)
+{
+    if (!io || localEp == 0u || localEp >= SUNXI_MUSB_MAX_EPS) return;
+    io->Write8(io->Context, MUSB_REG_INDEX, localEp);
+    if (isIn) {
+        uint16_t csr = io->Read16(io->Context, MUSB_REG_RXCSR);
+        csr = (uint16_t)((csr & ~(MUSB_RXCSR_H_DATATOGGLE | MUSB_RXCSR_H_WR_DATATOGGLE | MUSB_RXCSR_H_REQPKT)) |
+                         MUSB_RXCSR_H_WR_DATATOGGLE | (toggle ? MUSB_RXCSR_H_DATATOGGLE : 0u));
+        io->Write16(io->Context, MUSB_REG_RXCSR, csr);
+    } else {
+        uint16_t csr = io->Read16(io->Context, MUSB_REG_TXCSR);
+        csr = (uint16_t)((csr & ~(MUSB_TXCSR_H_DATATOGGLE | MUSB_TXCSR_H_WR_DATATOGGLE | MUSB_TXCSR_TXPKTRDY)) |
+                         MUSB_TXCSR_MODE | MUSB_TXCSR_H_WR_DATATOGGLE | (toggle ? MUSB_TXCSR_H_DATATOGGLE : 0u));
+        io->Write16(io->Context, MUSB_REG_TXCSR, csr);
+    }
+    io->Write8(io->Context, MUSB_REG_INDEX, 0u);
+}
+
+void SunxiMusbHwHostSelectEp(
+    const SUNXI_MUSB_HW_IO *io,
+    uint8_t localEp,
+    uint8_t devAddr,
+    uint8_t remoteEp,
+    bool isIn,
+    uint8_t xferType,
+    SUNXI_MUSB_SPEED speed,
+    uint16_t maxPacket,
+    uint8_t interval,
+    bool resetToggle)
+{
+    if (!io || localEp == 0u || localEp >= SUNXI_MUSB_MAX_EPS || maxPacket == 0u) return;
+
+    uint8_t typeReg = (uint8_t)(EncodeSpeedType(speed) | EncodeProtoType(xferType) | (remoteEp & 0x0Fu));
+    io->Write8(io->Context, MUSB_REG_INDEX, localEp);
+    if (isIn) {
+        io->Write8(io->Context, MUSB_REG_RXFUNCADDR, (uint8_t)(devAddr & 0x7Fu));
+        io->Write8(io->Context, MUSB_REG_RXHUBADDR, 0u);
+        io->Write8(io->Context, MUSB_REG_RXHUBPORT, 0u);
+        io->Write16(io->Context, MUSB_REG_RXMAXP, maxPacket);
+        io->Write8(io->Context, MUSB_REG_RXTYPE, typeReg);
+        io->Write8(io->Context, MUSB_REG_RXINTERVAL, interval);
+        if (resetToggle) {
+            FlushRxFifo(io, MUSB_RXCSR_CLRDATATOG);
+            io->Write16(io->Context, MUSB_REG_RXCSR, MUSB_RXCSR_CLRDATATOG);
+        }
+    } else {
+        io->Write8(io->Context, MUSB_REG_FADDR, (uint8_t)(devAddr & 0x7Fu));
+        io->Write8(io->Context, MUSB_REG_TXHUBADDR, 0u);
+        io->Write8(io->Context, MUSB_REG_TXHUBPORT, 0u);
+        io->Write16(io->Context, MUSB_REG_TXMAXP, maxPacket);
+        io->Write8(io->Context, MUSB_REG_TXTYPE, typeReg);
+        io->Write8(io->Context, MUSB_REG_TXINTERVAL, interval);
+        if (resetToggle) {
+            FlushTxFifo(io, MUSB_TXCSR_MODE | MUSB_TXCSR_CLRDATATOG);
+            io->Write16(io->Context, MUSB_REG_TXCSR, MUSB_TXCSR_MODE | MUSB_TXCSR_CLRDATATOG);
+        }
+    }
+    io->Write8(io->Context, MUSB_REG_INDEX, 0u);
+}
+
+bool SunxiMusbHwHostConfigEp(
     const SUNXI_MUSB_HW_IO *io,
     SUNXI_MUSB_FIFO_ALLOC *alloc,
     uint8_t localEp,
@@ -497,64 +768,72 @@ void SunxiMusbHwHostConfigEp(
     uint16_t maxPacket,
     uint8_t interval)
 {
-    if (!io || localEp == 0u || localEp >= SUNXI_MUSB_MAX_EPS) return;
+    if (!io || localEp == 0u || localEp >= SUNXI_MUSB_MAX_EPS || maxPacket == 0u) return false;
     uint8_t szReg = 0u;
     uint16_t addReg = 0u;
     if (alloc && !SunxiMusbFifoAlloc(alloc, maxPacket, false, &szReg, &addReg)) {
-        szReg = 6u; /* 512B fallback */
-        addReg = (uint16_t)(8u + (uint16_t)localEp * 64u);
+        if (maxPacket > 512u) return false;
+        /* Non-overlapping 512B-aligned fallback slots: TX=64+(ep-1)*128, RX=128+(ep-1)*128 */
+        szReg = 6u; /* 512B */
+        addReg = (uint16_t)(64u + ((uint16_t)(localEp - 1u) * 128u) + (isIn ? 64u : 0u));
     }
 
-    uint8_t typeReg = (uint8_t)(EncodeSpeedType(speed) | EncodeProtoType(xferType) | (remoteEp & 0x0Fu));
-    io->Write8(io->Context, MUSB_REG_INDEX, localEp);
-    if (isIn) {
-        io->Write8(io->Context, MUSB_REG_RXFUNCADDR, (uint8_t)(devAddr & 0x7Fu));
-        io->Write8(io->Context, MUSB_REG_RXHUBADDR, 0u);
-        io->Write8(io->Context, MUSB_REG_RXHUBPORT, 0u);
-        io->Write16(io->Context, MUSB_REG_RXMAXP, maxPacket);
-        io->Write8(io->Context, MUSB_REG_RXTYPE, typeReg);
-        io->Write8(io->Context, MUSB_REG_RXINTERVAL, interval);
-        if (alloc) {
+    if (alloc) {
+        io->Write8(io->Context, MUSB_REG_INDEX, localEp);
+        if (isIn) {
             io->Write8(io->Context, MUSB_REG_RXFIFOSZ, szReg);
             io->Write16(io->Context, MUSB_REG_RXFIFOADD, addReg);
-        }
-        io->Write16(io->Context, MUSB_REG_RXCSR, MUSB_RXCSR_FLUSHFIFO | MUSB_RXCSR_CLRDATATOG);
-    } else {
-        io->Write8(io->Context, MUSB_REG_FADDR, (uint8_t)(devAddr & 0x7Fu));
-        io->Write8(io->Context, MUSB_REG_TXHUBADDR, 0u);
-        io->Write8(io->Context, MUSB_REG_TXHUBPORT, 0u);
-        io->Write16(io->Context, MUSB_REG_TXMAXP, maxPacket);
-        io->Write8(io->Context, MUSB_REG_TXTYPE, typeReg);
-        io->Write8(io->Context, MUSB_REG_TXINTERVAL, interval);
-        if (alloc) {
+        } else {
             io->Write8(io->Context, MUSB_REG_TXFIFOSZ, szReg);
             io->Write16(io->Context, MUSB_REG_TXFIFOADD, addReg);
         }
-        io->Write16(io->Context, MUSB_REG_TXCSR, MUSB_TXCSR_FLUSHFIFO | MUSB_TXCSR_CLRDATATOG);
+        io->Write8(io->Context, MUSB_REG_INDEX, 0u);
     }
-    io->Write8(io->Context, MUSB_REG_INDEX, 0u);
+
+    SunxiMusbHwHostSelectEp(io, localEp, devAddr, remoteEp, isIn, xferType, speed, maxPacket, interval, true);
+    return true;
 }
 
-static SUNXI_MUSB_XFER_STATUS WaitEp0Host(const SUNXI_MUSB_HW_IO *io, uint16_t waitBit, bool waitClear, uint32_t budget)
+static void ClearHostEp0Abort(const SUNXI_MUSB_HW_IO *io)
+{
+    uint16_t csr0 = io->Read16(io->Context, MUSB_REG_TXCSR);
+    if (csr0 & (MUSB_CSR0_TXPKTRDY | MUSB_CSR0_RXPKTRDY)) {
+        io->Write16(io->Context, MUSB_REG_TXCSR, MUSB_CSR0_FLUSHFIFO);
+    } else {
+        io->Write16(io->Context, MUSB_REG_TXCSR, 0u);
+    }
+}
+
+static SUNXI_MUSB_XFER_STATUS WaitEp0Host(
+    const SUNXI_MUSB_HW_IO *io,
+    uint16_t waitBit,
+    bool waitClear,
+    bool wasHost,
+    uint32_t budget)
 {
     for (uint32_t i = 0u; i < budget; ++i) {
         uint16_t csr0 = io->Read16(io->Context, MUSB_REG_TXCSR);
         if (csr0 & MUSB_CSR0_H_RXSTALL) {
-            io->Write16(io->Context, MUSB_REG_TXCSR, (uint16_t)(csr0 & ~MUSB_CSR0_H_RXSTALL));
+            ClearHostEp0Abort(io);
             return SunxiMusbXferStall;
         }
         if (csr0 & MUSB_CSR0_H_ERROR) {
-            io->Write16(io->Context, MUSB_REG_TXCSR, (uint16_t)(csr0 & ~MUSB_CSR0_H_ERROR));
+            ClearHostEp0Abort(io);
             return SunxiMusbXferError;
         }
         if (csr0 & MUSB_CSR0_H_NAKTIMEOUT) {
-            io->Write16(io->Context, MUSB_REG_TXCSR, (uint16_t)(csr0 & ~MUSB_CSR0_H_NAKTIMEOUT));
+            ClearHostEp0Abort(io);
             return SunxiMusbXferNakTimeout;
         }
         bool ready = waitClear ? ((csr0 & waitBit) == 0u) : ((csr0 & waitBit) != 0u);
         if (ready) return SunxiMusbXferOk;
+        if (wasHost && ((io->Read8(io->Context, MUSB_REG_DEVCTL) & MUSB_DEVCTL_HM) == 0u)) {
+            ClearHostEp0Abort(io);
+            return SunxiMusbXferError;
+        }
         if (io->DelayUs) io->DelayUs(io->Context, 10u);
     }
+    ClearHostEp0Abort(io);
     return SunxiMusbXferTimeout;
 }
 
@@ -570,33 +849,44 @@ SUNXI_MUSB_XFER_STATUS SunxiMusbHwHostEp0Transfer(
     uint32_t *actualLen,
     uint32_t pollBudget)
 {
-    if (!io || !setup || maxPacket == 0u) return SunxiMusbXferInvalid;
+    if (!io || !setup || maxPacket == 0u || (dataLen > 0u && !data)) return SunxiMusbXferInvalid;
     if (actualLen) *actualLen = 0u;
     if (pollBudget == 0u) pollBudget = 1000u;
 
+    bool wasHost = ((io->Read8(io->Context, MUSB_REG_DEVCTL) & MUSB_DEVCTL_HM) != 0u);
     io->Write8(io->Context, MUSB_REG_INDEX, 0u);
     io->Write8(io->Context, MUSB_REG_FADDR, (uint8_t)(devAddr & 0x7Fu));
+    io->Write8(io->Context, MUSB_REG_TXHUBADDR, 0u);
+    io->Write8(io->Context, MUSB_REG_TXHUBPORT, 0u);
     io->Write8(io->Context, MUSB_REG_TXTYPE, EncodeSpeedType(speed));
     io->Write8(io->Context, MUSB_REG_TXINTERVAL, 0u);
 
     /* 1. SETUP stage */
     SunxiMusbHwWriteFifo(io, 0u, setup, 8u);
     io->Write16(io->Context, MUSB_REG_TXCSR, MUSB_CSR0_H_SETUPPKT | MUSB_CSR0_TXPKTRDY);
-    SUNXI_MUSB_XFER_STATUS st = WaitEp0Host(io, MUSB_CSR0_TXPKTRDY, true, pollBudget);
+    SUNXI_MUSB_XFER_STATUS st = WaitEp0Host(io, MUSB_CSR0_TXPKTRDY, true, wasHost, pollBudget);
     if (st != SunxiMusbXferOk) return st;
 
     /* 2. Optional DATA stage */
     uint32_t done = 0u;
-    if (dataLen > 0u && data) {
+    if (dataLen > 0u) {
         if (dataIn) {
             while (done < dataLen) {
                 io->Write16(io->Context, MUSB_REG_TXCSR, MUSB_CSR0_H_REQPKT);
-                st = WaitEp0Host(io, MUSB_CSR0_RXPKTRDY, false, pollBudget);
-                if (st != SunxiMusbXferOk) return st;
+                st = WaitEp0Host(io, MUSB_CSR0_RXPKTRDY, false, wasHost, pollBudget);
+                if (st != SunxiMusbXferOk) {
+                    if (actualLen) *actualLen = done;
+                    return st;
+                }
 
                 uint16_t cnt = io->Read16(io->Context, MUSB_REG_RXCOUNT) & 0x7Fu;
                 uint32_t take = (cnt < (dataLen - done)) ? cnt : (dataLen - done);
-                SunxiMusbHwReadFifo(io, 0u, data + done, take);
+                if (take > 0u) {
+                    SunxiMusbHwReadFifo(io, 0u, data + done, take);
+                }
+                if (cnt > take) {
+                    DrainFifoBytes(io, 0u, (uint32_t)(cnt - take));
+                }
                 io->Write16(io->Context, MUSB_REG_TXCSR, 0u); /* Clear RXPKTRDY */
                 done += take;
                 if (cnt < maxPacket) break; /* Short packet ends DATA stage */
@@ -606,8 +896,11 @@ SUNXI_MUSB_XFER_STATUS SunxiMusbHwHostEp0Transfer(
                 uint32_t chunk = ((dataLen - done) > maxPacket) ? maxPacket : (dataLen - done);
                 SunxiMusbHwWriteFifo(io, 0u, data + done, chunk);
                 io->Write16(io->Context, MUSB_REG_TXCSR, MUSB_CSR0_TXPKTRDY);
-                st = WaitEp0Host(io, MUSB_CSR0_TXPKTRDY, true, pollBudget);
-                if (st != SunxiMusbXferOk) return st;
+                st = WaitEp0Host(io, MUSB_CSR0_TXPKTRDY, true, wasHost, pollBudget);
+                if (st != SunxiMusbXferOk) {
+                    if (actualLen) *actualLen = done;
+                    return st;
+                }
                 done += chunk;
             }
         }
@@ -617,10 +910,10 @@ SUNXI_MUSB_XFER_STATUS SunxiMusbHwHostEp0Transfer(
     /* 3. STATUS stage (opposite direction to DATA, or IN if no DATA) */
     if (dataLen > 0u && dataIn) {
         io->Write16(io->Context, MUSB_REG_TXCSR, MUSB_CSR0_H_STATUSPKT | MUSB_CSR0_TXPKTRDY);
-        st = WaitEp0Host(io, MUSB_CSR0_TXPKTRDY, true, pollBudget);
+        st = WaitEp0Host(io, MUSB_CSR0_TXPKTRDY, true, wasHost, pollBudget);
     } else {
         io->Write16(io->Context, MUSB_REG_TXCSR, MUSB_CSR0_H_STATUSPKT | MUSB_CSR0_H_REQPKT);
-        st = WaitEp0Host(io, MUSB_CSR0_RXPKTRDY, false, pollBudget);
+        st = WaitEp0Host(io, MUSB_CSR0_RXPKTRDY, false, wasHost, pollBudget);
         if (st == SunxiMusbXferOk) {
             io->Write16(io->Context, MUSB_REG_TXCSR, 0u);
         }
@@ -638,66 +931,91 @@ SUNXI_MUSB_XFER_STATUS SunxiMusbHwHostBulkIntrTransfer(
     uint32_t *actualLen,
     uint32_t pollBudget)
 {
-    if (!io || localEp == 0u || localEp >= SUNXI_MUSB_MAX_EPS || maxPacket == 0u) return SunxiMusbXferInvalid;
+    if (!io || localEp == 0u || localEp >= SUNXI_MUSB_MAX_EPS || maxPacket == 0u || (dataLen > 0u && !data)) {
+        return SunxiMusbXferInvalid;
+    }
     if (actualLen) *actualLen = 0u;
     if (pollBudget == 0u) pollBudget = 1000u;
 
+    bool wasHost = ((io->Read8(io->Context, MUSB_REG_DEVCTL) & MUSB_DEVCTL_HM) != 0u);
     io->Write8(io->Context, MUSB_REG_INDEX, localEp);
     uint32_t done = 0u;
     SUNXI_MUSB_XFER_STATUS st = SunxiMusbXferOk;
 
     if (isIn) {
-        while (done < dataLen) {
+        do {
             io->Write16(io->Context, MUSB_REG_RXCSR, MUSB_RXCSR_H_REQPKT);
             bool gotPkt = false;
             for (uint32_t i = 0u; i < pollBudget; ++i) {
                 uint16_t csr = io->Read16(io->Context, MUSB_REG_RXCSR);
                 if (csr & MUSB_RXCSR_H_RXSTALL) {
-                    io->Write16(io->Context, MUSB_REG_RXCSR, (uint16_t)(csr & ~MUSB_RXCSR_H_RXSTALL));
+                    io->Write16(io->Context, MUSB_REG_RXCSR,
+                                (uint16_t)(csr & ~(MUSB_RXCSR_H_RXSTALL | MUSB_RXCSR_H_REQPKT)));
                     st = SunxiMusbXferStall;
                     break;
                 }
                 if (csr & MUSB_RXCSR_H_ERROR) {
-                    io->Write16(io->Context, MUSB_REG_RXCSR, (uint16_t)(csr & ~MUSB_RXCSR_H_ERROR));
+                    io->Write16(io->Context, MUSB_REG_RXCSR,
+                                (uint16_t)(csr & ~(MUSB_RXCSR_H_ERROR | MUSB_RXCSR_H_REQPKT)));
                     st = SunxiMusbXferError;
+                    break;
+                }
+                if (csr & MUSB_RXCSR_DATAERROR) {
+                    io->Write16(io->Context, MUSB_REG_RXCSR,
+                                (uint16_t)(csr & ~(MUSB_RXCSR_DATAERROR | MUSB_RXCSR_H_REQPKT)));
+                    st = SunxiMusbXferNakTimeout;
                     break;
                 }
                 if (csr & MUSB_RXCSR_RXPKTRDY) {
                     gotPkt = true;
                     break;
                 }
+                if (wasHost && ((io->Read8(io->Context, MUSB_REG_DEVCTL) & MUSB_DEVCTL_HM) == 0u)) {
+                    io->Write16(io->Context, MUSB_REG_RXCSR, (uint16_t)(csr & ~MUSB_RXCSR_H_REQPKT));
+                    st = SunxiMusbXferError;
+                    break;
+                }
                 if (io->DelayUs) io->DelayUs(io->Context, 10u);
             }
             if (st != SunxiMusbXferOk) break;
-            if (!gotPkt) { st = SunxiMusbXferTimeout; break; }
+            if (!gotPkt) {
+                uint16_t csr = io->Read16(io->Context, MUSB_REG_RXCSR);
+                io->Write16(io->Context, MUSB_REG_RXCSR, (uint16_t)(csr & ~MUSB_RXCSR_H_REQPKT));
+                st = SunxiMusbXferTimeout;
+                break;
+            }
 
             uint16_t cnt = io->Read16(io->Context, MUSB_REG_RXCOUNT) & 0x1FFFu;
             uint32_t take = (cnt < (dataLen - done)) ? cnt : (dataLen - done);
-            if (take > 0u && data) SunxiMusbHwReadFifo(io, localEp, data + done, take);
+            if (take > 0u) SunxiMusbHwReadFifo(io, localEp, data + done, take);
+            if (cnt > take) DrainFifoBytes(io, localEp, (uint32_t)(cnt - take));
             io->Write16(io->Context, MUSB_REG_RXCSR, 0u);
             done += take;
             if (cnt < maxPacket) break;
-        }
+        } while (done < dataLen);
     } else {
-        while (done < dataLen) {
+        do {
             uint32_t chunk = ((dataLen - done) > maxPacket) ? maxPacket : (dataLen - done);
-            if (chunk > 0u && data) SunxiMusbHwWriteFifo(io, localEp, data + done, chunk);
-            io->Write16(io->Context, MUSB_REG_TXCSR, MUSB_TXCSR_TXPKTRDY);
+            if (chunk > 0u) SunxiMusbHwWriteFifo(io, localEp, data + done, chunk);
+            io->Write16(io->Context, MUSB_REG_TXCSR, MUSB_TXCSR_MODE | MUSB_TXCSR_TXPKTRDY);
             bool sent = false;
             for (uint32_t i = 0u; i < pollBudget; ++i) {
                 uint16_t csr = io->Read16(io->Context, MUSB_REG_TXCSR);
                 if (csr & MUSB_TXCSR_H_RXSTALL) {
-                    io->Write16(io->Context, MUSB_REG_TXCSR, (uint16_t)(csr & ~MUSB_TXCSR_H_RXSTALL));
+                    FlushTxFifo(io, MUSB_TXCSR_MODE);
+                    io->Write16(io->Context, MUSB_REG_TXCSR, MUSB_TXCSR_MODE);
                     st = SunxiMusbXferStall;
                     break;
                 }
                 if (csr & MUSB_TXCSR_H_ERROR) {
-                    io->Write16(io->Context, MUSB_REG_TXCSR, (uint16_t)(csr & ~MUSB_TXCSR_H_ERROR));
+                    FlushTxFifo(io, MUSB_TXCSR_MODE);
+                    io->Write16(io->Context, MUSB_REG_TXCSR, MUSB_TXCSR_MODE);
                     st = SunxiMusbXferError;
                     break;
                 }
                 if (csr & MUSB_TXCSR_H_NAKTIMEOUT) {
-                    io->Write16(io->Context, MUSB_REG_TXCSR, (uint16_t)(csr & ~MUSB_TXCSR_H_NAKTIMEOUT));
+                    FlushTxFifo(io, MUSB_TXCSR_MODE);
+                    io->Write16(io->Context, MUSB_REG_TXCSR, MUSB_TXCSR_MODE);
                     st = SunxiMusbXferNakTimeout;
                     break;
                 }
@@ -705,12 +1023,23 @@ SUNXI_MUSB_XFER_STATUS SunxiMusbHwHostBulkIntrTransfer(
                     sent = true;
                     break;
                 }
+                if (wasHost && ((io->Read8(io->Context, MUSB_REG_DEVCTL) & MUSB_DEVCTL_HM) == 0u)) {
+                    FlushTxFifo(io, MUSB_TXCSR_MODE);
+                    io->Write16(io->Context, MUSB_REG_TXCSR, MUSB_TXCSR_MODE);
+                    st = SunxiMusbXferError;
+                    break;
+                }
                 if (io->DelayUs) io->DelayUs(io->Context, 10u);
             }
             if (st != SunxiMusbXferOk) break;
-            if (!sent) { st = SunxiMusbXferTimeout; break; }
+            if (!sent) {
+                FlushTxFifo(io, MUSB_TXCSR_MODE);
+                io->Write16(io->Context, MUSB_REG_TXCSR, MUSB_TXCSR_MODE);
+                st = SunxiMusbXferTimeout;
+                break;
+            }
             done += chunk;
-        }
+        } while (done < dataLen);
     }
 
     io->Write8(io->Context, MUSB_REG_INDEX, 0u);

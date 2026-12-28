@@ -88,6 +88,16 @@ typedef BOOLEAN bool;
 #define SUNXI_U2_OTG_ROUTE              0x420u
 #define   OTG_ROUTE_MUSB                0x01u   /* Route USB0 PHY to MUSB (not EHCI0) */
 
+/* TESTMODE bits */
+#define MUSB_TEST_SE0_NAK               0x01u
+#define MUSB_TEST_J                     0x02u
+#define MUSB_TEST_K                     0x04u
+#define MUSB_TEST_PACKET                0x08u
+#define MUSB_TEST_FORCE_HS              0x10u
+#define MUSB_TEST_FORCE_FS              0x20u
+#define MUSB_TEST_FIFO_ACCESS           0x40u
+#define MUSB_TEST_FORCE_HOST            0x80u
+
 /* POWER bits */
 #define MUSB_POWER_SUSPENDM             0x01u
 #define MUSB_POWER_RESUME               0x04u
@@ -146,6 +156,8 @@ typedef BOOLEAN bool;
 #define MUSB_TXCSR_CLRDATATOG           0x0040u
 #define MUSB_TXCSR_H_NAKTIMEOUT         0x0080u
 #define MUSB_TXCSR_P_INCOMPTX           0x0080u
+#define MUSB_TXCSR_H_DATATOGGLE         0x0100u
+#define MUSB_TXCSR_H_WR_DATATOGGLE      0x0200u
 #define MUSB_TXCSR_MODE                 0x2000u
 #define MUSB_TXCSR_P_ISO                0x4000u
 #define MUSB_TXCSR_P_WZC_BITS           (MUSB_TXCSR_P_INCOMPTX | MUSB_TXCSR_P_SENTSTALL | MUSB_TXCSR_P_UNDERRUN | MUSB_TXCSR_FIFONOTEMPTY)
@@ -162,6 +174,8 @@ typedef BOOLEAN bool;
 #define MUSB_RXCSR_P_SENTSTALL          0x0040u
 #define MUSB_RXCSR_H_RXSTALL            0x0040u
 #define MUSB_RXCSR_CLRDATATOG           0x0080u
+#define MUSB_RXCSR_H_DATATOGGLE         0x0200u
+#define MUSB_RXCSR_H_WR_DATATOGGLE      0x0400u
 #define MUSB_RXCSR_P_ISO                0x4000u
 #define MUSB_RXCSR_P_WZC_BITS           (MUSB_RXCSR_P_SENTSTALL | MUSB_RXCSR_P_OVERRUN | MUSB_RXCSR_RXPKTRDY)
 
@@ -197,6 +211,14 @@ typedef enum _SUNXI_MUSB_XFER_STATUS {
     SunxiMusbXferTimeout    = 4,
     SunxiMusbXferInvalid    = 5
 } SUNXI_MUSB_XFER_STATUS;
+
+typedef enum _SUNXI_MUSB_EP0_STAGE {
+    SunxiMusbEp0Idle      = 0,
+    SunxiMusbEp0DataIn    = 1,
+    SunxiMusbEp0DataOut   = 2,
+    SunxiMusbEp0StatusIn  = 3,
+    SunxiMusbEp0StatusOut = 4
+} SUNXI_MUSB_EP0_STAGE;
 
 typedef struct _SUNXI_MUSB_HW_IO {
     void *Context;
@@ -250,9 +272,19 @@ bool SunxiMusbHwDevConfigureEp(
     uint8_t xferType,
     uint16_t maxPacket);
 void SunxiMusbHwDevSetStall(const SUNXI_MUSB_HW_IO *io, uint8_t epNum, bool isIn, bool stall);
+void SunxiMusbHwDevCancelInEp(const SUNXI_MUSB_HW_IO *io, uint8_t epNum);
+uint8_t SunxiMusbHwDevEncodeTestMode(uint32_t selector);
+SUNXI_MUSB_EP0_STAGE SunxiMusbEp0NextStageFromSetup(const uint8_t setup[8]);
 bool SunxiMusbHwDevEp0ReadSetup(const SUNXI_MUSB_HW_IO *io, uint8_t setupOut[8]);
 void SunxiMusbHwDevEp0WriteIn(const SUNXI_MUSB_HW_IO *io, const uint8_t *data, uint16_t len, bool dataEnd);
 uint16_t SunxiMusbHwDevEp0ReadOut(const SUNXI_MUSB_HW_IO *io, uint8_t *data, uint16_t maxLen, bool dataEnd);
+uint16_t SunxiMusbHwDevEp0ReadOutHoldLast(
+    const SUNXI_MUSB_HW_IO *io,
+    uint8_t *data,
+    uint16_t maxLen,
+    uint32_t remainingTotal,
+    uint16_t maxPacket,
+    bool *outIsLast);
 void SunxiMusbHwDevEp0StatusStage(const SUNXI_MUSB_HW_IO *io, bool inDirection);
 bool SunxiMusbHwDevEpWriteIn(const SUNXI_MUSB_HW_IO *io, uint8_t epNum, const uint8_t *data, uint16_t len);
 uint16_t SunxiMusbHwDevEpReadOut(const SUNXI_MUSB_HW_IO *io, uint8_t epNum, uint8_t *data, uint16_t maxLen);
@@ -262,7 +294,22 @@ void SunxiMusbHwEnterHostMode(const SUNXI_MUSB_HW_IO *io, bool highSpeed);
 void SunxiMusbHwHostPortReset(const SUNXI_MUSB_HW_IO *io, bool assertReset);
 SUNXI_MUSB_SPEED SunxiMusbHwHostGetSpeed(const SUNXI_MUSB_HW_IO *io);
 bool SunxiMusbHwHostIsConnected(const SUNXI_MUSB_HW_IO *io);
-void SunxiMusbHwHostConfigEp(
+void SunxiMusbHwHostRecoverBabble(const SUNXI_MUSB_HW_IO *io);
+void SunxiMusbHwHostResetEp(const SUNXI_MUSB_HW_IO *io, uint8_t localEp, bool isIn);
+bool SunxiMusbHwHostGetToggle(const SUNXI_MUSB_HW_IO *io, uint8_t localEp, bool isIn);
+void SunxiMusbHwHostSetToggle(const SUNXI_MUSB_HW_IO *io, uint8_t localEp, bool isIn, bool toggle);
+void SunxiMusbHwHostSelectEp(
+    const SUNXI_MUSB_HW_IO *io,
+    uint8_t localEp,
+    uint8_t devAddr,
+    uint8_t remoteEp,
+    bool isIn,
+    uint8_t xferType,
+    SUNXI_MUSB_SPEED speed,
+    uint16_t maxPacket,
+    uint8_t interval,
+    bool resetToggle);
+bool SunxiMusbHwHostConfigEp(
     const SUNXI_MUSB_HW_IO *io,
     SUNXI_MUSB_FIFO_ALLOC *alloc,
     uint8_t localEp,
