@@ -11,6 +11,8 @@
 | 1.0.0.2 | A7A 实机 | 带网线启动后，Windows 显示协商速率为 1 Gbps，网络收发正常。尚未测量实际吞吐量。 |
 | 1.0.0.3 | A7A 实机 | 带网线冷启动和热重启均通过，网卡（oem93.inf）协商到 1 Gbps。板测方反馈 SSH 和 GPU 回归期间连接稳定，未观察到丢包。 |
 | 1.0.0.3 | 主机测试 | 无网线启动、插拔、10/100/1000 Mbps 全双工与半双工切换、MDIO 异常、队列恢复和暂停后重启均离线通过。实机物理插拔与百兆、千兆切换待测。 |
+| 1.0.0.5 | 主机测试 | 离线加固回归在 GCC 与 Clang（开启 ASan/UBSan）下通过：硬件混杂模式过滤（`PM\|PR`）、32 项组播列表、RX 过滤与丢弃统计准确性、并发 `GmacDpc` 的 `DpcActive` 解除屏蔽串行化、无网线 EQoS 复位与失败恢复（含断链上报）、严格 1000BASE-T 接收端状态（`0x3000`）校验、EQoS CTXT/多描述符/截断帧 RX 统计、总线失效 `0xFFFFFFFF` 与 MMIO 边界/移位检查，以及 `OID_PNP_SET_POWER`/`OID_PNP_QUERY_POWER` D0-D3 处理（含 `Pause -> D3 -> D0 -> Restart` 与直接 D3）。注：`RegisterAttributes` 未设置 `NDIS_MINIPORT_ATTRIBUTES_NO_HALT_ON_SUSPEND`，NDIS 6.20+ 休眠通常走 Halt/Initialize 路径。 |
+| 1.0.0.5 | A7A 与 CM-A7 实机 | ARM64 WDK `10.0.28000.0` 构建在双板均已通过，系统事件日志零报错且收发零丢包。Cubie A7A（`oem138.inf`，PHY `7b74:4412`）UFS 冷启动后在严格 `0x3000` 接收端状态门限下正常协商 1 Gbps，32 MB SCP 往返 SHA-256 校验通过；CM-A7（`oem14.inf`，载板 GMAC）冷启动协商 1 Gbps，连续两次 `pnputil /restart-device` 均稳定恢复 1 Gbps，32 MB SCP 往返 SHA-256 校验通过。物理网线热插拔及百兆/千兆速率切换仍待实测。 |
 
 ## 链路恢复
 
