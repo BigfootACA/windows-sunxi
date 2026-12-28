@@ -133,6 +133,14 @@ static void TestCsr(void)
     mock.Reg[IntStatus / 4] = 0x80010501u;
     assert(GmacInterruptAck(&io, 0xffffffffu) == 0x0501u);
     assert(mock.IrqAck == 0x0501u && mock.Reg[IntStatus / 4] == 0x80010000u);
+    mock.Reg[IntStatus / 4] = 0xffffffffu;
+    mock.IrqAck = 0;
+    assert(GmacInterruptAck(&io, 0xffffffffu) == 0 && mock.IrqAck == 0);
+    mock.Reg[IntStatus / 4] = 0;
+    mock.Reg[MdioCommand / 4] = 0xffffffffu;
+    const unsigned busSteps = mock.Steps;
+    assert(GmacMdioRead(&io, 3, 1, 2, &value) == GmacTimedOut && mock.Steps == busSteps);
+    mock.Reg[MdioCommand / 4] = 0;
     mock.DmaStuck = 1;
     mock.Reg[TxStatus / 4] = 6;
     const unsigned steps = mock.Steps;
@@ -321,6 +329,7 @@ static void TestMedia(void)
 
 typedef struct {
     GMAC_U32 MacConfig;
+    GMAC_U32 PacketFilter;
     GMAC_U32 MdioAddr;
     GMAC_U32 MdioData;
     GMAC_U32 DmaMode;
@@ -331,13 +340,18 @@ typedef struct {
     GMAC_U32 Status;
     GMAC_U16 Phy[32];
     unsigned Steps, Releases, Acquires, Delay, BmsrReads;
+    int BusFault;
+    GMAC_U32 FaultReg;
 } EQOS_MOCK;
 
 static GMAC_U32 EqosMockRead(void *context, GMAC_U32 offset)
 {
     EQOS_MOCK *m = context;
+    if (m->BusFault || (m->FaultReg != 0xffffffffu && m->FaultReg == offset))
+        return 0xffffffffu;
     switch (offset) {
     case 0x0000: return m->MacConfig;
+    case 0x0008: return m->PacketFilter;
     case 0x0200: return m->MdioAddr;
     case 0x0204: return m->MdioData;
     case 0x1000: return m->DmaMode;
@@ -355,6 +369,7 @@ static void EqosMockWrite(void *context, GMAC_U32 offset, GMAC_U32 value)
     EQOS_MOCK *m = context;
     switch (offset) {
     case 0x0000: m->MacConfig = value; break;
+    case 0x0008: m->PacketFilter = value; break;
     case 0x0200:
         m->MdioAddr = value;
         if (value & 1u) m->Delay = 2;
@@ -389,7 +404,7 @@ static void TestEqos(void)
 {
     GMAC_PLATFORM p = { 0x04500000, 0x04500000, 0x8000, 204, 0,
         { 0x02, 0x95, 0xb0, 0xe7, 0xe6, 0x44 }, 1, 4, 1 };
-    EQOS_MOCK m = {0};
+    EQOS_MOCK m = { .FaultReg = 0xffffffffu };
     const GMAC_CSR_IO io = { &m, EqosMockRead, EqosMockWrite, EqosMockStep };
     const GMAC_DMA_ORDER order = { &m, EqosRelease, EqosAcquire };
     const GMAC_DMA_LAYOUT txLayout = { 0x1000, 0x10000 };
@@ -402,6 +417,7 @@ static void TestEqos(void)
     GMAC_U32 bytes;
     GMAC_RESULT wire;
     GMAC_RX_FAULT fault;
+    GMAC_U16 mdioVal;
 
     assert(GmacValidPlatform(&p));
     p.PhyAddr = 32;
@@ -419,8 +435,45 @@ static void TestEqos(void)
     m.Phy[9] = 0x0200;
     m.Phy[10] = 0x3800;
     assert(GmacEqosReadLink(&io, 4, 1, &link) == GmacOk && link.Mbps == 1000 && link.FullDuplex);
+    // 1000BASE-T requires both local and remote receiver status bits (0x3000).
+    m.Phy[10] = 0x2800;
+    assert(GmacEqosReadLink(&io, 4, 1, &link) == GmacEmpty && !link.Mbps);
+    m.Phy[10] = 0x1800;
+    assert(GmacEqosReadLink(&io, 4, 1, &link) == GmacEmpty && !link.Mbps);
+    m.Phy[10] = 0x0800;
+    assert(GmacEqosReadLink(&io, 4, 1, &link) == GmacEmpty && !link.Mbps);
+    m.Phy[10] = 0xb800; // Master/slave config fault
+    assert(GmacEqosReadLink(&io, 4, 1, &link) == GmacEmpty && !link.Mbps);
+    m.Phy[9] = 0x0300;
+    m.Phy[10] = 0x3400; // 1000BASE-T half-duplex with both receivers OK
+    assert(GmacEqosReadLink(&io, 4, 1, &link) == GmacOk && link.Mbps == 1000 && !link.FullDuplex);
     m.Phy[10] = 0;
     assert(GmacEqosReadLink(&io, 4, 1, &link) == GmacOk && link.Mbps == 100 && link.FullDuplex);
+
+    // Dead MMIO bus (0xffffffff) must fail fast without spinning or claiming IRQs.
+    m.BusFault = 1;
+    const unsigned stepsBefore = m.Steps;
+    assert(GmacEqosMdioRead(&io, 4, 1, 2, &mdioVal) == GmacTimedOut && m.Steps == stepsBefore);
+    assert(GmacEqosInterruptAck(&io) == 0);
+    assert(GmacEqosStopDma(&io) == GmacFailed && m.Steps == stepsBefore);
+    m.BusFault = 0;
+
+    // 100M-FD bits (0xe003) match (0xffffffff & 0xe003): verify bus-fault detection.
+    link.Mbps = 100;
+    link.FullDuplex = 1;
+    m.FaultReg = 0x1104;
+    assert(GmacEqosProgramLink(&io, &link) == GmacFailed);
+    m.FaultReg = 0x1108;
+    assert(GmacEqosProgramLink(&io, &link) == GmacFailed);
+    m.FaultReg = 0xffffffffu;
+    assert(GmacEqosProgramLink(&io, &link) == GmacOk && (m.MacConfig & 0xe003u) == 0xe003u);
+
+    // Packet filter programming (normal PM vs promiscuous PM|PR).
+    GmacEqosProgramFilter(&io, 0);
+    assert(m.PacketFilter == 0x10u);
+    GmacEqosProgramFilter(&io, 1);
+    assert(m.PacketFilter == 0x11u);
+    GmacEqosProgramFilter(NULL, 1);
 
     // Suspended TX/RX DMA states (TPS0=6, RPS0=4) with ST=0, SR=0 must be accepted as stopped.
     m.MacConfig = 3;
@@ -437,19 +490,67 @@ static void TestEqos(void)
     assert((rx[0].Next & 0xc1000000u) == 0xc1000000u && rx[0].Status == 0x40000u);
     for (GMAC_U64 i = 1; i < GMAC_RING_SLOTS; ++i) assert(GmacTxQueue(&rings, 60, i) == GmacOk);
     assert(GmacTxQueue(&rings, 60, 500) == GmacBusy);
+    assert(GmacTxCancel(&rings, 2) == GmacOk);
     tx[0].Next = 0;
     assert(GmacTxComplete(&rings, &id, &wire) == GmacOk && id == 1 && wire == GmacOk);
+    tx[1].Next = 0x00008000u; // ES + cancelled
+    assert(GmacTxComplete(&rings, &id, &wire) == GmacCancelled && id == 2 && wire == GmacFailed);
+    tx[2].Next = 0x00008000u; // ES only
+    assert(GmacTxComplete(&rings, &id, &wire) == GmacFailed && id == 3 && wire == GmacFailed);
 
+    // EQoS RX: valid, CTXT, multi-descriptor jumbo, errored jumbo, truncated recovery, runt/oversize/VLAN.
     rx[0].Next = 0x30000040u; // FD|LD, 64 bytes (FCS already stripped)
     assert(GmacRxPeek(&rings, &ticket, &bytes, &fault) == GmacOk && bytes == 64 && ticket.Slot == 0);
     assert(GmacRxReturn(&rings, &ticket) == GmacOk);
     assert((rx[0].Next & 0xc1000000u) == 0xc1000000u);
+
+    // Context descriptor -> GmacDropped, NoFault.
+    rx[1].Next = 0x40000000u;
+    assert(GmacRxPeek(&rings, &ticket, &bytes, &fault) == GmacDropped && fault == GmacRxNoFault);
+    // 3-segment jumbo frame: FD only, middle, LD only -> counted once as DiscardedFrame.
+    rx[2].Next = 0x20000800u; // FD=1, LD=0
+    rx[3].Next = 0x00000800u; // FD=0, LD=0
+    rx[4].Next = 0x10000100u; // FD=0, LD=1
+    assert(GmacRxPeek(&rings, &ticket, &bytes, &fault) == GmacDropped && fault == GmacRxNoFault);
+    assert(GmacRxPeek(&rings, &ticket, &bytes, &fault) == GmacDropped && fault == GmacRxNoFault);
+    assert(GmacRxPeek(&rings, &ticket, &bytes, &fault) == GmacDropped && fault == GmacRxDiscardedFrame);
+    // 2-segment jumbo with ES on LD -> counted once as ErroredFrame.
+    rx[5].Next = 0x20000800u; // FD=1, LD=0
+    rx[6].Next = 0x10008100u; // FD=0, LD=1, ES=1
+    assert(GmacRxPeek(&rings, &ticket, &bytes, &fault) == GmacDropped && fault == GmacRxNoFault);
+    assert(GmacRxPeek(&rings, &ticket, &bytes, &fault) == GmacDropped && fault == GmacRxErroredFrame);
+    // Truncated frame (FD=1,LD=0) followed by fresh valid FD|LD frame must count
+    // the truncated frame as DiscardedFrame AND deliver the fresh valid frame.
+    rx[7].Next = 0x20000040u; // FD=1, LD=0 (truncated)
+    rx[8].Next = 0x300005eeu; // FD|LD, 1518 bytes (max 802.1Q VLAN frame)
+    assert(GmacRxPeek(&rings, &ticket, &bytes, &fault) == GmacDropped && fault == GmacRxNoFault);
+    assert(GmacRxPeek(&rings, &ticket, &bytes, &fault) == GmacDropped && fault == GmacRxDiscardedFrame);
+    assert(GmacRxPeek(&rings, &ticket, &bytes, &fault) == GmacOk && bytes == 1518 && ticket.Slot == 8);
+    assert(GmacRxReturn(&rings, &ticket) == GmacOk);
+    // Runt (59 bytes) and oversize (1519 bytes) single-descriptor frames -> ErroredFrame.
+    rx[9].Next = 0x3000003bu;  // 59 bytes
+    rx[10].Next = 0x300005efu; // 1519 bytes
+    assert(GmacRxPeek(&rings, &ticket, &bytes, &fault) == GmacDropped && fault == GmacRxErroredFrame);
+    assert(GmacRxPeek(&rings, &ticket, &bytes, &fault) == GmacDropped && fault == GmacRxErroredFrame);
+    // Wrap around the entire 64-slot RX ring to verify index wrapping and barriers.
+    const unsigned acqBefore = m.Acquires, relBefore = m.Releases;
+    for (unsigned s = 11; s < 11 + GMAC_RING_SLOTS; ++s) {
+        GMAC_U32 idx = s % GMAC_RING_SLOTS;
+        rx[idx].Next = 0x3000003cu; // 60 bytes
+        assert(GmacRxPeek(&rings, &ticket, &bytes, &fault) == GmacOk && bytes == 60 && ticket.Slot == idx);
+        assert(GmacRxReturn(&rings, &ticket) == GmacOk);
+    }
+    assert(m.Acquires - acqBefore == GMAC_RING_SLOTS && m.Releases - relBefore == GMAC_RING_SLOTS);
 
     m.Status = 0x0000c4c4u;
     assert(GmacEqosInterruptAck(&io) == 0x0000c0c0u && (m.Status & 0xc0c0u) == 0);
 
     GmacCloseAdmission(&rings);
     while (GmacAbortStopped(&rings, &io, &id) == GmacCancelled) {}
+    m.FaultReg = 0x1000;
+    const unsigned resetSteps = m.Steps;
+    assert(GmacEqosResetStopped(&rings, &io) == GmacFailed && m.Steps == resetSteps);
+    m.FaultReg = 0xffffffffu;
     assert(GmacEqosResetStopped(&rings, &io) == GmacOk);
 }
 

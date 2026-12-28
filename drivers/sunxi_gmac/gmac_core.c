@@ -34,6 +34,7 @@ enum {
 
 enum {
     EqosMacConfig = 0x0000,
+    EqosMacPacketFilter = 0x0008,
     EqosMacMdioAddr = 0x0200,
     EqosMacMdioData = 0x0204,
     EqosDmaMode = 0x1000,
@@ -44,6 +45,9 @@ enum {
     EqosDmaCh0Status = 0x1160,
     EqosPollLimit = 20000
 };
+
+#define EQOS_MAC_PF_PR      BIT(0)
+#define EQOS_MAC_PF_PM      BIT(4)
 
 #define EQOS_MDIO_GB        BIT(0)
 #define EQOS_MDIO_GOC_READ  (3u << 2)
@@ -138,7 +142,9 @@ GMAC_BOOL GmacValidPlatform(const GMAC_PLATFORM *platform)
 static GMAC_BOOL WaitMdio(const GMAC_CSR_IO *io)
 {
     for (GMAC_U32 i = 0; i < PollLimit; ++i) {
-        if (!(io->Read(io->Context, CsrMdioCommand) & 1u)) return 1;
+        GMAC_U32 reg = io->Read(io->Context, CsrMdioCommand);
+        if (reg == 0xffffffffu) return 0;
+        if (!(reg & 1u)) return 1;
         io->Step(io->Context);
     }
     return 0;
@@ -428,11 +434,33 @@ GMAC_RESULT GmacRxPeek(GMAC_RINGS *rings, GMAC_TICKET *ticket, GMAC_U32 *bytes,
         status = rings->Rx[rings->RxHead].Next;
         if (status & EQOS_RDES3_OWN) return GmacEmpty;
         rings->Order.Acquire(rings->Order.Context);
+        if (status & EQOS_RDES3_CTXT) {
+            RecycleRx(rings);
+            return GmacDropped;
+        }
+        if (rings->RxDiscard && (status & EQOS_RDES3_FD)) {
+            // Account for a prior truncated frame (FD without LD) before
+            // consuming the new frame starting at this descriptor.
+            *fault = rings->RxFragmentError ? GmacRxErroredFrame : GmacRxDiscardedFrame;
+            rings->RxDiscard = 0;
+            rings->RxFragmentError = 0;
+            return GmacDropped;
+        }
         size = status & EQOS_RDES3_PL_MASK;
-        if ((status & (EQOS_RDES3_ES | EQOS_RDES3_CTXT)) ||
+        if (rings->RxDiscard ||
             (status & (EQOS_RDES3_FD | EQOS_RDES3_LD)) != (EQOS_RDES3_FD | EQOS_RDES3_LD) ||
+            (status & EQOS_RDES3_ES) ||
             size < GMAC_FRAME_NO_FCS_MIN || size > GMAC_FRAME_NO_FCS_MAX) {
-            *fault = (status & EQOS_RDES3_ES) ? GmacRxErroredFrame : GmacRxDiscardedFrame;
+            if (status & EQOS_RDES3_ES) rings->RxFragmentError = 1;
+            rings->RxDiscard = (status & EQOS_RDES3_LD) == 0;
+            if (!rings->RxDiscard) {
+                const GMAC_BOOL sizeError =
+                    (status & (EQOS_RDES3_FD | EQOS_RDES3_LD)) == (EQOS_RDES3_FD | EQOS_RDES3_LD) &&
+                    (size < GMAC_FRAME_NO_FCS_MIN || size > GMAC_FRAME_NO_FCS_MAX);
+                *fault = rings->RxFragmentError || sizeError ?
+                    GmacRxErroredFrame : GmacRxDiscardedFrame;
+                rings->RxFragmentError = 0;
+            }
             RecycleRx(rings);
             return GmacDropped;
         }
@@ -510,9 +538,11 @@ GMAC_BOOL GmacRxReady(const GMAC_RINGS *rings)
 
 GMAC_U32 GmacInterruptAck(const GMAC_CSR_IO *io, GMAC_U32 enabled)
 {
-    GMAC_U32 pending;
+    GMAC_U32 raw, pending;
     if (!io || !io->Read || !io->Write) return 0;
-    pending = io->Read(io->Context, CsrInterrupt) & enabled & CsrLocalIrq;
+    raw = io->Read(io->Context, CsrInterrupt);
+    if (raw == 0xffffffffu) return 0;
+    pending = raw & enabled & CsrLocalIrq;
     if (pending) io->Write(io->Context, CsrInterrupt, pending);
     return pending;
 }
@@ -549,7 +579,9 @@ GMAC_RESULT GmacResetStopped(const GMAC_RINGS *rings, const GMAC_CSR_IO *io)
 static GMAC_BOOL EqosWaitMdio(const GMAC_CSR_IO *io)
 {
     for (GMAC_U32 i = 0; i < 1000u; ++i) {
-        if (!(io->Read(io->Context, EqosMacMdioAddr) & EQOS_MDIO_GB)) return 1;
+        GMAC_U32 reg = io->Read(io->Context, EqosMacMdioAddr);
+        if (reg == 0xffffffffu) return 0;
+        if (!(reg & EQOS_MDIO_GB)) return 1;
         io->Step(io->Context);
     }
     return 0;
@@ -612,6 +644,8 @@ GMAC_RESULT GmacEqosReadLink(const GMAC_CSR_IO *io, GMAC_U32 csrRange, GMAC_U32 
     if ((bmsr & 0x0034u) != 0x0024u) return GmacEmpty;
     common = (GMAC_U16)(gtcr & (gtsr >> 2));
     if (common & 0x0300u) {
+        // 1000BASE-T requires both local and remote receiver status bits.
+        if ((gtsr & 0x3000u) != 0x3000u) return GmacEmpty;
         link->Mbps = 1000;
         link->FullDuplex = (common & 0x0200u) != 0;
     } else {
@@ -654,49 +688,81 @@ GMAC_RESULT GmacEqosProgramLink(const GMAC_CSR_IO *io, const GMAC_LINK *link)
     if (!link->Mbps) return GmacOk;
 
     // Restore ST/SR without disturbing burst size, RX buffer length or OSF.
-    io->Write(io->Context, EqosDmaCh0TxCtrl, io->Read(io->Context, EqosDmaCh0TxCtrl) | BIT(0));
-    io->Write(io->Context, EqosDmaCh0RxCtrl, io->Read(io->Context, EqosDmaCh0RxCtrl) | BIT(0));
-    if (!(io->Read(io->Context, EqosDmaCh0TxCtrl) & BIT(0)) ||
-        !(io->Read(io->Context, EqosDmaCh0RxCtrl) & BIT(0))) return GmacFailed;
+    {
+        GMAC_U32 txCtrl = io->Read(io->Context, EqosDmaCh0TxCtrl);
+        GMAC_U32 rxCtrl = io->Read(io->Context, EqosDmaCh0RxCtrl);
+        if (txCtrl == 0xffffffffu || rxCtrl == 0xffffffffu) return GmacFailed;
+        io->Write(io->Context, EqosDmaCh0TxCtrl, txCtrl | BIT(0));
+        io->Write(io->Context, EqosDmaCh0RxCtrl, rxCtrl | BIT(0));
+        txCtrl = io->Read(io->Context, EqosDmaCh0TxCtrl);
+        rxCtrl = io->Read(io->Context, EqosDmaCh0RxCtrl);
+        if (txCtrl == 0xffffffffu || rxCtrl == 0xffffffffu ||
+            !(txCtrl & BIT(0)) || !(rxCtrl & BIT(0)))
+            return GmacFailed;
+    }
     io->Write(io->Context, EqosMacConfig, conf | enable);
-    return (io->Read(io->Context, EqosMacConfig) & (mode | enable)) == (bits | enable)
+    conf = io->Read(io->Context, EqosMacConfig);
+    return conf != 0xffffffffu && (conf & (mode | enable)) == (bits | enable)
         ? GmacOk : GmacFailed;
+}
+
+void GmacEqosProgramFilter(const GMAC_CSR_IO *io, GMAC_BOOL promiscuous)
+{
+    if (!io || !io->Write) return;
+    io->Write(io->Context, EqosMacPacketFilter,
+        promiscuous ? (EQOS_MAC_PF_PM | EQOS_MAC_PF_PR) : EQOS_MAC_PF_PM);
 }
 
 GMAC_U32 GmacEqosInterruptAck(const GMAC_CSR_IO *io)
 {
-    GMAC_U32 pending;
+    GMAC_U32 raw, pending;
     if (!io || !io->Read || !io->Write) return 0;
-    pending = io->Read(io->Context, EqosDmaCh0Status) & EQOS_IRQ_STATUS_MASK;
+    raw = io->Read(io->Context, EqosDmaCh0Status);
+    if (raw == 0xffffffffu) return 0;
+    pending = raw & EQOS_IRQ_STATUS_MASK;
     if (pending) io->Write(io->Context, EqosDmaCh0Status, pending);
     return pending;
 }
 
 GMAC_RESULT GmacEqosStopDma(const GMAC_CSR_IO *io)
 {
+    GMAC_U32 macConf, txCtrl, rxCtrl;
     if (!io || !io->Read || !io->Write || !io->Step) return GmacInvalid;
+    macConf = io->Read(io->Context, EqosMacConfig);
+    txCtrl = io->Read(io->Context, EqosDmaCh0TxCtrl);
+    rxCtrl = io->Read(io->Context, EqosDmaCh0RxCtrl);
+    if (macConf == 0xffffffffu || txCtrl == 0xffffffffu || rxCtrl == 0xffffffffu)
+        return GmacFailed;
     io->Write(io->Context, EqosDmaCh0IrqEnable, 0);
-    io->Write(io->Context, EqosMacConfig, io->Read(io->Context, EqosMacConfig) & ~BIT(0));
-    io->Write(io->Context, EqosDmaCh0TxCtrl, io->Read(io->Context, EqosDmaCh0TxCtrl) & ~BIT(0));
-    io->Write(io->Context, EqosDmaCh0RxCtrl, io->Read(io->Context, EqosDmaCh0RxCtrl) & ~BIT(0));
+    io->Write(io->Context, EqosMacConfig, macConf & ~BIT(0));
+    io->Write(io->Context, EqosDmaCh0TxCtrl, txCtrl & ~BIT(0));
+    io->Write(io->Context, EqosDmaCh0RxCtrl, rxCtrl & ~BIT(0));
     for (GMAC_U32 i = 0; i < 5000u; ++i) {
         if (EqosDmaStopped(io)) break;
+        if (io->Read(io->Context, EqosDmaDebugStatus0) == 0xffffffffu) return GmacFailed;
         io->Step(io->Context);
     }
-    io->Write(io->Context, EqosMacConfig, io->Read(io->Context, EqosMacConfig) & ~(BIT(1) | BIT(0)));
+    macConf = io->Read(io->Context, EqosMacConfig);
+    if (macConf == 0xffffffffu) return GmacFailed;
+    io->Write(io->Context, EqosMacConfig, macConf & ~(BIT(1) | BIT(0)));
     io->Write(io->Context, EqosDmaCh0Status, 0xffffffffu);
     return EqosDmaStopped(io) ? GmacOk : GmacTimedOut;
 }
 
 GMAC_RESULT GmacEqosResetStopped(const GMAC_RINGS *rings, const GMAC_CSR_IO *io)
 {
+    GMAC_U32 mode;
     if (!rings || !io || !io->Read || !io->Write || !io->Step) return GmacInvalid;
     if (rings->Accepting || rings->RxBorrowed || rings->TxUsed ||
         io->Read(io->Context, EqosDmaCh0IrqEnable) || !EqosDmaStopped(io))
         return GmacBusy;
-    io->Write(io->Context, EqosDmaMode, io->Read(io->Context, EqosDmaMode) | BIT(0));
+    mode = io->Read(io->Context, EqosDmaMode);
+    if (mode == 0xffffffffu) return GmacFailed;
+    io->Write(io->Context, EqosDmaMode, mode | BIT(0));
     for (GMAC_U32 i = 0; i < EqosPollLimit; ++i) {
-        if (!(io->Read(io->Context, EqosDmaMode) & BIT(0))) return GmacOk;
+        mode = io->Read(io->Context, EqosDmaMode);
+        if (mode == 0xffffffffu) return GmacFailed;
+        if (!(mode & BIT(0))) return GmacOk;
         io->Step(io->Context);
     }
     return GmacTimedOut;

@@ -165,6 +165,7 @@ GMAC_RESULT GmacEqosMdioRead(const GMAC_CSR_IO *io, GMAC_U32 csrRange, GMAC_U32 
 GMAC_RESULT GmacEqosReadLink(const GMAC_CSR_IO *io, GMAC_U32 csrRange, GMAC_U32 phy,
     GMAC_LINK *link);
 GMAC_RESULT GmacEqosProgramLink(const GMAC_CSR_IO *io, const GMAC_LINK *link);
+void GmacEqosProgramFilter(const GMAC_CSR_IO *io, GMAC_BOOL promiscuous);
 GMAC_U32 GmacEqosInterruptAck(const GMAC_CSR_IO *io);
 GMAC_RESULT GmacEqosStopDma(const GMAC_CSR_IO *io);
 GMAC_RESULT GmacEqosResetStopped(const GMAC_RINGS *rings, const GMAC_CSR_IO *io);
