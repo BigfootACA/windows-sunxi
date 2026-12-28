@@ -96,13 +96,30 @@ static void TestIsp600LoadBuf(void)
     }
     CHECK(nonZeroLut == 0);
 
+    /* On ISP602 a start at 0x5000 crushes the first four RAW codes. */
+    cfg.ExpandBlcEn = true;
+    cfg.ModuleBypass1 |= ISP600_MOD1_GAMMA_EN;
+    CHECK(SunxiIspBuildLoadBuf(loadBuf, sizeof(loadBuf), &cfg));
+    CHECK(ISP600_LOAD_GAMMA_OFFSET == 0x4ff0u);
+    const uint32_t *gamma = loadBuf + ISP600_LOAD_GAMMA_OFFSET / 4u;
+    CHECK(gamma[-1] == 0u && gamma[0] == 0u && gamma[1] > 0u && gamma[1028] == 0u);
+    CHECK(gamma[959] == 0x3fffffffu && gamma[1027] == 0x3fffffffu);
+    for (uint32_t i = 1u; i < 1028u; ++i) {
+        const uint32_t v = gamma[i] & 1023u;
+        CHECK(gamma[i] == (v | (v << 10u) | (v << 20u)));
+        CHECK(gamma[i] >= gamma[i - 1u]);
+    }
+    CHECK((loadBuf[0x134u / 4u] & ISP600_MOD1_GAMMA_EN) != 0u);
+    cfg.ModuleBypass1 |= ISP600_MOD1_DRC_EN;
+    CHECK(!SunxiIspBuildLoadBuf(loadBuf, sizeof(loadBuf), &cfg));
+
     /* Verify 4K geometry + RGGB + WB gain update. */
     SunxiIspDefaultCfg(&cfg, 3840u, 2160u);
     cfg.BayerFmt = SunxiIspFmtRggb;
     CHECK(SunxiIspBuildLoadBuf(loadBuf, sizeof(loadBuf), &cfg));
     CHECK((loadBuf[0x100u / 4u] & 0x7u) == 5u);
     CHECK(loadBuf[0x120u / 4u] == ((2160u << 16) | 3840u));
-    CHECK(SunxiIspSetWbGainsInferred(loadBuf, sizeof(loadBuf), 360u, 256u, 256u, 410u));
+    CHECK(SunxiIspSetWbGains(loadBuf, sizeof(loadBuf), 360u, 256u, 256u, 410u));
     CHECK(loadBuf[0x3A0u / 4u] == ((256u << 16) | 360u));
     CHECK(loadBuf[0x3A4u / 4u] == ((410u << 16) | 256u));
 
@@ -123,6 +140,33 @@ static void TestIsp600LoadBuf(void)
     CHECK(!SunxiIspBuildSaveLoadBuf(saveLoadBuf, sizeof(saveLoadBuf), (SUNXI_ISP_BAYER_FMT)3u));
 }
 
+static void TestWhiteBalanceLoad(void)
+{
+    static uint32_t workspace[VIN_ISP600_WORKSPACE_BYTES / 4u];
+    SUNXI_ISP_WB_STATE state = {0};
+    uint32_t *p0 = workspace + (VIN_ISP600_LOAD0_OFFSET + ISP600_LOAD_WB_GAIN0) / 4u;
+    uint32_t *p1 = workspace + (VIN_ISP600_LOAD1_OFFSET + ISP600_LOAD_WB_GAIN0) / 4u;
+    memset(workspace, 0xaa, sizeof(workspace));
+    CHECK(!SunxiIspStageWb(&state, workspace, sizeof(workspace) - 1u, 360u, 256u, 410u));
+    CHECK(!state.Pending && !state.LoadIndex);
+    CHECK(SunxiIspStageWb(&state, workspace, sizeof(workspace), 360u, 256u, 410u) == p1);
+    CHECK(state.Pending && !state.LoadIndex);
+    CHECK(p1[0] == 0x01000168u && p1[1] == 0x019a0100u);
+    CHECK(p0[0] == 0xaaaaaaaau && p0[1] == 0xaaaaaaaau);
+    CHECK(!SunxiIspStageWb(&state, workspace, sizeof(workspace), 360u, 256u, 410u));
+    CHECK(SunxiIspStageWb(&state, workspace, sizeof(workspace), 240u, 256u, 640u) == p1);
+    CHECK(p1[0] == 0x010000f0u && p1[1] == 0x02800100u);
+    CHECK(SunxiIspAdvanceLoad(&state) == 1u && !state.Pending && state.SettleLoads == 2u);
+    CHECK(SunxiIspAdvanceLoad(&state) == 1u && state.SettleLoads == 1u);
+    CHECK(SunxiIspAdvanceLoad(&state) == 1u && state.SettleLoads == 0u);
+    CHECK(SunxiIspStageWb(&state, workspace, sizeof(workspace), 420u, 256u, 330u) == p0);
+    CHECK(p1[0] == 0x010000f0u && p1[1] == 0x02800100u);
+    CHECK(SunxiIspAdvanceLoad(&state) == 0u && state.SettleLoads == 2u);
+    CHECK(p0[0] == 0x010001a4u && p0[1] == 0x014a0100u);
+    CHECK(p0[-1] == 0xaaaaaaaau && p0[2] == 0xaaaaaaaau);
+    CHECK(p1[-1] == 0xaaaaaaaau && p1[2] == 0xaaaaaaaau);
+}
+
 static void TestIsp600Mmio(void)
 {
     MOCK_DEV m;
@@ -131,15 +175,28 @@ static void TestIsp600Mmio(void)
     SUNXI_VIN_HW_IO io = { &m, MockRd, MockWr };
 
     m.regs[ISP600_VER_CFG_REG / 4u] = (0x600u << 12) | 0x002u;
-    m.regs[ISP600_MAX_WIDTH_REG / 4u] = (4224u << 16) | 4224u;
+    m.regs[ISP600_MAX_WIDTH_REG / 4u] = 0x42243328u;
     m.regs[ISP600_MODULE_FET_REG / 4u] = 0x00000115u;
 
     SUNXI_ISP_VERSION ver;
     CHECK(SunxiIspReadVersion(&io, &ver));
     CHECK(ver.BigVer == 0x600u && ver.SmallVer == 2u);
-    CHECK(ver.MaxWidth == 4224u && ver.MaxHeight == 4224u && ver.Features == 0x115u);
+    CHECK(ver.MaxWidth == 3328u && ver.MaxHeight == 4224u && ver.Features == 0x115u);
+    CHECK(SunxiIspFitsOnline(&ver, 1920u, 1080u));
+    CHECK(SunxiIspFitsOnline(&ver, 3328u, 4224u));
+    CHECK(!SunxiIspFitsOnline(&ver, 3330u, 2160u));
+    CHECK(!SunxiIspFitsOnline(&ver, 3840u, 2160u));
+    CHECK(!SunxiIspFitsOnline(&ver, 1920u, 4226u));
+    CHECK(!SunxiIspFitsOnline(&ver, 1920u, 1079u));
     CHECK((R(&m, ISP600_TOP_CFG0_REG) & ISP600_TOP_VER_RD_EN) == 0u); /* cleared back to 0 */
     CHECK(m.writes == 2u && (m.log[0][1] & ISP600_TOP_VER_RD_EN) != 0u);
+
+    m.regs[ISP600_MAX_WIDTH_REG / 4u] = 0x42244224u;
+    CHECK(SunxiIspReadVersion(&io, &ver) && SunxiIspFitsOnline(&ver, 3840u, 2160u));
+    m.regs[ISP600_MAX_WIDTH_REG / 4u] = 0x42243a28u;
+    CHECK(SunxiIspReadVersion(&io, &ver) && !SunxiIspFitsOnline(&ver, 1920u, 1080u));
+    m.regs[ISP600_MAX_WIDTH_REG / 4u] = 0u;
+    CHECK(SunxiIspReadVersion(&io, &ver) && !SunxiIspFitsOnline(&ver, 1920u, 1080u));
 
     SUNXI_VIN_ISP600_ADDRS addrs;
     CHECK(SunxiVinIsp600Addresses(0x50000000ull, VIN_ISP600_WORKSPACE_BYTES, &addrs));
@@ -256,6 +313,7 @@ int main(void)
 {
     TestIsp600LoadBuf();
     TestIsp600Mmio();
+    TestWhiteBalanceLoad();
     TestVipp200();
     TestCsicIsp0RouteAndBridge();
     if (failures) {

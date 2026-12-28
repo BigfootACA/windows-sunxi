@@ -75,7 +75,7 @@ static void TestNv12Stream(void)
     CHECK(SunxiVinHwConfigure(&io, &cfg));
     CHECK(R(&m, T_CH0_EN) == 0u);                               /* CAP_EN off */
     CHECK(R(&m, T_INT_EN) == 0u);
-    CHECK(R(&m, T_DMA_TOP) == T_TOP_CFG);                       /* module off, SW strides */
+    CHECK(R(&m, T_DMA_TOP) == (T_TOP_CFG | T_BK_TOP_EN));       /* before first BUFA */
     CHECK(R(&m, T_CH0_CFG) == ((0x5u << 16) | (2u << 10) | (1u << 12)));   /* field YUV420 UV combined, either field, HFLIP */
     CHECK(R(&m, T_HSIZE) == (1280u << 16));                     /* HOR_LEN [29:16], HOR_START 0 */
     CHECK(R(&m, T_VSIZE) == (720u << 16));
@@ -97,6 +97,7 @@ static void TestNv12Stream(void)
     CHECK(R(&m, T_DMA_TOP) == (T_TOP_CFG | T_BK_TOP_EN));
     CHECK(R(&m, T_INT_EN) == (T_INT_VS_FD | T_INT_ERRORS));
     CHECK(R(&m, T_CH0_EN) == 1u);                               /* CAP_EN, register mode */
+    CHECK(!WroteTo(&m, T_DMA_TOP, NULL));                       /* no reset after BUFA */
     CHECK(m.lastOff == T_CH0_EN);                               /* capture enabled last */
 
     m.regs[T_INT_STA / 4u] = T_INT_VS_FD | 0x8u | 0x01000000u;  /* plus reserved bits 3, 24 */
@@ -169,6 +170,8 @@ static void TestNewApi(void)
     CHECK(SunxiVinEncodeFormatCfg((SUNXI_VIN_FORMAT)9, false, false, &ok) == 0u && !ok);
     CHECK(!SunxiVinHwSetBuffer(&io, 0x60000002ull, 0u) && m.writes == 0u);     /* unaligned */
     CHECK(!SunxiVinHwSetBuffer(&io, 0x60000000ull, 0x400000000ull) && m.writes == 0u);   /* >= 2^34 */
+    SUNXI_VIN_CFG cfg = { 640u, 480u, 0u, 0u, 1280u, 0u, SunxiVinFmtRaw10, false, false };
+    CHECK(SunxiVinHwConfigure(&io, &cfg));
     CHECK(SunxiVinHwSetBuffer(&io, 0x3FFFFFFFCull, 0u) && R(&m, T_F0) == 0xFFFFFFFFu && R(&m, T_F1) == 0u);
 
     SunxiVinHwStart(&io, true);

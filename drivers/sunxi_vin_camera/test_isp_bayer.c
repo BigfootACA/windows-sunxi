@@ -476,6 +476,20 @@ static void Test3aController(void)
     CHECK(ae10.ExpLines < ae0.ExpLines);     /* 10% clip -> gentle pullback */
     CHECK(ae25.ExpLines < ae10.ExpLines);    /* 25% clip -> stronger pullback */
 
+    /* At the sensor floor one line can be more than a 10% change. */
+    SunxiIsp3aInit(&ae, 2128u, 9u, 16u);
+    CHECK(SunxiIsp3aStep(&ae, &clipSt, NULL, NULL, NULL));
+    CHECK(ae.ExpLines == 8u);
+
+    /* EV is time, so switching to 60 Hz must not reuse 30 Hz line counts. */
+    SunxiIsp3aSetMode(&ae, 2128u, 15650u);
+    CHECK(SunxiIspExposureLines(-8, &ae) == 250u);
+    CHECK(SunxiIspExposureLines(-1, &ae) == 2118u);
+    SunxiIsp3aSetMode(&ae, 1278u, 13042u);
+    CHECK(SunxiIspExposureLines(-8, &ae) == 300u);
+    CHECK(SunxiIspExposureLines(-1, &ae) == 1268u);
+    CHECK(SunxiIspExposureLines(-100, &ae) == SunxiIspExposureLines(-11, &ae));
+
     /* 6e. 50 Hz and 60 Hz anti-banding quantization */
     SUNXI_ISP_3A_STATE ae50, ae60;
     SunxiIsp3aInit(&ae50, 2128u, 900u, 16u);
@@ -570,7 +584,8 @@ static void Test1080pAnd720p(void)
     SUNXI_ISP_STATS nv12St;
     memset(nv12, 126, 1280u * 720u);
     memset(nv12 + 1280u * 720u, 128, 1280u * 360u);
-    SunxiIspMeterNv12(nv12, nv12 + 1280u * 720u, 1280u, 720u, 1280u, 1280u, &nv12St);
+    SunxiIspDefaultParams(&p);
+    SunxiIspMeterNv12(nv12, nv12 + 1280u * 720u, 1280u, 720u, 1280u, 1280u, &p, &nv12St);
     CHECK(nv12St.SampledBlocks == 256u && nv12St.MeanY == 126u && nv12St.ClippedPct == 0u);
     CHECK(nv12St.AwbValidBlocks == 256u && nv12St.MeanR == nv12St.MeanG && nv12St.MeanB == nv12St.MeanG);
 
@@ -578,8 +593,83 @@ static void Test1080pAnd720p(void)
     free(raw);
 }
 
+static void TestHwMeter(void)
+{
+    uint8_t y[32 * 36], uv[16 * 36];
+    SUNXI_ISP_PARAMS p;
+    SUNXI_ISP_STATS s;
+    SUNXI_ISP_3A_STATE ae;
+    SunxiIspDefaultParams(&p);
+    SunxiIsp3aInit(&ae, 2128u, 1000u, 16u);
+    p.GainR = ae.AwbGainR;
+    p.GainB = ae.AwbGainB;
+    memset(y, 116, sizeof(y));
+    memset(uv, 128, sizeof(uv));
+    SunxiIspMeterNv12(y, uv, 32, 32, 36, 36, &p, &s);
+    CHECK(s.MeanLinearY == 180u && s.AwbValidBlocks == 256u);
+    CHECK(s.MeanR == 128u && s.MeanG == 180u && s.MeanB == 112u);
+    CHECK(!SunxiIsp3aStep(&ae, &s, &p, NULL, NULL));
+    CHECK(ae.AwbGainR == 360u && ae.AwbGainB == 411u);
+    /* Chroma of an unsettled page must not feed AWB. AE remains active. */
+    memset(uv, 145, sizeof(uv));
+    SunxiIspMeterNv12(y, uv, 32, 32, 36, 36, NULL, &s);
+    CHECK(!s.AwbValidBlocks && !s.MeanR && !s.MeanG && !s.MeanB && s.MeanY == 116u);
+    CHECK(!SunxiIsp3aStep(&ae, &s, &p, NULL, NULL));
+    CHECK(ae.AwbGainR == 360u && ae.AwbGainB == 411u);
+    memset(uv, 235, sizeof(uv));
+    SunxiIspMeterNv12(y, uv, 32, 32, 36, 36, &p, &s);
+    CHECK(!s.AwbValidBlocks && !s.MeanR);
+    memset(y, 16, sizeof(y));
+    SunxiIspMeterNv12(y, uv, 32, 32, 36, 36, &p, &s);
+    CHECK(!s.MeanLinearY && !s.AwbValidBlocks && !s.ClippedPct);
+    memset(y, 235, sizeof(y));
+    SunxiIspMeterNv12(y, uv, 32, 32, 36, 36, &p, &s);
+    CHECK(s.MeanLinearY == 1023u && s.ClippedPct == 100u && !s.AwbValidBlocks);
+}
+
+static void TestHwNv12Controls(void)
+{
+    /* Non-vector tail, odd padding, every byte code in Y and UV. */
+    enum { W = 258, H = 4, S = 265, N = W * H * 3 / 2 };
+    uint8_t src[S * H * 3 / 2], out[N + 1], scalar[N + 1];
+    SUNXI_ISP_PARAMS p;
+    SunxiIspDefaultParams(&p);
+    for (unsigned i = 0; i < sizeof(src); ++i) src[i] = (uint8_t)i;
+    memset(out, 0xa5, sizeof(out));
+    memset(scalar, 0xa5, sizeof(scalar));
+    CHECK(!SunxiIspCopyNv12(out, N, src, sizeof(src) - 1u, W, H, S, &p, true));
+    CHECK(!SunxiIspCopyNv12(out, N - 1u, src, sizeof(src), W, H, S, &p, true));
+    CHECK(!SunxiIspCopyNv12(out, N, src, sizeof(src), W, H, W - 1u, &p, false));
+    CHECK(!SunxiIspCopyNv12(out, N, src, sizeof(src), 0, 0, 0, &p, false));
+    CHECK(!SunxiIspCopyNv12(out, N, src, sizeof(src), 2u, 0xfffffffeu, 0xffffffffu, &p, true));
+    CHECK(out[0] == 0xa5u && out[N] == 0xa5u);
+    CHECK(SunxiIspCopyNv12(out, N, src, N, W, H, W, &p, true));
+    CHECK(!memcmp(out, src, N) && out[N] == 0xa5u);
+    for (int c = 0; c <= 200; ++c) {
+        p.Contrast = (uint32_t)c;
+        p.Saturation = 200u - (uint32_t)c;
+        p.Brightness = c - 100;
+        CHECK(SunxiIspCopyNv12(out, N, src, sizeof(src), W, H, S, &p, true));
+        CHECK(SunxiIspCopyNv12(scalar, N, src, sizeof(src), W, H, S, &p, false));
+        CHECK(!memcmp(out, scalar, N + 1) && out[N] == 0xa5u);
+        for (unsigned i = 0; i < N; ++i) {
+            const int luma = i < W * H;
+            const int x = src[(i / W) * S + i % W];
+            const int gain = ((luma ? c : 200 - c) * 256 + 50) / 100;
+            const int pivot = luma ? 126 : 128, maxCode = luma ? 235 : 240;
+            const int product = (x - pivot) * gain + 128;
+            int expect = pivot + product / 256 - (product < 0 && product % 256 != 0);
+            if (luma) expect += p.Brightness * 110 / 100;
+            expect = expect < 16 ? 16 : (expect > maxCode ? maxCode : expect);
+            CHECK(out[i] == (c == 100 ? x : expect));
+        }
+    }
+}
+
 int main(void)
 {
+    TestHwMeter();
+    TestHwNv12Controls();
     TestAllBayerOrdersAndCcm(0u);
     TestAllBayerOrdersAndCcm(6u);
     TestDpc();
