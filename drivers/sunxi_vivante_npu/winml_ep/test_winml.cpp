@@ -94,6 +94,8 @@ int Run(const wchar_t *runtime, const wchar_t *model, Selection mode, const wcha
         r.check(sunxi::SelectVip(api,r.environment,r.options,nullptr,target));
         expected = projected.library;
 #else
+        std::fputs("This client lacks WinRT support (SUNXI_WINML_WINRT). "
+                   "Use the client built by package/Build-WinML.ps1.\n", stderr);
         return 3;
 #endif
     } else if (inspect || only) {
@@ -113,6 +115,8 @@ int Run(const wchar_t *runtime, const wchar_t *model, Selection mode, const wcha
         r.check(report.select(api,r.environment,r.options,mode == Selection::CatalogPrefer,target));
         expected = report.library;
 #else
+        std::fputs("This client lacks catalog support (SUNXI_WINML_CATALOG). "
+                   "Use the client built by package/Build-WinML.ps1.\n", stderr);
         return 3;
 #endif
     } else {
@@ -167,7 +171,8 @@ int Run(const wchar_t *runtime, const wchar_t *model, Selection mode, const wcha
     r.check(api->CreateCpuMemoryInfo(OrtArenaAllocator, OrtMemTypeDefault, &r.memory));
     r.check(api->CreateTensorWithDataAsOrtValue(r.memory, data, sizeof(data), dims, 4,
             ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8, &r.input));
-    const auto before = info();
+    auto previous = info();
+    unsigned long long completions = 0;
     for (unsigned pass = 0; pass < 3; ++pass) {
         for (unsigned i = 0; i < 64; ++i) data[i] = uint8_t(i + 32 * pass);
         const OrtValue *in[] = {r.input};
@@ -182,18 +187,30 @@ int Run(const wchar_t *runtime, const wchar_t *model, Selection mode, const wcha
                 throw std::runtime_error("Convolution mismatch");
         api->ReleaseValue(r.output);
         r.output = nullptr;
+        // One convolution can complete in one job. Cold-start checks and
+        // optional DualPassVerify can add jobs. Require progress on every run.
+        const auto after = info();
+        if (after.AdapterLuidLow != previous.AdapterLuidLow ||
+            after.AdapterLuidHigh != previous.AdapterLuidHigh ||
+            after.FaultCount != previous.FaultCount ||
+            after.JobsCompleted <= previous.JobsCompleted ||
+            after.JobsSubmitted <= previous.JobsSubmitted ||
+            after.JobsCompleted - previous.JobsCompleted != after.JobsSubmitted - previous.JobsSubmitted) {
+            std::fprintf(stderr, "Run %u submitted %llu -> %llu, completed %llu -> %llu, faults %llu -> %llu\n",
+                         pass + 1, previous.JobsSubmitted, after.JobsSubmitted, previous.JobsCompleted,
+                         after.JobsCompleted, previous.FaultCount, after.FaultCount);
+            throw std::runtime_error("NPU adapter or counter mismatch");
+        }
+        completions += after.JobsCompleted - previous.JobsCompleted;
+        previous = after;
     }
-    const auto after = info();
-    if (before.AdapterLuidLow != after.AdapterLuidLow || before.AdapterLuidHigh != after.AdapterLuidHigh ||
-        after.JobsCompleted < before.JobsCompleted + 6 || after.JobsSubmitted < before.JobsSubmitted + 6 ||
-        after.FaultCount != before.FaultCount) throw std::runtime_error("Counter mismatch");
     std::printf("PASS %s, CPU fallback disabled, 108/108 values, %llu completions\n",
                 mode == Selection::Winrt ? "WinRT TryRegister VIP9000" :
                 mode == Selection::CatalogOnly ? "WinML catalog VIP9000" :
                 mode == Selection::CatalogPrefer ? "WinML catalog PREFER_NPU" :
                 mode == Selection::PreferNpu ? "PREFER_NPU" :
                 mode == Selection::Vip ? "VIP9000" : "already registered VIP9000",
-                after.JobsCompleted-before.JobsCompleted);
+                completions);
     return 0;
 }
 } // namespace
