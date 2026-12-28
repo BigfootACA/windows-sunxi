@@ -4,7 +4,7 @@
 static void PublishBarrier(void *ignored)
 {
     UNREFERENCED_PARAMETER(ignored);
-    KeMemoryBarrier();
+    GmacDmaBarrier();
 }
 
 static void LockMedia(GMAC_ADAPTER *a)
@@ -25,36 +25,52 @@ static void UnlockMedia(GMAC_ADAPTER *a)
 static void StartLinkPolling(GMAC_ADAPTER *a)
 {
     LARGE_INTEGER due;
+    BOOLEAN start = FALSE;
     due.QuadPart = -(LONGLONG)GMAC_LINK_POLL_MS * 10000LL;
-    if (InterlockedCompareExchange(&a->LinkTimerActive, 1, 0) == 0)
-        (void)NdisSetTimerObject(a->LinkTimer, due, GMAC_LINK_POLL_MS, a);
+    NdisAcquireSpinLock(&a->Lock);
+    if (!a->LinkTimerActive) {
+        a->LinkTimerActive = 1;
+        start = TRUE;
+    }
+    NdisReleaseSpinLock(&a->Lock);
+    if (start) (void)NdisSetTimerObject(a->LinkTimer, due, GMAC_LINK_POLL_MS, a);
 }
 
 static void StopLinkPolling(GMAC_ADAPTER *a)
 {
-    if (InterlockedExchange(&a->LinkTimerActive, 0))
-        (void)NdisCancelTimerObject(a->LinkTimer);
+    BOOLEAN active;
+    NdisAcquireSpinLock(&a->Lock);
+    active = a->LinkTimerActive != 0;
+    a->LinkTimerActive = 0;
+    NdisReleaseSpinLock(&a->Lock);
+    if (active) (void)NdisCancelTimerObject(a->LinkTimer);
 }
 
 static BOOLEAN Quiesce(GMAC_ADAPTER *a)
 {
     GMAC_NBL_CHAIN done = {0};
-    BOOLEAN safe;
+    BOOLEAN safe, wasLowPower, wasSafe;
     BOOLEAN usedFence = FALSE;
     LockMedia(a);
     StopLinkPolling(a);
     NdisAcquireSpinLock(&a->Lock);
+    wasLowPower = a->LowPower;
+    wasSafe = a->Drain.DmaSafe;
     GmacDrainBegin(&a->Drain);
     GmacCloseAdmission(&a->Rings);
     InterlockedExchange(&a->IrqRunning, 0);
     NdisReleaseSpinLock(&a->Lock);
 
     NdisMSynchronizeWithInterruptEx(a->Interrupt, 0, GmacMask, a);
-    safe = IsAccessible(a) &&
-        (a->Platform.IsEqos ? GmacEqosStopDma(&a->Backend.Csr) : GmacStopDma(&a->Backend.Csr)) == GmacOk;
-    if (!safe) {
-        usedFence = TRUE;
-        safe = a->Backend.Fence(a->Backend.Csr.Context);
+    if (wasLowPower && !IsAccessible(a)) {
+        safe = wasSafe;
+    } else {
+        safe = IsAccessible(a) &&
+            (a->Platform.IsEqos ? GmacEqosStopDma(&a->Backend.Csr) : GmacStopDma(&a->Backend.Csr)) == GmacOk;
+        if (!safe) {
+            usedFence = TRUE;
+            safe = a->Backend.Fence(a->Backend.Csr.Context);
+        }
     }
 
     NdisAcquireSpinLock(&a->Lock);
@@ -220,8 +236,15 @@ static NTSTATUS ChangeEqosLink(GMAC_ADAPTER *a, GMAC_U64 epoch, const GMAC_LINK 
         status = STATUS_IO_TIMEOUT;
     }
     NdisReleaseSpinLock(&a->Lock);
-    if (start) status = a->Backend.Start(a->Backend.Csr.Context, a->Rings.TxDescBase,
-        a->Rings.RxDescBase, a->Platform.Mac, link);
+    if (start) {
+        status = a->Backend.Start(a->Backend.Csr.Context, a->Rings.TxDescBase,
+            a->Rings.RxDescBase, a->Platform.Mac, link);
+        if (status == STATUS_SUCCESS) {
+            NdisAcquireSpinLock(&a->Lock);
+            if (IsAccessible(a)) GmacEqosProgramFilter(&a->Backend.Csr, a->Promiscuous);
+            NdisReleaseSpinLock(&a->Lock);
+        }
+    }
     return status;
 }
 
@@ -282,7 +305,7 @@ NTSTATUS GmacRefreshLink(NDIS_HANDLE context)
     }
     if (eligible && (a->Platform.IsEqos || status == STATUS_SUCCESS)) {
         if (a->Platform.IsEqos && link.Mbps) {
-            KeMemoryBarrier();
+            GmacDmaBarrier();
             a->Backend.KickRx(a->Backend.Csr.Context,
                 (a->Rings.RxHead + GMAC_RING_SLOTS - 1u) % GMAC_RING_SLOTS);
             a->Backend.KickTx(a->Backend.Csr.Context,
@@ -355,6 +378,7 @@ static NTSTATUS StartTransport(GMAC_ADAPTER *a, GMAC_U64 epoch)
     notify = RecordLink(a, &link);
     a->Drain.DmaSafe = a->Platform.IsEqos && !link.Mbps;
     if (a->Drain.DmaSafe) GmacCloseAdmission(&a->Rings);
+    else if (a->Platform.IsEqos) GmacEqosProgramFilter(&a->Backend.Csr, a->Promiscuous);
     a->Drain.Phase = GmacRunning;
     InterlockedExchange(&a->IrqRunning, a->Drain.DmaSafe ? 0 : 1);
     NdisReleaseSpinLock(&a->Lock);
@@ -394,22 +418,45 @@ static VOID ResetWorker(PVOID context, NDIS_HANDLE item)
     if (safe) {
         // Outstanding indications own ordinary pool copies. They do not
         // prevent a local reset. All TX completion upcalls must finish first.
+        GMAC_RESULT resetResult = GmacFailed;
         LockMedia(a);
-        if (IsAccessible(a) && !a->Faulted &&
-            (a->Platform.IsEqos ? GmacEqosResetStopped(&a->Rings, &a->Backend.Csr) :
-                GmacResetStopped(&a->Rings, &a->Backend.Csr)) == GmacOk) {
+        if (IsAccessible(a) && !a->Faulted) {
+            if (a->Platform.IsEqos) {
+                GMAC_LINK link = {0};
+                GMAC_RESULT sampled = GmacEqosReadLink(&a->Backend.Csr,
+                    a->Platform.CsrClockRange, a->Platform.PhyAddr, &link);
+                // When unplugged on EQoS, there is no PHY RX clock for SWR;
+                // DMA is already stopped and StartTransport will poll MDIO.
+                if (sampled == GmacEmpty) resetResult = GmacOk;
+                else resetResult = GmacEqosResetStopped(&a->Rings, &a->Backend.Csr);
+            } else {
+                resetResult = GmacResetStopped(&a->Rings, &a->Backend.Csr);
+            }
+        }
+        if (resetResult == GmacOk) {
             status = NDIS_STATUS_SUCCESS;
             NdisAcquireSpinLock(&a->Lock);
             canRestart = GmacRunAllowed(&a->Drain, a->ResetEpoch);
-            if (!canRestart) GmacSetPausedWithoutRequest(&a->Drain);
+            if (!canRestart && GmacDrainReady(&a->Drain))
+                GmacSetPausedWithoutRequest(&a->Drain);
             NdisReleaseSpinLock(&a->Lock);
         }
         UnlockMedia(a);
         if (canRestart) status = (NDIS_STATUS)StartTransport(a, a->ResetEpoch);
     }
+    if (status != NDIS_STATUS_SUCCESS) {
+        GMAC_LINK down = {0};
+        BOOLEAN notify;
+        NdisAcquireSpinLock(&a->Lock);
+        notify = RecordLink(a, &down);
+        NdisReleaseSpinLock(&a->Lock);
+        if (notify) IndicateLink(a, &down);
+    }
     NdisMResetComplete(a->Handle, status, FALSE);
     NdisAcquireSpinLock(&a->Lock);
     a->ResetQueued = FALSE;
+    if (a->Drain.Phase == GmacDraining && GmacDrainReady(&a->Drain))
+        GmacSetPausedWithoutRequest(&a->Drain);
     pauseComplete = UpdateDrain(a);
     NdisReleaseSpinLock(&a->Lock);
     if (pauseComplete) NdisMPauseComplete(a->Handle);
@@ -421,7 +468,11 @@ NDIS_STATUS GmacReset(NDIS_HANDLE context, PBOOLEAN addressingReset)
     GMAC_ADAPTER *a = context;
     *addressingReset = FALSE;
     NdisAcquireSpinLock(&a->Lock);
-    if (a->ResetQueued || a->Drain.Phase == GmacDraining) {
+    if (a->LowPower) {
+        NdisReleaseSpinLock(&a->Lock);
+        return NDIS_STATUS_NOT_RESETTABLE;
+    }
+    if (a->ResetQueued || a->Drain.Phase == GmacDraining || a->Drain.Pause != GmacPauseIdle) {
         NdisReleaseSpinLock(&a->Lock);
         return NDIS_STATUS_RESET_IN_PROGRESS;
     }
@@ -438,6 +489,7 @@ VOID GmacPnpEvent(NDIS_HANDLE context, PNET_DEVICE_PNP_EVENT event)
     GMAC_ADAPTER *a = context;
     if (event->DevicePnPEvent != NdisDevicePnPEventSurpriseRemoved) return;
     NdisAcquireSpinLock(&a->Lock);
+    a->SurpriseRemoved = TRUE;
     (void)GmacRunIntent(&a->Drain, FALSE);
     GmacCloseAdmission(&a->Rings);
     InterlockedExchange(&a->Accessible, 0);
@@ -457,9 +509,15 @@ VOID GmacShutdown(NDIS_HANDLE context, NDIS_SHUTDOWN_ACTION action)
     if (action == NdisShutdownPowerOff && KeGetCurrentIrql() == PASSIVE_LEVEL && IsAccessible(a)) {
         LockMedia(a);
         StopLinkPolling(a);
+        NdisAcquireSpinLock(&a->Lock);
+        (void)GmacRunIntent(&a->Drain, FALSE);
+        GmacCloseAdmission(&a->Rings);
+        InterlockedExchange(&a->IrqRunning, 0);
+        NdisReleaseSpinLock(&a->Lock);
         NdisMSynchronizeWithInterruptEx(a->Interrupt, 0, GmacMask, a);
         if (IsAccessible(a)) {
             (void)(a->Platform.IsEqos ? GmacEqosStopDma(&a->Backend.Csr) : GmacStopDma(&a->Backend.Csr));
+            InterlockedExchange(&a->Accessible, 0);
         }
         UnlockMedia(a);
     }
@@ -574,8 +632,10 @@ static NDIS_STATUS QueryOid(GMAC_ADAPTER *a, PNDIS_OID_REQUEST request)
     case OID_GEN_RCV_OK:
         counter = GmacMediaSum(oid == OID_GEN_XMIT_OK ? a->TxCounters.Packets : a->RxCounters.Packets);
         length = GmacCounterBytes(capacity);
-        request->DATA.QUERY_INFORMATION.BytesNeeded = sizeof(counter);
-        if (!length) return NDIS_STATUS_INVALID_LENGTH;
+        if (!length) {
+            request->DATA.QUERY_INFORMATION.BytesNeeded = sizeof(counter);
+            return NDIS_STATUS_INVALID_LENGTH;
+        }
         value = (ULONG)counter;
         data = length == sizeof(value) ? (const VOID *)&value : &counter;
         break;
@@ -585,6 +645,7 @@ static NDIS_STATUS QueryOid(GMAC_ADAPTER *a, PNDIS_OID_REQUEST request)
         length = stats.Header.Size;
         break;
     case OID_PNP_QUERY_POWER:
+        // WDK requires OID_PNP_QUERY_POWER to succeed so power transitions are not vetoed.
         return NDIS_STATUS_SUCCESS;
     default:
         return NDIS_STATUS_NOT_SUPPORTED;
@@ -593,7 +654,11 @@ static NDIS_STATUS QueryOid(GMAC_ADAPTER *a, PNDIS_OID_REQUEST request)
         request->DATA.QUERY_INFORMATION.BytesNeeded = length;
         return NDIS_STATUS_BUFFER_TOO_SHORT;
     }
-    if (length) RtlCopyMemory(request->DATA.QUERY_INFORMATION.InformationBuffer, data, length);
+    if (length) {
+        if (!request->DATA.QUERY_INFORMATION.InformationBuffer)
+            return NDIS_STATUS_INVALID_DATA;
+        RtlCopyMemory(request->DATA.QUERY_INFORMATION.InformationBuffer, data, length);
+    }
     request->DATA.QUERY_INFORMATION.BytesWritten = length;
     return NDIS_STATUS_SUCCESS;
 }
@@ -606,6 +671,7 @@ static NDIS_STATUS SetOid(GMAC_ADAPTER *a, PNDIS_OID_REQUEST request)
     ULONG value;
     request->DATA.SET_INFORMATION.BytesRead = 0;
     request->DATA.SET_INFORMATION.BytesNeeded = 0;
+    if (length && !data) return NDIS_STATUS_INVALID_DATA;
     switch (oid) {
     case OID_GEN_CURRENT_PACKET_FILTER:
     case OID_GEN_CURRENT_LOOKAHEAD:
@@ -617,6 +683,10 @@ static NDIS_STATUS SetOid(GMAC_ADAPTER *a, PNDIS_OID_REQUEST request)
         if (oid == OID_GEN_CURRENT_PACKET_FILTER) {
             if (value & ~GMAC_FILTERS) return NDIS_STATUS_NOT_SUPPORTED;
             a->Filter = value;
+            a->Promiscuous = (value & NDIS_PACKET_TYPE_PROMISCUOUS) != 0;
+            if (a->Platform.IsEqos && IsAccessible(a) && a->Drain.Phase == GmacRunning &&
+                a->Link.Mbps && !a->LinkUpdating)
+                GmacEqosProgramFilter(&a->Backend.Csr, a->Promiscuous);
         } else {
             if (value > GMAC_MTU) return NDIS_STATUS_INVALID_DATA;
             a->Lookahead = value;
@@ -637,16 +707,67 @@ static NDIS_STATUS SetOid(GMAC_ADAPTER *a, PNDIS_OID_REQUEST request)
             return NDIS_STATUS_INVALID_LENGTH;
         }
         return NDIS_STATUS_INVALID_DATA;
-    case OID_PNP_SET_POWER:
-        if (length < sizeof(NDIS_DEVICE_POWER_STATE)) {
-            request->DATA.SET_INFORMATION.BytesNeeded = sizeof(NDIS_DEVICE_POWER_STATE);
-            return NDIS_STATUS_INVALID_LENGTH;
-        }
-        break;
     default:
         return NDIS_STATUS_NOT_SUPPORTED;
     }
     request->DATA.SET_INFORMATION.BytesRead = length;
+    return NDIS_STATUS_SUCCESS;
+}
+
+static NDIS_STATUS HandleSetPower(GMAC_ADAPTER *a, PNDIS_OID_REQUEST request)
+{
+    const ULONG length = request->DATA.SET_INFORMATION.InformationBufferLength;
+    const UCHAR *data = request->DATA.SET_INFORMATION.InformationBuffer;
+    NDIS_DEVICE_POWER_STATE state;
+    BOOLEAN enteringLowPower, leavingLowPower, shouldStart = FALSE;
+    GMAC_U64 epoch = 0;
+
+    // WDK requires OID_PNP_SET_POWER to return NDIS_STATUS_SUCCESS; NDIS issues it at PASSIVE_LEVEL.
+    request->DATA.SET_INFORMATION.BytesRead = 0;
+    request->DATA.SET_INFORMATION.BytesNeeded = 0;
+    if (length < sizeof(state) || !data) {
+        TraceLoggingWrite(SunxiTrace, "GmacSetPowerInvalidBuffer",
+            TraceLoggingUInt32(length, "Length"));
+        return NDIS_STATUS_SUCCESS;
+    }
+    RtlCopyMemory(&state, data, sizeof(state));
+    request->DATA.SET_INFORMATION.BytesRead = sizeof(state);
+    if (state < NdisDeviceStateD0 || state > NdisDeviceStateD3) {
+        TraceLoggingWrite(SunxiTrace, "GmacSetPowerInvalidState",
+            TraceLoggingUInt32((ULONG)state, "PowerState"));
+        return NDIS_STATUS_SUCCESS;
+    }
+
+    NdisAcquireSpinLock(&a->Lock);
+    enteringLowPower = !a->LowPower && state != NdisDeviceStateD0;
+    leavingLowPower = a->LowPower && state == NdisDeviceStateD0;
+    NdisReleaseSpinLock(&a->Lock);
+
+    if (enteringLowPower) {
+        (void)Quiesce(a);
+        while (InterlockedCompareExchange(&a->LinkWorkQueued, 0, 0) != 0) {
+            LARGE_INTEGER delay;
+            delay.QuadPart = -100000LL;
+            KeDelayExecutionThread(KernelMode, FALSE, &delay);
+        }
+        KeWaitForSingleObject(&a->TxIdle, Executive, KernelMode, FALSE, NULL);
+        NdisAcquireSpinLock(&a->Lock);
+        a->LowPower = TRUE;
+        InterlockedExchange(&a->Accessible, 0);
+        if (!a->Drain.WantRunning && GmacDrainReady(&a->Drain))
+            GmacSetPausedWithoutRequest(&a->Drain);
+        NdisReleaseSpinLock(&a->Lock);
+    } else if (leavingLowPower) {
+        NdisAcquireSpinLock(&a->Lock);
+        a->LowPower = FALSE;
+        if (!a->SurpriseRemoved) InterlockedExchange(&a->Accessible, 1);
+        shouldStart = !a->SurpriseRemoved && !a->Faulted && !a->ResetQueued &&
+            a->Drain.WantRunning && a->Drain.Pause == GmacPauseIdle;
+        if (shouldStart) epoch = GmacRunIntent(&a->Drain, TRUE);
+        NdisReleaseSpinLock(&a->Lock);
+        if (shouldStart) (void)StartTransport(a, epoch);
+    }
+
     return NDIS_STATUS_SUCCESS;
 }
 
@@ -655,6 +776,10 @@ NDIS_STATUS GmacOid(NDIS_HANDLE context, PNDIS_OID_REQUEST request)
 {
     GMAC_ADAPTER *a = context;
     NDIS_STATUS status;
+    if (request->RequestType == NdisRequestSetInformation &&
+        request->DATA.SET_INFORMATION.Oid == OID_PNP_SET_POWER) {
+        return HandleSetPower(a, request);
+    }
     NdisAcquireSpinLock(&a->Lock);
     switch (request->RequestType) {
     case NdisRequestQueryInformation:
@@ -815,6 +940,7 @@ static VOID LinkPollWorker(PVOID context, NDIS_HANDLE item)
     UNREFERENCED_PARAMETER(item);
     if (!a) return;
     if (InterlockedCompareExchange(&a->LinkTimerActive, 0, 0) && IsAccessible(a)) (void)GmacRefreshLink(a);
+    // Must be the worker's very last access to `a` so ReleaseAdapter cannot free `a` under us.
     InterlockedExchange(&a->LinkWorkQueued, 0);
 }
 
@@ -823,25 +949,32 @@ _Use_decl_annotations_
 static VOID LinkPollTimer(PVOID system1, PVOID context, PVOID system2, PVOID system3)
 {
     GMAC_ADAPTER *a = context;
+    BOOLEAN queue = FALSE;
     UNREFERENCED_PARAMETER(system1);
     UNREFERENCED_PARAMETER(system2);
     UNREFERENCED_PARAMETER(system3);
-    if (!a || !InterlockedCompareExchange(&a->LinkTimerActive, 0, 0) ||
-        !IsAccessible(a) || !a->LinkWork) return;
-    if (InterlockedCompareExchange(&a->LinkWorkQueued, 1, 0) == 0) {
-        NdisQueueIoWorkItem(a->LinkWork, LinkPollWorker, a);
+    if (!a) return;
+    NdisAcquireSpinLock(&a->Lock);
+    if (a->LinkTimerActive && IsAccessible(a) && a->LinkWork &&
+        InterlockedCompareExchange(&a->LinkWorkQueued, 1, 0) == 0) {
+        queue = TRUE;
     }
+    NdisReleaseSpinLock(&a->Lock);
+    if (queue) NdisQueueIoWorkItem(a->LinkWork, LinkPollWorker, a);
 }
 
 static void ReleaseAdapter(GMAC_ADAPTER *a, BOOLEAN freeDma)
 {
     if (a->LinkTimer) {
         StopLinkPolling(a);
+        KeFlushQueuedDpcs();
         while (InterlockedCompareExchange(&a->LinkWorkQueued, 0, 0) != 0) {
             LARGE_INTEGER delay;
             delay.QuadPart = -100000LL;
             KeDelayExecutionThread(KernelMode, FALSE, &delay);
         }
+        NdisAcquireSpinLock(&a->Lock);
+        NdisReleaseSpinLock(&a->Lock);
         NdisFreeTimerObject(a->LinkTimer);
     }
     if (a->LinkWork) NdisFreeIoWorkItem(a->LinkWork);

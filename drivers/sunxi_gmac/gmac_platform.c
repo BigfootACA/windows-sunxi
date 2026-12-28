@@ -73,14 +73,16 @@ typedef struct {
 static GMAC_U32 EqosRead(void *context, GMAC_U32 offset)
 {
     EQOS_CONTEXT *ctx = context;
-    if (!ctx || !ctx->Base || offset + 4u > ctx->Length) return 0;
+    if (!ctx || !ctx->Base || (offset & 3u) || ctx->Length < 4u || offset > ctx->Length - 4u)
+        return 0;
     return READ_REGISTER_ULONG((volatile ULONG *)(ctx->Base + offset));
 }
 
 static void EqosWrite(void *context, GMAC_U32 offset, GMAC_U32 value)
 {
     EQOS_CONTEXT *ctx = context;
-    if (!ctx || !ctx->Base || offset + 4u > ctx->Length) return;
+    if (!ctx || !ctx->Base || (offset & 3u) || ctx->Length < 4u || offset > ctx->Length - 4u)
+        return;
     WRITE_REGISTER_ULONG((volatile ULONG *)(ctx->Base + offset), value);
 }
 
@@ -94,7 +96,7 @@ static NTSTATUS EqosStart(void *context, GMAC_U32 tx, GMAC_U32 rx,
     const GMAC_U8 mac[6], const GMAC_LINK *link)
 {
     EQOS_CONTEXT *ctx = context;
-    GMAC_U32 feature1, txFifo, rxFifo, i;
+    GMAC_U32 mode, feature1, rxShift, txShift, txFifo, rxFifo, i;
     if (!ctx || !ctx->Base) return STATUS_DEVICE_NOT_READY;
 
     if (GmacEqosStopDma(&ctx->Csr) != GmacOk) return STATUS_IO_TIMEOUT;
@@ -103,18 +105,23 @@ static NTSTATUS EqosStart(void *context, GMAC_U32 tx, GMAC_U32 rx,
         STATUS_SUCCESS : STATUS_DEVICE_HARDWARE_ERROR;
 
     // Software reset; completes on PHY RX clock (PHY was already brought up by UEFI).
-    EqosWrite(ctx, EQOS_DMA_MODE, EqosRead(ctx, EQOS_DMA_MODE) | EQOS_DMA_MODE_SWR);
+    mode = EqosRead(ctx, EQOS_DMA_MODE);
+    if (mode == 0xFFFFFFFFu) return STATUS_DEVICE_HARDWARE_ERROR;
+    EqosWrite(ctx, EQOS_DMA_MODE, mode | EQOS_DMA_MODE_SWR);
     for (i = 0; i < 20000u; ++i) {
-        if (!(EqosRead(ctx, EQOS_DMA_MODE) & EQOS_DMA_MODE_SWR)) break;
+        mode = EqosRead(ctx, EQOS_DMA_MODE);
+        if (mode == 0xFFFFFFFFu) return STATUS_DEVICE_HARDWARE_ERROR;
+        if (!(mode & EQOS_DMA_MODE_SWR)) break;
         KeStallExecutionProcessor(10);
     }
     if (EqosRead(ctx, EQOS_DMA_MODE) & EQOS_DMA_MODE_SWR) return STATUS_IO_TIMEOUT;
 
     feature1 = EqosRead(ctx, EQOS_MAC_HW_FEATURE1);
-    rxFifo = 128u << (feature1 & 0x1Fu);
-    txFifo = 128u << ((feature1 >> 6) & 0x1Fu);
-    if (txFifo < 256u) txFifo = 4096u;
-    if (rxFifo < 256u) rxFifo = 8192u;
+    if (feature1 == 0xFFFFFFFFu) return STATUS_DEVICE_HARDWARE_ERROR;
+    rxShift = feature1 & 0x1Fu;
+    txShift = (feature1 >> 6) & 0x1Fu;
+    rxFifo = (rxShift >= 1u && rxShift <= 11u) ? (128u << rxShift) : 8192u;
+    txFifo = (txShift >= 1u && txShift <= 10u) ? (128u << txShift) : 4096u;
 
     EqosWrite(ctx, EQOS_MTL_TXQ0_OPERATION_MODE,
         EQOS_MTL_TXQ_TSF | EQOS_MTL_TXQ_TXQEN | (((txFifo / 256u) - 1u) << EQOS_MTL_TXQ_TQS_SHIFT));
@@ -157,7 +164,11 @@ static NTSTATUS EqosStart(void *context, GMAC_U32 tx, GMAC_U32 rx,
     EqosWrite(ctx, EQOS_MAC_INTERRUPT_ENABLE, 0);
     EqosWrite(ctx, EQOS_MAC_CONFIGURATION, EQOS_MAC_CONF_ACS | EQOS_MAC_CONF_CST);
     // Arm RX ring slots 0..62 (tail points to slot 63).
+#if defined(_M_ARM64)
+    __dsb(_ARM64_BARRIER_SY);
+#else
     KeMemoryBarrier();
+#endif
     EqosWrite(ctx, EQOS_DMA_CH0_RXDESC_TAIL, rx + (GMAC_RING_SLOTS - 1u) * GMAC_DESC_BYTES);
     return GmacEqosProgramLink(&ctx->Csr, link) == GmacOk ? STATUS_SUCCESS : STATUS_DEVICE_HARDWARE_ERROR;
 }

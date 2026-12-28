@@ -166,7 +166,7 @@ NDIS_STATUS GmacInitialize(NDIS_HANDLE adapter, NDIS_HANDLE driver,
     status = GmacAcquireVerifiedBackend(pdo, &platform, &backend);
     if (status != NDIS_STATUS_SUCCESS) {
         TraceLoggingWrite(SunxiTrace, "GmacCandidateOffline",
-            TraceLoggingString(GMAC_A5E_COMPATIBLE, "Compatible"),
+            TraceLoggingString(platform.IsEqos ? GMAC_EQOS_COMPATIBLE : GMAC_A5E_COMPATIBLE, "Compatible"),
             TraceLoggingUInt32(platform.RawGsiv, "Gsiv"));
         return (NDIS_STATUS)status;
     }

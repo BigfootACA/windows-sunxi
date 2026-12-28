@@ -15,7 +15,7 @@
 #define GMAC_IRQS 0x0301u
 #define GMAC_FILTERS (NDIS_PACKET_TYPE_DIRECTED | NDIS_PACKET_TYPE_BROADCAST | \
     NDIS_PACKET_TYPE_ALL_MULTICAST | NDIS_PACKET_TYPE_PROMISCUOUS | NDIS_PACKET_TYPE_MULTICAST)
-#define GMAC_MULTICAST_MAX 16u
+#define GMAC_MULTICAST_MAX 32u
 #define GMAC_STAT_FLAGS(F) ( \
     F(DIRECTED_FRAMES_RCV) | F(MULTICAST_FRAMES_RCV) | F(BROADCAST_FRAMES_RCV) | \
     F(DIRECTED_FRAMES_XMIT) | F(MULTICAST_FRAMES_XMIT) | F(BROADCAST_FRAMES_XMIT) | \
@@ -88,11 +88,24 @@ typedef struct {
     BOOLEAN ResetQueued;
     BOOLEAN LinkIndicating;
     BOOLEAN LinkUpdating;
+    BOOLEAN LowPower;
+    BOOLEAN SurpriseRemoved;
+    BOOLEAN Promiscuous;
+    ULONG DpcActive;
     UCHAR LinkReadFailures;
     GMAC_U64 ResetEpoch;
     GMAC_MEDIA_COUNTERS TxCounters;
     GMAC_MEDIA_COUNTERS RxCounters;
 } GMAC_ADAPTER;
+
+static __forceinline void GmacDmaBarrier(void)
+{
+#if defined(_M_ARM64)
+    __dsb(_ARM64_BARRIER_SY);
+#else
+    KeMemoryBarrier();
+#endif
+}
 
 static __forceinline BOOLEAN IsAccessible(GMAC_ADAPTER *a)
 {

@@ -158,7 +158,7 @@ static void PumpTx(GMAC_ADAPTER *a, GMAC_NBL_CHAIN *done)
         a->TxNext = NET_BUFFER_NEXT_NB(a->TxNext);
     }
     if (queued) {
-        KeMemoryBarrier();
+        GmacDmaBarrier();
         a->Backend.KickTx(a->Backend.Csr.Context,
             (a->Rings.TxHead + a->Rings.TxUsed) % GMAC_RING_SLOTS);
     }
@@ -223,7 +223,6 @@ static void PumpRx(GMAC_ADAPTER *a, ULONG budget, GMAC_NBL_CHAIN *received)
         if (status != GmacOk) break;
         src = a->Dma->Common + GMAC_RX_DATA_OFFSET + ticket.Slot * GMAC_BUFFER_STRIDE;
         CopyFromDma(destination, src, sizeof(destination));
-        GmacCountFrame(&a->RxCounters, GmacAddressKind(destination), size);
         admit = ReceiveFilter(a, destination);
         if (admit) {
             for (ULONG i = 0; i < RTL_NUMBER_OF(a->Rx); ++i) {
@@ -238,6 +237,7 @@ static void PumpRx(GMAC_ADAPTER *a, ULONG budget, GMAC_NBL_CHAIN *received)
         if (!entry && admit) ++a->RxCounters.Discards;
         if (entry) {
             PNET_BUFFER_LIST nbl = entry->List;
+            GmacCountFrame(&a->RxCounters, GmacAddressKind(destination), size);
             NET_BUFFER_DATA_LENGTH(NET_BUFFER_LIST_FIRST_NB(nbl)) = size;
             NET_BUFFER_LIST_STATUS(nbl) = NDIS_STATUS_SUCCESS;
             entry->Loaned = TRUE;
@@ -246,7 +246,7 @@ static void PumpRx(GMAC_ADAPTER *a, ULONG budget, GMAC_NBL_CHAIN *received)
         }
     }
     if (work) {
-        KeMemoryBarrier();
+        GmacDmaBarrier();
         a->Backend.KickRx(a->Backend.Csr.Context,
             (a->Rings.RxHead + GMAC_RING_SLOTS - 1u) % GMAC_RING_SLOTS);
     }
@@ -307,12 +307,13 @@ VOID GmacDpc(NDIS_HANDLE context, PVOID dpcContext,
     PNDIS_RECEIVE_THROTTLE_PARAMETERS throttle = throttleParameters;
     GMAC_NBL_CHAIN done = {0}, received = {0};
     BOOLEAN pauseComplete;
-    BOOLEAN more = FALSE;
+    BOOLEAN more = FALSE, unmask = FALSE;
     ULONG budget = throttle ? throttle->MaxNblsToIndicate : NDIS_INDICATE_ALL_NBLS;
     UNREFERENCED_PARAMETER(dpcContext);
     UNREFERENCED_PARAMETER(reserved);
     NdisAcquireSpinLock(&a->Lock);
     ++a->Drain.Upcalls;
+    ++a->DpcActive;
     if (a->Drain.Phase == GmacRunning && IsAccessible(a) && !a->LinkUpdating && a->Rings.Accepting) {
         ReapTx(a, &done);
         if (a->Drain.WantRunning && a->Link.Mbps && !a->ResetQueued) {
@@ -336,7 +337,11 @@ VOID GmacDpc(NDIS_HANDLE context, PVOID dpcContext,
                 NDIS_DEFAULT_PORT_NUMBER, received.Count, NDIS_RECEIVE_FLAGS_DISPATCH_LEVEL);
         else GmacReturn(a, received.Head, NDIS_RETURN_FLAGS_DISPATCH_LEVEL);
     }
-    if (!more) NdisMSynchronizeWithInterruptEx(a->Interrupt, 0, GmacUnmask, a);
+    NdisAcquireSpinLock(&a->Lock);
+    if (a->DpcActive) --a->DpcActive;
+    unmask = !more && a->DpcActive == 0;
+    NdisReleaseSpinLock(&a->Lock);
+    if (unmask) NdisMSynchronizeWithInterruptEx(a->Interrupt, 0, GmacUnmask, a);
     NdisAcquireSpinLock(&a->Lock);
     --a->Drain.Upcalls;
     pauseComplete = UpdateDrain(a);
@@ -386,6 +391,9 @@ VOID GmacCancelSend(NDIS_HANDLE context, PVOID cancelId)
     GMAC_NBL_CHAIN done = {0};
     NdisAcquireSpinLock(&a->Lock);
     GmacCancelTx(a, &done, cancelId, FALSE);
+    if (!a->TxList && a->Queue.Head && a->Drain.Phase == GmacRunning && a->Drain.WantRunning &&
+        a->Link.Mbps && !a->ResetQueued && !a->LinkUpdating && IsAccessible(a))
+        PumpTx(a, &done);
     NdisReleaseSpinLock(&a->Lock);
     GmacCompleteSends(a, &done, TRUE);
 }
