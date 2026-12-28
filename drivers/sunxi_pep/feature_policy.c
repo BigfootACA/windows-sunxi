@@ -40,6 +40,7 @@ static NTSTATUS ReadRegistryMask(PDRIVER_OBJECT Driver, ULONGLONG *Mask)
         return STATUS_OBJECT_TYPE_MISMATCH;
     }
 
+    *Mask = 0;
     RtlCopyMemory(Mask, data.Value.Data, bytes);
     return STATUS_SUCCESS;
 }
@@ -82,6 +83,8 @@ static NTSTATUS ReadRegistryDword(PDRIVER_OBJECT Driver, PCWSTR Name, ULONG *Val
     } data;
     ULONG returned;
     HANDLE key;
+    if (!Driver)
+        return STATUS_INVALID_DEVICE_STATE;
     RtlInitUnicodeString(&name, Name);
     NTSTATUS status = IoOpenDriverRegistryKey(Driver, DriverRegKeyParameters, KEY_QUERY_VALUE, 0, &key);
     if (!NT_SUCCESS(status))
@@ -92,7 +95,9 @@ static NTSTATUS ReadRegistryDword(PDRIVER_OBJECT Driver, PCWSTR Name, ULONG *Val
     ZwClose(key);
     if (!NT_SUCCESS(status))
         return status;
-    if (data.Value.Type != REG_DWORD || data.Value.DataLength != sizeof(ULONG))
+    if (returned != FIELD_OFFSET(KEY_VALUE_PARTIAL_INFORMATION, Data) + sizeof(ULONG) ||
+        returned > sizeof(data.Buffer) ||
+        data.Value.Type != REG_DWORD || data.Value.DataLength != sizeof(ULONG))
         return STATUS_OBJECT_TYPE_MISMATCH;
 
     RtlCopyMemory(Value, data.Value.Data, sizeof(ULONG));

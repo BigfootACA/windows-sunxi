@@ -516,8 +516,10 @@ BOOLEAN PepNotify(ULONG notification, PVOID data)
         if (registration && matched && !CheckRegistration(matched, registration))
             matched = NULL;
     }
-    if (notification == PEP_DPM_UNREGISTER_DEVICE && !Active(((PEP_UNREGISTER_DEVICE *)data)->DeviceHandle) &&
-        PpmUnregisterDevice(data))
+    /* PPM handles are aligned pointers into Cpus[]; DPM tokens are small
+       integers, so PpmUnregisterDevice validates under CpuLock without a
+       lockless read of PepDevices->Items[].Token. */
+    if (notification == PEP_DPM_UNREGISTER_DEVICE && PpmUnregisterDevice(data))
         return TRUE;
     SUNXI_PEP_PWM2_ENROLL_V1 proof;
     const SUNXI_PEP_PWM2_ENROLL_V1 *proofSnapshot = NULL;

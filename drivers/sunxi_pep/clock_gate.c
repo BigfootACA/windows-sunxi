@@ -1,9 +1,15 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 #include "clock_gate.h"
 
+static int ValidIo(const SUNXI_GATE_IO *io)
+{
+    return io && io->Context && io->Read && io->Write && io->GateBit &&
+        !(io->GateBit & (io->GateBit - 1u)) && !(io->RequiredBits & io->GateBit);
+}
+
 static SUNXI_GATE_RESULT Change(const SUNXI_GATE_IO *io, int on)
 {
-    if (!io->Context || !io->GateBit || (io->GateBit & (io->GateBit - 1u)))
+    if (!ValidIo(io))
         return SunxiGateFault;
 
     /* This is a local CCU gate with no firmware command or delay sequence.
@@ -53,13 +59,14 @@ SUNXI_GATE_RESULT PepGateTransition(SUNXI_GATE_STATE *gate, const SUNXI_GATE_IO 
         return SunxiGateRefused;
     if (!driverNotified)
         return SunxiGateUnchanged;
-    if (!gate->D0 || !gate->Started || !gate->Enrolled || gate->Blocked || !io->Context)
+    if (!gate->D0 || !gate->Started || !gate->Enrolled || gate->Blocked ||
+        gate->Faulted || !io || !io->Context)
         return SunxiGateRefused;
     if (gate->OwnsOff)
         return SunxiGateUnchanged;
 
     /* Recheck the ON baseline. A previously clear bit is not ours to claim. */
-    if (!io->GateBit || (io->GateBit & (io->GateBit - 1u))) {
+    if (!ValidIo(io)) {
         gate->Blocked = 1;
         return SunxiGateFault;
     }
@@ -83,11 +90,11 @@ SUNXI_GATE_RESULT PepGateTransition(SUNXI_GATE_STATE *gate, const SUNXI_GATE_IO 
 
 SUNXI_GATE_RESULT PepGateDxOff(SUNXI_GATE_STATE *gate, const SUNXI_GATE_IO *io)
 {
-    if (!gate->Started || gate->Blocked || gate->Faulted || !io->Context)
+    if (!gate->Started || gate->Blocked || gate->Faulted || !io || !io->Context)
         return SunxiGateRefused;
     if (gate->OwnsOff)
         return SunxiGateUnchanged;
-    if (!io->GateBit || (io->GateBit & (io->GateBit - 1u))) {
+    if (!ValidIo(io)) {
         gate->Blocked = 1;
         return SunxiGateFault;
     }

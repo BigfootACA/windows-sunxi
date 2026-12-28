@@ -8,17 +8,20 @@
 static ULONG DmcBandwidthId(const ULONG *hz, ULONG count, ULONG active,
                             ULONGLONG bytes, ULONG ms, ULONG up, ULONG diff)
 {
-    ULONGLONG load = bytes * 100;
+    if (!hz || !count) return 0;
+    if (active >= count) active = count - 1;
+    ULONGLONG load = bytes > (~0ULL / 100) ? ~0ULL : bytes * 100;
+    ULONG low = up > diff ? up - diff : 0;
     ULONGLONG capacity = (ULONGLONG)hz[active] * 8 * ms / 1000;
     if (load > capacity * up) {
         while (active && load > capacity * up) {
             --active;
             capacity = (ULONGLONG)hz[active] * 8 * ms / 1000;
         }
-    } else if (load < capacity * (up - diff)) {
+    } else if (load < capacity * low) {
         /* Reject a downshift that would immediately cross the upper
          * threshold. The worker still drops only one step per hold. */
-        while (active + 1 < count && load < capacity * (up - diff)) {
+        while (active + 1 < count && load < capacity * low) {
             capacity = (ULONGLONG)hz[active + 1] * 8 * ms / 1000;
             if (load > capacity * up) break;
             ++active;
@@ -33,8 +36,9 @@ static ULONG DmcBandwidthId(const ULONG *hz, ULONG count, ULONG active,
 static ULONG DmcPollMs(ULONG *quiet, ULONG ms, ULONG feedback, ULONG atFloor,
                        ULONG floorHz, ULONGLONG bytes, ULONG lowPercent)
 {
+    ULONGLONG load = bytes > (~0ULL / 100) ? ~0ULL : bytes * 100;
     ULONGLONG capacity = (ULONGLONG)floorHz * 8 * ms / 1000;
-    if (!feedback || !atFloor || bytes * 100 >= capacity * lowPercent || ms > 50) {
+    if (!feedback || !atFloor || load >= capacity * lowPercent || ms > 50) {
         *quiet = 0;
         return ms;
     }

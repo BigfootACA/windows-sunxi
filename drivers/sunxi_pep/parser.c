@@ -223,6 +223,7 @@ static NTSTATUS Dev2Entry(SUNXI_ARG entry, MANAGED_DEVICE *candidate)
    the recognized entries to table (which holds no DEVS devices here). */
 NTSTATUS ParseDev2(SUNXI_DSD out, DEVICE_TABLE *table)
 {
+    const SIZE_T outHeader = FIELD_OFFSET(ACPI_EVAL_OUTPUT_BUFFER, Argument);
     const SIZE_T header = FIELD_OFFSET(ACPI_METHOD_ARGUMENT, Data);
     const UCHAR *cursor = (const UCHAR *)out->Argument;
     const UCHAR *end = (const UCHAR *)out + out->Length;
@@ -230,7 +231,7 @@ NTSTATUS ParseDev2(SUNXI_DSD out, DEVICE_TABLE *table)
     ULONGLONG number;
     ULONG count = 0;
     NTSTATUS status;
-    if (out->Count != RTL_NUMBER_OF(root) || table->Count)
+    if (out->Length < outHeader || out->Count != RTL_NUMBER_OF(root) || table->Count)
         return BAD;
 
     for (ULONG i = 0; i < RTL_NUMBER_OF(root); ++i) {

@@ -7,6 +7,10 @@ static unsigned int VeDemandLevel(unsigned int width, unsigned int height, unsig
                                   unsigned int busyUs, unsigned int intervalUs, unsigned int *quietFrames,
                                   const unsigned long *rates, unsigned int count)
 {
+    if (!rates || !count) {
+        if (quietFrames) *quietFrames = 0;
+        return 0;
+    }
     const unsigned int peak = count - 1u, middle = count / 2u;
     if ((unsigned long long)width * height > 1280u * 720u) {
         *quietFrames = 0;
