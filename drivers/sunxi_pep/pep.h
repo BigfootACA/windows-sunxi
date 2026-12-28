@@ -64,6 +64,7 @@ typedef struct {
 NTSTATUS ParseDevs(SUNXI_DSD output, DEVICE_TABLE *table);
 NTSTATUS ParseDev2(SUNXI_DSD output, DEVICE_TABLE *table);
 BOOLEAN CanonicalPath(PCUNICODE_STRING input, WCHAR *output);
+VOID PepInitialize(VOID);
 NTSTATUS StartPep(PDEVICE_OBJECT fdo, PDEVICE_OBJECT pdo, PCM_RESOURCE_LIST raw,
     PCM_RESOURCE_LIST translated, _Out_ PBOOLEAN registered);
 NTSTATUS CanQuiescePep(void);

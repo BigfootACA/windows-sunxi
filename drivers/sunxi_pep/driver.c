@@ -33,6 +33,7 @@ typedef struct {
     PDEVICE_OBJECT Pdo;
     IO_REMOVE_LOCK Lock;
     BOOLEAN Registered;
+    BOOLEAN Started;
     BOOLEAN SurpriseRemoved;
 } EXTENSION;
 static NTSTATUS Finish(PIRP irp,NTSTATUS status)
@@ -97,17 +98,23 @@ static NTSTATUS Pnp(PDEVICE_OBJECT device,PIRP irp)
         if (NT_SUCCESS(status)) {
             PCM_RESOURCE_LIST raw = stack->Parameters.StartDevice.AllocatedResources;
             PCM_RESOURCE_LIST translated = stack->Parameters.StartDevice.AllocatedResourcesTranslated;
-            if (e->Registered) {
-                status = e->SurpriseRemoved ? STATUS_DELETE_PENDING : RestartPep(raw, translated);
+            if (e->SurpriseRemoved) {
+                status = STATUS_DELETE_PENDING;
+            } else if (e->Registered) {
+                status = RestartPep(raw, translated);
+                if (NT_SUCCESS(status))
+                    e->Started = TRUE;
             } else {
                 status = StartPep(device, e->Pdo, raw, translated, &e->Registered);
+                if (NT_SUCCESS(status))
+                    e->Started = TRUE;
             }
         }
         IoReleaseRemoveLock(&e->Lock,irp);
         return Finish(irp,status);
     case IRP_MN_QUERY_STOP_DEVICE:
     case IRP_MN_QUERY_REMOVE_DEVICE:
-        if(e->Registered) {
+        if(e->Started) {
             status=CanQuiescePep();
             if(!NT_SUCCESS(status)) {
                 IoReleaseRemoveLock(&e->Lock,irp);
@@ -127,15 +134,23 @@ static NTSTATUS Pnp(PDEVICE_OBJECT device,PIRP irp)
         IoReleaseRemoveLock(&e->Lock,irp);
         return Finish(irp,status);
     case IRP_MN_STOP_DEVICE:
-        if(e->Registered)(void)QuiescePep(FALSE,TRUE);
+        if(e->Started) {
+            (void)QuiescePep(FALSE,TRUE);
+            e->Started = FALSE;
+        }
         return ForwardLocked(e,irp,FALSE);
     case IRP_MN_SURPRISE_REMOVAL:
         e->SurpriseRemoved = TRUE;
-        if(e->Registered)(void)QuiescePep(TRUE,TRUE);
+        if(e->Started) {
+            (void)QuiescePep(TRUE,TRUE);
+            e->Started = FALSE;
+        }
         return ForwardLocked(e,irp,FALSE);
     case IRP_MN_REMOVE_DEVICE:
-        if (e->Registered && !e->SurpriseRemoved)
+        if (e->Started && !e->SurpriseRemoved) {
             (void)QuiescePep(FALSE, TRUE);
+            e->Started = FALSE;
+        }
         IoReleaseRemoveLockAndWait(&e->Lock,irp);
         IoUnregisterShutdownNotification(device);
         irp->IoStatus.Status=STATUS_SUCCESS;
@@ -164,11 +179,15 @@ _Dispatch_type_(IRP_MJ_SHUTDOWN)
 static DRIVER_DISPATCH Shutdown;
 static NTSTATUS Shutdown(PDEVICE_OBJECT device,PIRP irp)
 {
-    UNREFERENCED_PARAMETER(device);
+    EXTENSION *e=device->DeviceExtension;
+    NTSTATUS status=IoAcquireRemoveLock(&e->Lock,irp);
+    if(!NT_SUCCESS(status))return Finish(irp,STATUS_SUCCESS);
     /* A leased GPU is revoked (consumer callback first) and powered down. */
     GpuDetachResources(FALSE);
+    G2dClockDetach();
     DmcDetach(FALSE);
     PpmShutdown();
+    IoReleaseRemoveLock(&e->Lock,irp);
     return Finish(irp,STATUS_SUCCESS);
 }
 static DRIVER_ADD_DEVICE Add;
@@ -195,8 +214,11 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT driver,PUNICODE_STRING path)
 {
     UNREFERENCED_PARAMETER(path);
     PepInitializeFeaturePolicy(driver);
+    PepInitialize();
     PpmSetDriver(driver);
     GpuInitialize();
+    G2dClockInitialize();
+    DmcInitialize();
     driver->MajorFunction[IRP_MJ_SYSTEM_CONTROL]=SystemControl;
     driver->MajorFunction[IRP_MJ_POWER]=Power;
     driver->MajorFunction[IRP_MJ_PNP]=Pnp;

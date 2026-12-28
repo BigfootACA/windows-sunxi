@@ -51,6 +51,11 @@ static BOOLEAN ClockIsOn(PULONG word, const GATE_PROFILE *profile)
     return clock != MAXULONG && (clock & expected) == expected;
 }
 
+VOID PepInitialize(VOID)
+{
+    KeInitializeSpinLock(&PepStateLock);
+}
+
 _Use_decl_annotations_
 NTSTATUS StartPep(PDEVICE_OBJECT fdo, PDEVICE_OBJECT pdo, PCM_RESOURCE_LIST raw,
     PCM_RESOURCE_LIST translated, PBOOLEAN registered)
@@ -67,7 +72,6 @@ NTSTATUS StartPep(PDEVICE_OBJECT fdo, PDEVICE_OBJECT pdo, PCM_RESOURCE_LIST raw,
         return STATUS_DEVICE_BUSY;
     }
 
-    KeInitializeSpinLock(&PepStateLock);
     status = SunxiEvaluateDsd(pdo, &output);
     if (!NT_SUCCESS(status)) goto Fail;
     step = 3;
@@ -186,6 +190,10 @@ Register:
 Fail:
     PepStartFailure(fdo,step,status,shape);
     PepDevices = NULL;
+    G2dClockDetach();
+    GpuDetachResources(FALSE);
+    PpmDetachResources();
+    PpmReset();
     for (ULONG i = 0; table && i < table->Count; ++i)
         if (table->Items[i].Clock) {
             MmUnmapIoSpace(table->Items[i].Clock, SUNXI_GATE_WIDTH);
@@ -244,6 +252,7 @@ NTSTATUS QuiescePep(BOOLEAN surprise, BOOLEAN detach)
     DmcDetach(surprise);
     PpmDetachResources();
     GpuDetachResources(surprise);
+    G2dClockDetach();
     PepVeClockDetach();
     PepNpuClockDetach();
     KeAcquireSpinLock(&PepStateLock, &irql);
