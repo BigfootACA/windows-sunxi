@@ -40,8 +40,10 @@ static VOID AvsAeWorkItemRoutine(
         KIRQL irql;
         KeAcquireSpinLock(&d->CtrlLock, &irql);
         if (!d->AeWorkShutdown && d->AeWorkPending) {
-            expLines = d->AePendingExp;
-            gain16 = d->AePendingGain;
+            /* Always snapshot both controls together. A delayed auto update
+             * must not overwrite a newer manual exposure or gain setting. */
+            expLines = d->Ae.ExpLines;
+            gain16 = d->Ae.Gain16;
             d->AeWorkPending = FALSE;
             haveWork = TRUE;
         } else {
@@ -52,21 +54,22 @@ static VOID AvsAeWorkItemRoutine(
 
         if (!haveWork) break;
         if (d->HaveCam && d->Cam.SetExposureGain) {
-            (VOID)d->Cam.SetExposureGain(d->Cam.Header.Context, expLines, gain16);
+            NTSTATUS status = d->Cam.SetExposureGain(d->Cam.Header.Context, expLines, gain16);
+            KeAcquireSpinLock(&d->CtrlLock, &irql);
+            d->AeRetry = !NT_SUCCESS(status);
+            KeReleaseSpinLock(&d->CtrlLock, irql);
         }
     }
 }
 
-VOID AvsQueueExposureGain(_Inout_ AVS_DEVICE_CTX *Dev, _In_ ULONG ExpLines, _In_ ULONG Gain16)
+VOID AvsQueueExposureGain(_Inout_ AVS_DEVICE_CTX *Dev)
 {
     if (!Dev || !Dev->HaveCam || !Dev->Cam.SetExposureGain || !Dev->AeWorkItem) return;
 
     BOOLEAN shouldQueue = FALSE;
     KIRQL irql;
     KeAcquireSpinLock(&Dev->CtrlLock, &irql);
-    if (!Dev->AeWorkShutdown) {
-        Dev->AePendingExp = ExpLines;
-        Dev->AePendingGain = Gain16;
+    if (!Dev->AeWorkShutdown && Dev->AeStreaming) {
         Dev->AeWorkPending = TRUE;
         if (!Dev->AeWorkRunning) {
             Dev->AeWorkRunning = TRUE;
@@ -103,6 +106,7 @@ static VOID AvsDrainAeWork(_Inout_ AVS_DEVICE_CTX *Dev, _In_ BOOLEAN AllowRearm)
 
 static NTSTATUS QueryParentCameraInterface(
     _In_ PDEVICE_OBJECT LowerDev,
+    _In_ USHORT Version,
     _Out_ SUNXI_CAMERA_KERNEL_INTERFACE *OutIface)
 {
     RtlZeroMemory(OutIface, sizeof(*OutIface));
@@ -118,8 +122,10 @@ static NTSTATUS QueryParentCameraInterface(
     PIO_STACK_LOCATION sl = IoGetNextIrpStackLocation(irp);
     sl->MinorFunction = IRP_MN_QUERY_INTERFACE;
     sl->Parameters.QueryInterface.InterfaceType = &GUID_SUNXI_CAMERA_KERNEL_INTERFACE;
-    sl->Parameters.QueryInterface.Size = sizeof(*OutIface);
-    sl->Parameters.QueryInterface.Version = SUNXI_CAMERA_KERNEL_INTERFACE_VERSION;
+    sl->Parameters.QueryInterface.Size = Version >= 4u ? (USHORT)sizeof(*OutIface)
+        : Version == 3u ? (USHORT)FIELD_OFFSET(SUNXI_CAMERA_KERNEL_INTERFACE, RegisterFrameReady)
+        : (USHORT)FIELD_OFFSET(SUNXI_CAMERA_KERNEL_INTERFACE, SetWhiteBalance);
+    sl->Parameters.QueryInterface.Version = Version;
     sl->Parameters.QueryInterface.Interface = (PINTERFACE)OutIface;
     sl->Parameters.QueryInterface.InterfaceSpecificData = NULL;
 
@@ -205,7 +211,10 @@ static VOID AvsIspWorkerThread(_In_ PVOID Context)
         w->Ok = AvsRunIspChunksSafe(&p->IspJob, &w->Stats);
         KeSetEvent(&w->DoneEvent, IO_NO_INCREMENT, FALSE);
     }
-    PsTerminateSystemThread(STATUS_SUCCESS);
+    /* Also complete the startup failure path if the creator could not
+     * obtain a thread object. IoCreateSystemThread holds the device
+     * object until this routine has returned. */
+    KeSetEvent(&w->DoneEvent, IO_NO_INCREMENT, FALSE);
 }
 
 static VOID AvsStartIspWorkers(_Inout_ AVS_PIN_CTX *p)
@@ -225,21 +234,25 @@ static VOID AvsStartIspWorkers(_Inout_ AVS_PIN_CTX *p)
         KeInitializeEvent(&w->DoneEvent, SynchronizationEvent, FALSE);
 
         HANDLE hThread = NULL;
-        NTSTATUS st = PsCreateSystemThread(
-            &hThread, THREAD_ALL_ACCESS, NULL, NULL, NULL, AvsIspWorkerThread, w);
+        NTSTATUS st = IoCreateSystemThread(
+            p->Dev->KsDevice->FunctionalDeviceObject, &hThread, SYNCHRONIZE,
+            NULL, NULL, NULL, AvsIspWorkerThread, w);
         if (!NT_SUCCESS(st)) break;
 
         PVOID obj = NULL;
-        st = ObReferenceObjectByHandle(hThread, THREAD_ALL_ACCESS, *PsThreadType, KernelMode, &obj, NULL);
-        ZwClose(hThread);
+        st = ObReferenceObjectByHandle(hThread, SYNCHRONIZE, *PsThreadType, KernelMode, &obj, NULL);
         if (NT_SUCCESS(st) && obj) {
             w->ThreadObj = (PKTHREAD)obj;
             ++p->WorkerCount;
         } else {
+            /* The unregistered worker still holds w in the pin context. */
             InterlockedExchange(&w->StopFlag, 1);
             KeSetEvent(&w->StartEvent, IO_NO_INCREMENT, FALSE);
+            KeWaitForSingleObject(&w->DoneEvent, Executive, KernelMode, FALSE, NULL);
+            ZwClose(hThread);
             break;
         }
+        ZwClose(hThread);
     }
 }
 
@@ -364,6 +377,12 @@ static BOOLEAN AvsApplyVideoFormat(
 
 /* ---- Pin-centric PASSIVE_LEVEL frame processing ---- */
 
+static VOID AvsFrameReady(_In_ PVOID NotifyContext)
+{
+    /* Queue PASSIVE_LEVEL processing. Never run the ISP in the VIN DPC. */
+    KsPinAttemptProcessing((PKSPIN)NotifyContext, TRUE);
+}
+
 static NTSTATUS AvsPinProcess(_In_ PKSPIN Pin)
 {
     AVS_PIN_CTX *p = (AVS_PIN_CTX *)Pin->Context;
@@ -395,11 +414,19 @@ static NTSTATUS AvsPinProcess(_In_ PKSPIN Pin)
 
     if (d->HaveCam && d->Caps.HasSensor && d->Cam.AcquireFrame && d->Cam.ReleaseFrame) {
         NTSTATUS st = d->Cam.AcquireFrame(
-            d->Cam.Header.Context, 200u,
+            d->Cam.Header.Context, p->NotifyOnFrame ? 0u : 200u,
             &slotIdx, &rawPtr, &rawStride, &bytesUsed, &seq, &qpc, &driverDrops);
+        if (!NT_SUCCESS(st) && p->NotifyOnFrame) {
+            /* Leave this output pending. Waiting here holds the KS queue
+             * across multiple frame periods and delays completed IRPs. */
+            KsStreamPointerUnlock(sp, FALSE);
+            ExReleaseRundownProtection(&p->ProcessRundown);
+            return STATUS_PENDING;
+        }
         if (NT_SUCCESS(st)) {
             const ULONG minStride = p->UseHwIsp ? p->OutWidth : (p->RawWidth * 2u);
-            const ULONG minBytes = p->UseHwIsp ? p->FrameBytes : (rawStride * p->RawHeight);
+            const ULONGLONG rows = p->UseHwIsp ? (p->OutHeight + p->OutHeight / 2u) : p->RawHeight;
+            const ULONGLONG minBytes = (ULONGLONG)rawStride * rows;
             if (rawPtr && rawStride >= minStride && bytesUsed >= minBytes) {
                 haveRaw = TRUE;
             } else {
@@ -417,45 +444,44 @@ static NTSTATUS AvsPinProcess(_In_ PKSPIN Pin)
     if (haveRaw) {
         SUNXI_ISP_STATS stats;
         KIRQL irql;
-        if (p->UseHwIsp) {
-            /* Hardware ISP0 + VIPP0 already produced packed NV12 in the DMA slot. */
-            if (rawStride == p->OutWidth) {
-                RtlCopyMemory(dstY, rawPtr, p->FrameBytes);
-            } else {
-                const PUCHAR srcY = (const PUCHAR)rawPtr;
-                const PUCHAR srcUv = srcY + ((SIZE_T)rawStride * p->OutHeight);
-                for (ULONG r = 0u; r < p->OutHeight; ++r)
-                    RtlCopyMemory(dstY + (SIZE_T)r * p->OutWidth, srcY + (SIZE_T)r * rawStride, p->OutWidth);
-                for (ULONG r = 0u; r < p->OutHeight / 2u; ++r)
-                    RtlCopyMemory(dstUv + (SIZE_T)r * p->OutWidth, srcUv + (SIZE_T)r * rawStride, p->OutWidth);
-            }
-            d->Cam.ReleaseFrame(d->Cam.Header.Context, slotIdx);
-            SunxiIspMeterNv12(dstY, dstUv, p->OutWidth, p->OutHeight, p->OutWidth, p->OutWidth, &stats);
-            ispOk = TRUE;
-        } else {
-            SUNXI_ISP_PARAMS ispLocal;
-            KeAcquireSpinLock(&d->CtrlLock, &irql);
-            d->Isp.AnalogGain16 = d->Ae.Gain16;
-            ispLocal = d->Isp;
-            KeReleaseSpinLock(&d->CtrlLock, irql);
+        SUNXI_ISP_PARAMS ispLocal;
+        KeAcquireSpinLock(&d->CtrlLock, &irql);
+        d->Isp.AnalogGain16 = d->Ae.Gain16;
+        ispLocal = d->Isp;
+        KeReleaseSpinLock(&d->CtrlLock, irql);
 
+        if (p->UseHwIsp) {
+            /* Meter unadjusted input. Otherwise the exposure loop would
+             * cancel brightness and AWB would see user saturation changes. */
+            const uint8_t *srcY = (const uint8_t *)rawPtr;
+            const uint8_t *srcUv = srcY + (SIZE_T)rawStride * p->OutHeight;
+            const BOOLEAN settled = d->Cam.SetWhiteBalance(d->Cam.Header.Context,
+                ispLocal.GainR, ispLocal.GainG, ispLocal.GainB);
+            SunxiIspMeterNv12(srcY, srcUv, p->OutWidth, p->OutHeight, rawStride, rawStride,
+                              settled ? &ispLocal : NULL, &stats);
+
+            const BOOLEAN adjust = ispLocal.Brightness || ispLocal.Contrast != 100u || ispLocal.Saturation != 100u;
+            KFLOATING_SAVE fpSave;
+            const BOOLEAN simd = adjust && KeGetCurrentIrql() == PASSIVE_LEVEL &&
+                NT_SUCCESS(KeSaveFloatingPointState(&fpSave));
+            ispOk = SunxiIspCopyNv12(dstY, p->FrameBytes, srcY, bytesUsed, p->OutWidth, p->OutHeight,
+                                     rawStride, &ispLocal, simd);
+            if (simd) KeRestoreFloatingPointState(&fpSave);
+        } else {
             ispOk = AvsProcessIspFrame(
                 p, (const uint8_t *)rawPtr, rawStride, dstY, dstUv, &ispLocal, &stats);
-
-            /* Release borrowed DMA slot immediately after all ISP bands complete. */
-            d->Cam.ReleaseFrame(d->Cam.Header.Context, slotIdx);
         }
+        d->Cam.ReleaseFrame(d->Cam.Header.Context, slotIdx);
 
         if (ispOk) {
-            uint32_t nextExp = 0u, nextGain = 0u;
             bool updateSensor = false;
             KeAcquireSpinLock(&d->CtrlLock, &irql);
-            updateSensor = SunxiIsp3aStep(&d->Ae, &stats, &d->Isp, &nextExp, &nextGain);
+            updateSensor = SunxiIsp3aStep(&d->Ae, &stats, &d->Isp, NULL, NULL) || d->AeRetry;
             d->Isp.AnalogGain16 = d->Ae.Gain16;
             KeReleaseSpinLock(&d->CtrlLock, irql);
 
             if (updateSensor) {
-                AvsQueueExposureGain(d, nextExp, nextGain);
+                AvsQueueExposureGain(d);
             }
         }
     }
@@ -510,7 +536,11 @@ static NTSTATUS AvsPinProcess(_In_ PKSPIN Pin)
         fi->ExtendedHeaderSize = sizeof(KS_FRAME_INFO);
         fi->DropCount = (LONGLONG)dropCount;
         fi->PictureNumber = (LONGLONG)p->FrameIndex + 1LL + fi->DropCount;
-        fi->dwFrameFlags = KS_VIDEO_FLAG_FRAME;
+        /* IMX214 emits a complete progressive frame. FRAME is zero, so
+         * FRAME alone gets translated to MFSampleExtension_Interlaced=1
+         * by the KS proxy, contradicting the negotiated progressive type. */
+        fi->dwFrameFlags = KS_VIDEO_FLAG_FRAME | KS_VIDEO_FLAG_WEAVE;
+        sp->StreamHeader->OptionsFlags |= KSSTREAM_HEADER_OPTIONSF_FRAMEINFO;
     }
     ++p->FrameIndex;
 
@@ -551,6 +581,7 @@ static NTSTATUS AvsPinCreate(_In_ PKSPIN Pin, _In_ PIRP Irp)
         (VOID)AvsApplyVideoFormat(ctx, (const KS_DATAFORMAT_VIDEOINFOHEADER *)Pin->ConnectionFormat);
     }
 
+    Pin->StreamHeaderSize = sizeof(KSSTREAM_HEADER) + sizeof(KS_FRAME_INFO);
     Pin->Context = ctx;
     return STATUS_SUCCESS;
 }
@@ -565,6 +596,7 @@ static VOID AvsStopPinStream(_Inout_ AVS_PIN_CTX *p)
         KIRQL irql;
         KeAcquireSpinLock(&p->Dev->CtrlLock, &irql);
         p->Dev->AeWorkShutdown = TRUE;
+        p->Dev->AeStreaming = FALSE;
         p->Dev->AeWorkPending = FALSE;
         KeReleaseSpinLock(&p->Dev->CtrlLock, irql);
 
@@ -653,9 +685,13 @@ static NTSTATUS AvsPinSetDeviceState(_In_ PKSPIN Pin, _In_ KSSTATE ToState, _In_
                     d->Cam.Header.Context, p->RawWidth, p->RawHeight, p->TargetFps, &modeInfo))) {
                 if (modeInfo.Vts > 16u) vts = modeInfo.Vts;
                 if (modeInfo.LineTimeNs > 0u) lineTimeNs = modeInfo.LineTimeNs;
+                /* Preserve the negotiated media type, but describe the
+                 * actual duration of each frame (notably 4K at 20.41 Hz). */
+                if (modeInfo.Vts > 16u && modeInfo.LineTimeNs > 0u)
+                    p->FrameDuration = ((LONGLONG)vts * lineTimeNs + 50) / 100;
             }
             NTSTATUS st = STATUS_NOT_SUPPORTED;
-            if (d->Caps.HwIspEnabled && d->Cam.StartStreamEx) {
+            if (d->Caps.HwIspEnabled && d->Cam.StartStreamEx && d->Cam.SetWhiteBalance) {
                 st = d->Cam.StartStreamEx(
                     d->Cam.Header.Context, p->OutWidth, p->OutHeight, p->TargetFps, AVS_FMT_NV12);
                 if (NT_SUCCESS(st)) {
@@ -672,13 +708,11 @@ static NTSTATUS AvsPinSetDeviceState(_In_ PKSPIN Pin, _In_ KSSTATE ToState, _In_
 
         /* Reset 3A for new sensor mode while preserving user KS control overrides. */
         BOOLEAN queueManual = FALSE;
-        ULONG initExp = vts - 10u, initGain = 16u;
         KIRQL irql;
         KeAcquireSpinLock(&d->CtrlLock, &irql);
         const bool manExp = d->Ae.ManualExposure;
         const bool manGain = d->Ae.ManualGain;
         const bool manWb = d->Ae.ManualWb;
-        const uint32_t savedExp = d->Ae.ExpLines;
         const uint32_t savedGain = d->Ae.Gain16;
         const uint32_t savedPowerHz = d->Ae.PowerLineHz;
         const uint32_t savedKelvin = d->Ae.WbKelvin;
@@ -700,13 +734,17 @@ static NTSTATUS AvsPinSetDeviceState(_In_ PKSPIN Pin, _In_ KSSTATE ToState, _In_
         SunxiIsp3aInit(&d->Ae, vts, vts - 10u, 16u);
         SunxiIsp3aSetMode(&d->Ae, vts, lineTimeNs);
         d->Ae.PowerLineHz = savedPowerHz;
+        if (p->UseHwIsp && !manWb) {
+            d->Isp.GainR = d->Ae.AwbGainR;
+            d->Isp.GainG = d->Ae.AwbGainG;
+            d->Isp.GainB = d->Ae.AwbGainB;
+        }
         if (savedKelvin >= 2800u && savedKelvin <= 7500u) d->Ae.WbKelvin = savedKelvin;
         d->Ae.ManualExposure = manExp;
         d->Ae.ManualGain = manGain;
         d->Ae.ManualWb = manWb;
         if (manExp) {
-            d->Ae.ExpLines = (savedExp > d->Ae.MaxExpLines) ? d->Ae.MaxExpLines :
-                             ((savedExp < d->Ae.MinExpLines) ? d->Ae.MinExpLines : savedExp);
+            d->Ae.ExpLines = SunxiIspExposureLines(d->ManualExposureEv, &d->Ae);
         }
         if (manGain) {
             d->Ae.Gain16 = (savedGain > d->Ae.MaxGain16) ? d->Ae.MaxGain16 :
@@ -718,21 +756,21 @@ static NTSTATUS AvsPinSetDeviceState(_In_ PKSPIN Pin, _In_ KSSTATE ToState, _In_
             d->Ae.AwbGainB = savedGb;
         }
         d->Isp.AnalogGain16 = d->Ae.Gain16;
-        if (manExp || manGain) {
-            queueManual = TRUE;
-            initExp = d->Ae.ExpLines;
-            initGain = d->Ae.Gain16;
-        }
+        queueManual = manExp || manGain;
+        d->AeRetry = FALSE;
+        d->AeStreaming = TRUE;
         KeReleaseSpinLock(&d->CtrlLock, irql);
 
         if (!p->UseHwIsp) {
             AvsStartIspWorkers(p);
         }
+        p->NotifyOnFrame = d->HaveCam && d->Caps.HasSensor && d->Cam.RegisterFrameReady &&
+            NT_SUCCESS(d->Cam.RegisterFrameReady(d->Cam.Header.Context, AvsFrameReady, Pin));
         ExReInitializeRundownProtection(&p->ProcessRundown);
         p->ProcessRundownArmed = TRUE;
         p->Running = TRUE;
         if (queueManual) {
-            AvsQueueExposureGain(d, initExp, initGain);
+            AvsQueueExposureGain(d);
         }
     } else if (ToState != KSSTATE_RUN && p->Running) {
         AvsStopPinStream(p);
@@ -934,7 +972,15 @@ static NTSTATUS AvsDeviceStart(
     d->AeWorkShutdown = FALSE;
     KeReleaseSpinLock(&d->CtrlLock, irql);
 
-    NTSTATUS st = QueryParentCameraInterface(Device->NextDeviceObject, &d->Cam);
+    NTSTATUS st = QueryParentCameraInterface(Device->NextDeviceObject, SUNXI_CAMERA_KERNEL_INTERFACE_VERSION, &d->Cam);
+    if (st == STATUS_NOT_SUPPORTED || st == STATUS_INVALID_PARAMETER || st == STATUS_BUFFER_TOO_SMALL) {
+        st = QueryParentCameraInterface(Device->NextDeviceObject, 3u, &d->Cam);
+    }
+    if (st == STATUS_NOT_SUPPORTED || st == STATUS_INVALID_PARAMETER || st == STATUS_BUFFER_TOO_SMALL) {
+        /* A V2 parent cannot update ISP gains. Keep its RAW10 path usable
+         * while PnP replaces both drivers during an online upgrade. */
+        st = QueryParentCameraInterface(Device->NextDeviceObject, 2u, &d->Cam);
+    }
     if (NT_SUCCESS(st)) {
         d->HaveCam = TRUE;
         if (d->Cam.QueryCaps) {
@@ -956,6 +1002,7 @@ static VOID AvsDeviceStop(_In_ PKSDEVICE Device, _In_ PIRP Irp)
     if (!d) return;
     AvsDrainAeWork(d, FALSE);
     if (d->HaveCam) {
+        if (d->AeStreaming) d->Cam.StopStream(d->Cam.Header.Context);
         if (d->Cam.Header.InterfaceDereference) {
             d->Cam.Header.InterfaceDereference(d->Cam.Header.Context);
         }

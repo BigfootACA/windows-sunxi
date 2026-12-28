@@ -9,26 +9,6 @@
 #define VT_I4 3u
 #endif
 
-/* Convert EV [-11..-1] (shutter = 2^EV seconds) to sensor exposure lines. */
-static ULONG AvsEvToExpLines(
-    _In_ LONG Ev,
-    _In_ ULONG LineTimeNs,
-    _In_ ULONG MinLines,
-    _In_ ULONG MaxLines)
-{
-    if (Ev < -11) Ev = -11;
-    if (Ev > -1) Ev = -1;
-    if (LineTimeNs == 0u) LineTimeNs = 15650u;
-    if (MinLines < 4u) MinLines = 4u;
-    if (MaxLines < MinLines) MaxLines = MinLines;
-
-    const ULONGLONG expNs = 1000000000ULL >> (ULONG)(-Ev);
-    ULONG lines = (ULONG)((expNs + (LineTimeNs / 2u)) / LineTimeNs);
-    if (lines < MinLines) lines = MinLines;
-    if (lines > MaxLines) lines = MaxLines;
-    return lines;
-}
-
 /* Convert sensor exposure lines back to nearest EV [-11..-1]. */
 static LONG AvsExpLinesToEv(_In_ ULONG Lines, _In_ ULONG LineTimeNs)
 {
@@ -91,20 +71,17 @@ static NTSTATUS AvsPropCameraControlSet(
         if (ev < -11) ev = -11;
         if (ev > -1) ev = -1;
 
-        ULONG lines = 0u, gain16 = 16u;
         KIRQL irql;
         KeAcquireSpinLock(&d->CtrlLock, &irql);
         d->Ae.ManualExposure = manual ? true : false;
         if (manual) {
             d->ManualExposureEv = ev;
-            lines = AvsEvToExpLines(ev, d->Ae.LineTimeNs, d->Ae.MinExpLines, d->Ae.MaxExpLines);
-            d->Ae.ExpLines = lines;
+            d->Ae.ExpLines = SunxiIspExposureLines(ev, &d->Ae);
         }
-        gain16 = d->Ae.Gain16;
         KeReleaseSpinLock(&d->CtrlLock, irql);
 
         if (manual) {
-            AvsQueueExposureGain(d, lines, gain16);
+            AvsQueueExposureGain(d);
         }
         return STATUS_SUCCESS;
     }
@@ -218,6 +195,7 @@ static NTSTATUS AvsPropVideoProcSet(
             SunxiIspKelvinToGains((uint32_t)k, &gR, &gG, &gB);
         }
         KeAcquireSpinLock(&d->CtrlLock, &irql);
+        if (d->Ae.ManualWb && !manual) d->Ae.AwbSamples = 0u;
         d->Ae.ManualWb = manual ? true : false;
         if (manual) {
             d->Ae.WbKelvin = (uint32_t)k;
@@ -234,17 +212,15 @@ static NTSTATUS AvsPropVideoProcSet(
     case KSPROPERTY_VIDEOPROCAMP_GAIN: {
         const BOOLEAN manual = (prop->Flags & KSPROPERTY_VIDEOPROCAMP_FLAGS_MANUAL) != 0;
         ULONG g16 = (prop->Value < 16) ? 16u : ((prop->Value > 256) ? 256u : (ULONG)prop->Value);
-        ULONG expL = 1000u;
         KeAcquireSpinLock(&d->CtrlLock, &irql);
         d->Ae.ManualGain = manual ? true : false;
         if (manual) {
             d->Ae.Gain16 = g16;
             d->Isp.AnalogGain16 = g16;
         }
-        expL = d->Ae.ExpLines;
         KeReleaseSpinLock(&d->CtrlLock, irql);
         if (manual) {
-            AvsQueueExposureGain(d, expL, g16);
+            AvsQueueExposureGain(d);
         }
         return STATUS_SUCCESS;
     }

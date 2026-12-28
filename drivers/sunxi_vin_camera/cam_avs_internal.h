@@ -32,8 +32,8 @@ typedef struct _AVS_DEVICE_CTX {
     BOOLEAN AeWorkPending;
     BOOLEAN AeWorkRunning;
     BOOLEAN AeWorkShutdown;
-    ULONG AePendingExp;
-    ULONG AePendingGain;
+    BOOLEAN AeRetry;
+    BOOLEAN AeStreaming;
     KEVENT AeWorkIdleEvent;
 } AVS_DEVICE_CTX;
 
@@ -77,6 +77,7 @@ typedef struct _AVS_PIN_CTX {
     ULONG FrameBytes;
     ULONG FrameIndex;
     BOOLEAN Running;
+    BOOLEAN NotifyOnFrame;        /* V4 parent wakes KS when DMA completes */
     BOOLEAN UseHwIsp;           /* TRUE when parent streams HW ISP0+VIPP0 NV12 directly */
     EX_RUNDOWN_REF ProcessRundown;
     BOOLEAN ProcessRundownArmed;
@@ -97,7 +98,7 @@ typedef struct _AVS_PIN_CTX {
 } AVS_PIN_CTX;
 
 /* Queue a coalesced asynchronous SetExposureGain I2C transaction. */
-VOID AvsQueueExposureGain(_Inout_ AVS_DEVICE_CTX *Dev, _In_ ULONG ExpLines, _In_ ULONG Gain16);
+VOID AvsQueueExposureGain(_Inout_ AVS_DEVICE_CTX *Dev);
 
 /* KS property sets for CameraControl + VideoProcAmp (defined in cam_avs_props.c). */
 extern const KSPROPERTY_SET g_AvsFilterPropSets[2];

@@ -262,12 +262,15 @@ NTSTATUS CamPipelinePrepareIspBuffers(
 
     SUNXI_ISP_CFG ispCfg;
     SunxiIspDefaultCfg(&ispCfg, SensorW, SensorH);
+    ispCfg.ModuleBypass1 |= ISP600_MOD1_GAMMA_EN;
     PUCHAR wsVa = FrameMgr->IspWs.Va;
     PUCHAR tmplVa = wsVa + VIN_ISP600_TEMPLATE_OFFSET;
     PUCHAR load0Va = wsVa + VIN_ISP600_LOAD0_OFFSET;
     PUCHAR load1Va = wsVa + VIN_ISP600_LOAD1_OFFSET;
     PUCHAR sharedVa = wsVa + VIN_ISP600_SAVE_BYTES;
+    /* Use the same daylight preset as AVStream until the first WB update. */
     if (!SunxiIspBuildLoadBuf((uint32_t *)tmplVa, VIN_ISP600_IMAGE_BYTES, &ispCfg) ||
+        !SunxiIspSetWbGains((uint32_t *)tmplVa, VIN_ISP600_IMAGE_BYTES, 360u, 256u, 256u, 410u) ||
         !SunxiIspBuildSaveLoadBuf((uint32_t *)sharedVa, VIN_ISP600_SHARED_BYTES, ispCfg.BayerFmt)) {
         CamFrameMgrFreeIspWorkspace(FrameMgr, TRUE);
         return STATUS_INVALID_PARAMETER;
@@ -330,7 +333,7 @@ NTSTATUS CamPipelineStartFrontIsp0(
     /* 4. Start ISP0 (ONLINE) and VIPP0 (ONLINE) before DMA0 and CSI Parser. */
     SUNXI_VIN_HW_IO ispIo = CamMakeIo(&Pipe->Isp0);
     SUNXI_VIN_HW_IO vippIo = CamMakeIo(&Pipe->Vipp0);
-    if (!SunxiIspStart(&ispIo, IspAddrs, 0u)) {
+    if (!SunxiIspStart(&ispIo, IspAddrs, ISP600_AHB_GAMMA_UPDATE)) {
         SunxiVinCsicIspBridgeEnable(Pipe->Ccu.Va ? &ccuIo : NULL, &topIo, false);
         return STATUS_INVALID_PARAMETER;
     }
@@ -374,9 +377,9 @@ VOID CamPipelineStop(
     _Inout_ CAM_PIPELINE *Pipe,
     _In_ BOOLEAN Powered)
 {
-    if (Pipe->Sensor.I2c && Pipe->Sensor.Streaming) {
-        (VOID)Imx214Standby(&Pipe->Sensor);
-    }
+    /* BSP ONLINE close order: DMA is drained by the caller. Stop the
+     * scaler, ISP, parser and MIPI before putting the sensor in standby.
+     * Otherwise the ISP can observe a truncated final input frame. */
     if (Powered && Pipe->IspActive) {
         if (Pipe->Vipp0.Va) {
             SUNXI_VIN_HW_IO vippIo = CamMakeIo(&Pipe->Vipp0);
@@ -404,6 +407,9 @@ VOID CamPipelineStop(
         SUNXI_VIN_HW_IO topIo = CamMakeIo(&Pipe->Top);
         SunxiVinCsicIspBridgeEnable(Pipe->Ccu.Va ? &ccuIo : NULL,
                                     Pipe->Top.Va ? &topIo : NULL, false);
+    }
+    if (Powered && Pipe->Sensor.I2c && Pipe->Sensor.Streaming) {
+        (VOID)Imx214Standby(&Pipe->Sensor);
     }
     Pipe->FrontActive = FALSE;
     Pipe->IspActive = FALSE;
