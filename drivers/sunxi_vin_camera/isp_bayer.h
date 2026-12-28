@@ -31,6 +31,10 @@ typedef BOOLEAN bool;
  * KeSaveFloatingPointState / KeRestoreFloatingPointState on ARM64.
  */
 
+/* NEON scales Q8 gains by four before a signed 16-bit multiply.
+ * A lens shading factor of up to 768/256 can triple the gain. */
+#define SUNXI_ISP_NEON_MAX_GAIN_Q8(lsc) ((lsc) ? (8191u / 3u) : 8191u)
+
 typedef enum _SUNXI_BAYER_ORDER {
     SunxiBayerBggr = 0u,    /* IMX214 default: R0=[B,Gb], R1=[Gr,R] */
     SunxiBayerGbrg = 1u,
@@ -135,6 +139,12 @@ bool SunxiIspBayer10ToNv12(
     uint32_t dstStrideUv,
     const SUNXI_ISP_PARAMS *params,
     SUNXI_ISP_STATS *statsOut);
+
+/* Copy a hardware NV12 DMA slot to packed NV12, applying user controls.
+ * Source planes share stride. useNeon requires saved SIMD state in kernel mode. */
+bool SunxiIspCopyNv12(uint8_t *dst, uint32_t dstBytes, const uint8_t *src, uint32_t srcBytes,
+                      uint32_t width, uint32_t height, uint32_t stride,
+                      const SUNXI_ISP_PARAMS *params, bool useNeon);
 
 /* Generate an animated SMPTE-like color bar NV12 frame (for self-test / fallback). */
 void SunxiIspGenerateTestPatternNv12(

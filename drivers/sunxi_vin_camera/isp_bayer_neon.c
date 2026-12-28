@@ -46,6 +46,19 @@ static ISP_INLINE uint16x8_t UnpackRaw10(
     return vandq_u16(vshlq_u16(vld1q_u16(ptr), vNegShift), vMask10);
 }
 
+/* SQRDMULH rounds a signed product divided by 2^15. Shifting a 10-bit
+ * value by 5 and its Q8 gain by 2 gives (value * gain + 128) >> 8.
+ * The dispatchers bound gains so both operands fit signed 16-bit lanes. */
+static ISP_INLINE int16x8_t ApplyGainQ8(uint16x8_t value, int16x8_t gainX4)
+{
+    return vqrdmulhq_s16(vreinterpretq_s16_u16(vshlq_n_u16(value, 5)), gainX4);
+}
+
+static ISP_INLINE int16x8_t ScaleGainQ8(int16x8_t gainX4, uint16x8_t lsc)
+{
+    return vshlq_n_s16(ApplyGainQ8(lsc, gainX4), 2);
+}
+
 void SunxiIspPreprocessRowNeon(
     const uint16_t *srcRowM2, const uint16_t *srcRow0, const uint16_t *srcRowP2,
     const uint16_t *lscX, int16_t *dstPrep, uint32_t count,
@@ -57,13 +70,8 @@ void SunxiIspPreprocessRowNeon(
     const uint16x8_t vBlack = vdupq_n_u16((uint16_t)blackLevel);
     const uint16x8_t vBaseLscY = vdupq_n_u16((uint16_t)baseLscY);
     const uint16x8_t vThreshBase = vdupq_n_u16(80u);
-    const uint16x8_t vTwo = vdupq_n_u16(2u);
-    uint16_t effArr[8];
-    effArr[0] = (uint16_t)effEven; effArr[1] = (uint16_t)effOdd;
-    effArr[2] = (uint16_t)effEven; effArr[3] = (uint16_t)effOdd;
-    effArr[4] = (uint16_t)effEven; effArr[5] = (uint16_t)effOdd;
-    effArr[6] = (uint16_t)effEven; effArr[7] = (uint16_t)effOdd;
-    const uint16x8_t vEff = vld1q_u16(effArr);
+    const uint32_t pair = (effEven & 0xffffu) | (effOdd << 16u);
+    const int16x8_t vEff = vreinterpretq_s16_u32(vdupq_n_u32(pair << 2u));
 
     if (count < 8u) return;
     const uint32_t sh = shift & 15u;
@@ -93,15 +101,13 @@ void SunxiIspPreprocessRowNeon(
             const uint16x8_t minN = vminq_u16(vminq_u16(n0, n1), vminq_u16(n2, n3));
             const uint16x8_t maxN = vmaxq_u16(vmaxq_u16(n0, n1), vmaxq_u16(n2, n3));
             const uint16x8_t diffN = vsubq_u16(maxN, minN);
-            const uint16x8_t thresh = vaddq_u16(
-                vThreshBase,
-                vaddq_u16(vshrq_n_u16(diffN, 1), vshrq_n_u16(maxN, 3)));
+            const uint16x8_t thresh = vsraq_n_u16(vsraq_n_u16(vThreshBase, diffN, 1), maxN, 3);
 
             const uint16x8_t isHot = vcgtq_u16(val, vaddq_u16(maxN, thresh));
             const uint16x8_t isDead = vcltq_u16(vaddq_u16(val, thresh), minN);
             const uint16x8_t isDef = vorrq_u16(isHot, isDead);
             const uint16x8_t sumN = vaddq_u16(vaddq_u16(n0, n1), vaddq_u16(n2, n3));
-            const uint16x8_t avgN = vshrq_n_u16(vaddq_u16(sumN, vTwo), 2);
+            const uint16x8_t avgN = vrshrq_n_u16(sumN, 2);
             val = vbslq_u16(isDef, avgN, val);
         }
         prevVal = curVal;
@@ -109,21 +115,13 @@ void SunxiIspPreprocessRowNeon(
 
         val = vqsubq_u16(val, vBlack);
 
-        uint16x8_t vGain = vEff;
+        int16x8_t vGain = vEff;
         if (lscX != NULL) {
             const uint16x8_t vLsc = vaddq_u16(vld1q_u16(lscX + i), vBaseLscY);
-            const uint16x4_t gLo = vqrshrn_n_u32(
-                vmull_u16(vget_low_u16(vEff), vget_low_u16(vLsc)), 8);
-            const uint16x4_t gHi = vqrshrn_n_u32(
-                vmull_u16(vget_high_u16(vEff), vget_high_u16(vLsc)), 8);
-            vGain = vcombine_u16(gLo, gHi);
+            vGain = ScaleGainQ8(vEff, vLsc);
         }
-
-        const uint16x4_t oLo = vqrshrn_n_u32(
-            vmull_u16(vget_low_u16(val), vget_low_u16(vGain)), 8);
-        const uint16x4_t oHi = vqrshrn_n_u32(
-            vmull_u16(vget_high_u16(val), vget_high_u16(vGain)), 8);
-        const uint16x8_t vOut = vminq_u16(vcombine_u16(oLo, oHi), vMask10);
+        const int16x8_t scaled = ApplyGainQ8(val, vGain);
+        const uint16x8_t vOut = vminq_u16(vreinterpretq_u16_s16(scaled), vMask10);
         vst1q_s16(dstPrep + i, vreinterpretq_s16_u16(vOut));
     }
 }
@@ -148,54 +146,30 @@ static ISP_INLINE int16x8_t Clamp10Vec(int16x8_t v)
     return vmaxq_s16(vdupq_n_s16(0), vminq_s16(vdupq_n_s16(1023), v));
 }
 
-static ISP_INLINE int16x8_t FilterGAtRb(
-    int16x8_t c, int16x8_t n, int16x8_t s, int16x8_t w, int16x8_t e,
-    int16x8_t n2, int16x8_t s2, int16x8_t w2, int16x8_t e2)
+/* The Malvar filters use the same two-pixel Laplacian at R/B and
+ * the same diagonal correction for both directions at G. Keep them
+ * in 16-bit lanes. The largest positive numerator is 28 * 1023. */
+static ISP_INLINE void FilterAtRb(
+    int16x8_t c, int16x8_t h, int16x8_t v, int16x8_t diag,
+    int16x8_t h2, int16x8_t v2, int16x8_t *green, int16x8_t *opposite)
 {
-    const int16x8_t cross1 = vaddq_s16(vaddq_s16(n, s), vaddq_s16(w, e));
-    const int16x8_t cross2 = vaddq_s16(vaddq_s16(n2, s2), vaddq_s16(w2, e2));
-    int16x8_t acc = vaddq_s16(vshlq_n_s16(c, 2), vshlq_n_s16(cross1, 1));
-    acc = vsubq_s16(acc, cross2);
-    return Clamp10Vec(vshrq_n_s16(vaddq_s16(acc, vdupq_n_s16(4)), 3));
+    const int16x8_t lap = vsubq_s16(vshlq_n_s16(c, 2), vaddq_s16(h2, v2));
+    const int16x8_t g = vaddq_s16(lap, vshlq_n_s16(vaddq_s16(h, v), 1));
+    const int16x8_t d = vmlaq_n_s16(vshlq_n_s16(diag, 2), lap, 3);
+    *green = Clamp10Vec(vrshrq_n_s16(g, 3));
+    *opposite = Clamp10Vec(vrshrq_n_s16(d, 4));
 }
 
-static ISP_INLINE int16x8_t FilterDiag(
-    int16x8_t c, int16x8_t nw, int16x8_t ne, int16x8_t sw, int16x8_t se,
-    int16x8_t n2, int16x8_t s2, int16x8_t w2, int16x8_t e2)
+static ISP_INLINE void FilterAtG(
+    int16x8_t c, int16x8_t h, int16x8_t v, int16x8_t diag,
+    int16x8_t h2, int16x8_t v2, int16x8_t *horizontal, int16x8_t *vertical)
 {
-    const int16x8_t diag = vaddq_s16(vaddq_s16(nw, ne), vaddq_s16(sw, se));
-    const int16x8_t cross2 = vaddq_s16(vaddq_s16(n2, s2), vaddq_s16(w2, e2));
-    int16x8_t acc = vaddq_s16(vmulq_n_s16(c, 12), vshlq_n_s16(diag, 2));
-    acc = vsubq_s16(acc, vmulq_n_s16(cross2, 3));
-    return Clamp10Vec(vshrq_n_s16(vaddq_s16(acc, vdupq_n_s16(8)), 4));
-}
-
-static ISP_INLINE int16x8_t FilterHorizAtG(
-    int16x8_t c, int16x8_t w, int16x8_t e,
-    int16x8_t nw, int16x8_t ne, int16x8_t sw, int16x8_t se,
-    int16x8_t n2, int16x8_t s2, int16x8_t w2, int16x8_t e2)
-{
-    const int16x8_t diag = vaddq_s16(vaddq_s16(nw, ne), vaddq_s16(sw, se));
-    const int16x8_t h2 = vaddq_s16(w2, e2);
-    const int16x8_t v2 = vaddq_s16(n2, s2);
-    int16x8_t acc = vaddq_s16(vmulq_n_s16(c, 10), vshlq_n_s16(vaddq_s16(w, e), 3));
-    acc = vsubq_s16(acc, vshlq_n_s16(vaddq_s16(diag, h2), 1));
-    acc = vaddq_s16(acc, v2);
-    return Clamp10Vec(vshrq_n_s16(vaddq_s16(acc, vdupq_n_s16(8)), 4));
-}
-
-static ISP_INLINE int16x8_t FilterVertAtG(
-    int16x8_t c, int16x8_t n, int16x8_t s,
-    int16x8_t nw, int16x8_t ne, int16x8_t sw, int16x8_t se,
-    int16x8_t n2, int16x8_t s2, int16x8_t w2, int16x8_t e2)
-{
-    const int16x8_t diag = vaddq_s16(vaddq_s16(nw, ne), vaddq_s16(sw, se));
-    const int16x8_t h2 = vaddq_s16(w2, e2);
-    const int16x8_t v2 = vaddq_s16(n2, s2);
-    int16x8_t acc = vaddq_s16(vmulq_n_s16(c, 10), vshlq_n_s16(vaddq_s16(n, s), 3));
-    acc = vsubq_s16(acc, vshlq_n_s16(vaddq_s16(diag, v2), 1));
-    acc = vaddq_s16(acc, h2);
-    return Clamp10Vec(vshrq_n_s16(vaddq_s16(acc, vdupq_n_s16(8)), 4));
+    const int16x8_t sum = vaddq_s16(diag, vaddq_s16(h2, v2));
+    const int16x8_t base = vsubq_s16(vmulq_n_s16(c, 10), vshlq_n_s16(sum, 1));
+    const int16x8_t x = vaddq_s16(vmlaq_n_s16(base, v2, 3), vshlq_n_s16(h, 3));
+    const int16x8_t y = vaddq_s16(vmlaq_n_s16(base, h2, 3), vshlq_n_s16(v, 3));
+    *horizontal = Clamp10Vec(vrshrq_n_s16(x, 4));
+    *vertical = Clamp10Vec(vrshrq_n_s16(y, 4));
 }
 
 static ISP_INLINE int16x8_t CcmDotVec(
@@ -212,80 +186,108 @@ static ISP_INLINE int16x8_t CcmDotVec(
     return Clamp10Vec(vcombine_s16(vqrshrn_n_s32(lo, 10), vqrshrn_n_s32(hi, 10)));
 }
 
-static ISP_INLINE int16x8_t LookupSrgb8Neon(int16x8_t idxVec, const uint8_t *lut)
+/* Exact compressed form of g_SrgbLut. Starting at 16 each successive
+ * sample rises by zero or one. In a group of 16, bit j-1 records the
+ * rise from j-1 to j. Three TBL lookups plus prefix popcounts cover
+ * 16 lanes at once, avoiding 48 scalar extractions per RGB vector.
+ * The first 16 entries use the original table via TBX. */
+static const uint8_t kSrgbBase[64] = {
+    0x00, 0x22, 0x31, 0x3d, 0x47, 0x4f, 0x56, 0x5d, 0x63, 0x69, 0x6e, 0x73, 0x78, 0x7d, 0x81, 0x85,
+    0x89, 0x8d, 0x91, 0x94, 0x98, 0x9b, 0x9e, 0xa2, 0xa5, 0xa8, 0xab, 0xae, 0xb1, 0xb3, 0xb6, 0xb9,
+    0xbc, 0xbe, 0xc1, 0xc3, 0xc6, 0xc8, 0xcb, 0xcd, 0xcf, 0xd2, 0xd4, 0xd6, 0xd8, 0xda, 0xdd, 0xdf,
+    0xe1, 0xe3, 0xe5, 0xe7, 0xe9, 0xeb, 0xed, 0xef, 0xf1, 0xf2, 0xf4, 0xf6, 0xf8, 0xfa, 0xfc, 0xfd
+};
+static const uint8_t kSrgbStepLo[64] = {
+    0x00, 0xff, 0xef, 0x6d, 0xaa, 0xaa, 0xa5, 0x4a, 0x4a, 0x92, 0x92, 0x92, 0x22, 0x88, 0x44, 0x22,
+    0x42, 0x44, 0x08, 0x22, 0x08, 0x42, 0x21, 0x10, 0x08, 0x08, 0x08, 0x08, 0x10, 0x21, 0x82, 0x08,
+    0x20, 0x02, 0x10, 0x82, 0x10, 0x04, 0x40, 0x08, 0x02, 0x40, 0x20, 0x08, 0x04, 0x01, 0x80, 0x40,
+    0x40, 0x20, 0x20, 0x20, 0x20, 0x20, 0x40, 0x80, 0x00, 0x01, 0x02, 0x08, 0x10, 0x40, 0x00, 0x02
+};
+static const uint8_t kSrgbStepHi[64] = {
+    0x00, 0x7f, 0x76, 0x35, 0x55, 0x4a, 0x52, 0x49, 0x12, 0x24, 0x24, 0x48, 0x11, 0x44, 0x24, 0x22,
+    0x44, 0x08, 0x11, 0x44, 0x11, 0x08, 0x04, 0x42, 0x21, 0x21, 0x41, 0x42, 0x04, 0x08, 0x20, 0x02,
+    0x08, 0x41, 0x08, 0x40, 0x08, 0x01, 0x20, 0x04, 0x01, 0x20, 0x10, 0x04, 0x02, 0x01, 0x00, 0x40,
+    0x20, 0x20, 0x20, 0x20, 0x20, 0x40, 0x40, 0x00, 0x01, 0x02, 0x04, 0x08, 0x20, 0x00, 0x01, 0x04
+};
+
+static ISP_INLINE uint8x16_t LookupSrgb16(int16x8_t even, int16x8_t odd, const uint8_t *lut)
 {
-    const uint64_t packed =
-        ((uint64_t)lut[(uint16_t)vgetq_lane_s16(idxVec, 0)]) |
-        ((uint64_t)lut[(uint16_t)vgetq_lane_s16(idxVec, 1)] << 8) |
-        ((uint64_t)lut[(uint16_t)vgetq_lane_s16(idxVec, 2)] << 16) |
-        ((uint64_t)lut[(uint16_t)vgetq_lane_s16(idxVec, 3)] << 24) |
-        ((uint64_t)lut[(uint16_t)vgetq_lane_s16(idxVec, 4)] << 32) |
-        ((uint64_t)lut[(uint16_t)vgetq_lane_s16(idxVec, 5)] << 40) |
-        ((uint64_t)lut[(uint16_t)vgetq_lane_s16(idxVec, 6)] << 48) |
-        ((uint64_t)lut[(uint16_t)vgetq_lane_s16(idxVec, 7)] << 56);
-    return vreinterpretq_s16_u16(vmovl_u8(vcreate_u8(packed)));
+    const uint16x8_t a = vreinterpretq_u16_s16(even), b = vreinterpretq_u16_s16(odd);
+    const uint8x16_t index = vcombine_u8(vshrn_n_u16(a, 4), vshrn_n_u16(b, 4));
+    const uint8x16_t pos = vandq_u8(vcombine_u8(vmovn_u16(a), vmovn_u16(b)), vdupq_n_u8(15));
+    const uint8x16_t base = vqtbl4q_u8(vld1q_u8_x4(kSrgbBase), index);
+    const uint8x16_t lo = vqtbl4q_u8(vld1q_u8_x4(kSrgbStepLo), index);
+    const uint8x16_t hi = vqtbl4q_u8(vld1q_u8_x4(kSrgbStepHi), index);
+    /* Keep the first pos step bits by shifting away the unused ones.
+     * The high byte contributes nothing when its shift is at least 8. */
+    const uint8x16_t lowShift = vqsubq_u8(vdupq_n_u8(8), pos);
+    const uint8x16_t highShift = vsubq_u8(vdupq_n_u8(16), pos);
+    const uint8x16_t lowCount = vcntq_u8(vshlq_u8(lo, vreinterpretq_s8_u8(lowShift)));
+    const uint8x16_t highCount = vcntq_u8(vshlq_u8(hi, vreinterpretq_s8_u8(highShift)));
+    const uint8x16_t value = vaddq_u8(base, vaddq_u8(lowCount, highCount));
+    return vqtbx1q_u8(value, vld1q_u8(lut), vcombine_u8(vqmovn_u16(a), vqmovn_u16(b)));
 }
 
-static ISP_INLINE void Rgb10ToYuv8Vec(
-    int16x8_t r10, int16x8_t g10, int16x8_t b10,
-    bool enableCcm, bool useBt709, int32_t contrastQ8, int32_t brightOffset,
-    const uint8_t *srgbLut,
+static ISP_INLINE void ApplyCcm(int16x8_t *r, int16x8_t *g, int16x8_t *b)
+{
+    const int16x8_t rr = CcmDotVec(*r, *g, *b, 1638, -512, -102);
+    const int16x8_t gg = CcmDotVec(*r, *g, *b, -184, 1516, -308);
+    const int16x8_t bb = CcmDotVec(*r, *g, *b,  -41, -430, 1495);
+    *r = rr; *g = gg; *b = bb;
+}
+
+static ISP_INLINE void SrgbToYuv8Vec(
+    uint8x8_t red, uint8x8_t green, uint8x8_t blue, bool useBt709, int32_t contrastQ8, int32_t brightOffset,
     uint8x8_t *outY, uint8x8_t *outU, uint8x8_t *outV)
 {
-    if (enableCcm) {
-        const int16x8_t rr = CcmDotVec(r10, g10, b10, 1638, -512, -102);
-        const int16x8_t gg = CcmDotVec(r10, g10, b10, -184, 1516, -308);
-        const int16x8_t bb = CcmDotVec(r10, g10, b10,  -41, -430, 1495);
-        r10 = rr; g10 = gg; b10 = bb;
-    }
+    /* Byte widening multiply-accumulate avoids six separate extends per
+     * 16 pixels. U and V are in [-112,112] before adding the 128 offset.
+     * Unsigned wrapping is exact here: the high byte of a negative sum is
+     * its signed rounded result modulo 256, then the bias restores sign. */
+    uint16x8_t y = vmull_u8(red, vdup_n_u8(useBt709 ? 47u : 66u));
+    y = vmlal_u8(y, green, vdup_n_u8(useBt709 ? 157u : 129u));
+    y = vmlal_u8(y, blue, vdup_n_u8(useBt709 ? 16u : 25u));
 
-    const int16x8_t r8 = LookupSrgb8Neon(r10, srgbLut);
-    const int16x8_t g8 = LookupSrgb8Neon(g10, srgbLut);
-    const int16x8_t b8 = LookupSrgb8Neon(b10, srgbLut);
+    uint16x8_t u = vmull_u8(blue, vdup_n_u8(112u));
+    u = vmlsl_u8(u, red, vdup_n_u8(useBt709 ? 26u : 38u));
+    u = vmlsl_u8(u, green, vdup_n_u8(useBt709 ? 86u : 74u));
 
-    int16x8_t y16, u16, v16;
-    const uint16x8_t ru = vreinterpretq_u16_s16(r8);
-    const uint16x8_t gu = vreinterpretq_u16_s16(g8);
-    const uint16x8_t bu = vreinterpretq_u16_s16(b8);
-    if (useBt709) {
-        uint16x8_t yAcc = vmlaq_n_u16(vmulq_n_u16(ru, 47u), gu, 157u);
-        yAcc = vmlaq_n_u16(yAcc, bu, 16u);
-        y16 = vreinterpretq_s16_u16(
-            vaddq_u16(vshrq_n_u16(vaddq_u16(yAcc, vdupq_n_u16(128u)), 8), vdupq_n_u16(16u)));
+    uint16x8_t v = vmull_u8(red, vdup_n_u8(112u));
+    v = vmlsl_u8(v, green, vdup_n_u8(useBt709 ? 102u : 94u));
+    v = vmlsl_u8(v, blue, vdup_n_u8(useBt709 ? 10u : 18u));
 
-        int16x8_t uAcc = vmlaq_n_s16(vmulq_n_s16(r8, -26), g8, -86);
-        uAcc = vmlaq_n_s16(uAcc, b8, 112);
-        u16 = vaddq_s16(vshrq_n_s16(vaddq_s16(uAcc, vdupq_n_s16(128)), 8), vdupq_n_s16(128));
-
-        int16x8_t vAcc = vmlaq_n_s16(vmulq_n_s16(r8, 112), g8, -102);
-        vAcc = vmlaq_n_s16(vAcc, b8, -10);
-        v16 = vaddq_s16(vshrq_n_s16(vaddq_s16(vAcc, vdupq_n_s16(128)), 8), vdupq_n_s16(128));
-    } else {
-        uint16x8_t yAcc = vmlaq_n_u16(vmulq_n_u16(ru, 66u), gu, 129u);
-        yAcc = vmlaq_n_u16(yAcc, bu, 25u);
-        y16 = vreinterpretq_s16_u16(
-            vaddq_u16(vshrq_n_u16(vaddq_u16(yAcc, vdupq_n_u16(128u)), 8), vdupq_n_u16(16u)));
-
-        int16x8_t uAcc = vmlaq_n_s16(vmulq_n_s16(r8, -38), g8, -74);
-        uAcc = vmlaq_n_s16(uAcc, b8, 112);
-        u16 = vaddq_s16(vshrq_n_s16(vaddq_s16(uAcc, vdupq_n_s16(128)), 8), vdupq_n_s16(128));
-
-        int16x8_t vAcc = vmlaq_n_s16(vmulq_n_s16(r8, 112), g8, -94);
-        vAcc = vmlaq_n_s16(vAcc, b8, -18);
-        v16 = vaddq_s16(vshrq_n_s16(vaddq_s16(vAcc, vdupq_n_s16(128)), 8), vdupq_n_s16(128));
-    }
-
+    uint8x8_t luma = vadd_u8(vrshrn_n_u16(y, 8), vdup_n_u8(16u));
     if (contrastQ8 != 256 || brightOffset != 0) {
-        const int16x8_t d = vsubq_s16(y16, vdupq_n_s16(126));
-        const int32x4_t lo = vmull_n_s16(vget_low_s16(d), (int16_t)contrastQ8);
-        const int32x4_t hi = vmull_n_s16(vget_high_s16(d), (int16_t)contrastQ8);
-        const int16x8_t scaled = vcombine_s16(vqrshrn_n_s32(lo, 8), vqrshrn_n_s32(hi, 8));
-        y16 = vaddq_s16(scaled, vdupq_n_s16((int16_t)(126 + brightOffset)));
+        const int16x8_t d = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(luma)), vdupq_n_s16(126));
+        const int16x8_t scaled = vqrdmulhq_s16(vshlq_n_s16(d, 2), vdupq_n_s16((int16_t)(contrastQ8 * 32)));
+        luma = vqmovun_s16(vaddq_s16(scaled, vdupq_n_s16((int16_t)(126 + brightOffset))));
+        luma = vmax_u8(vdup_n_u8(16u), vmin_u8(vdup_n_u8(235u), luma));
     }
+    *outY = luma;
+    *outU = vadd_u8(vrshrn_n_u16(u, 8), vdup_n_u8(128u));
+    *outV = vadd_u8(vrshrn_n_u16(v, 8), vdup_n_u8(128u));
+}
 
-    *outY = vqmovun_s16(vmaxq_s16(vdupq_n_s16(16), vminq_s16(vdupq_n_s16(235), y16)));
-    *outU = vqmovun_s16(vmaxq_s16(vdupq_n_s16(16), vminq_s16(vdupq_n_s16(240), u16)));
-    *outV = vqmovun_s16(vmaxq_s16(vdupq_n_s16(16), vminq_s16(vdupq_n_s16(240), v16)));
+static ISP_INLINE void Convert16(
+    int16x8_t rEv, int16x8_t gEv, int16x8_t bEv, int16x8_t rOd, int16x8_t gOd, int16x8_t bOd,
+    bool enableCcm, bool useBt709, int32_t contrastQ8, int32_t brightOffset, const uint8_t *lut,
+    uint8_t *dstY, uint8_t *dstU, uint8_t *dstV)
+{
+    if (enableCcm) {
+        ApplyCcm(&rEv, &gEv, &bEv);
+        ApplyCcm(&rOd, &gOd, &bOd);
+    }
+    const uint8x16_t r = LookupSrgb16(rEv, rOd, lut);
+    const uint8x16_t g = LookupSrgb16(gEv, gOd, lut);
+    const uint8x16_t b = LookupSrgb16(bEv, bOd, lut);
+    uint8x8_t yEv, uEv, vEv, yOd, uOd, vOd;
+    SrgbToYuv8Vec(vget_low_u8(r), vget_low_u8(g), vget_low_u8(b),
+                  useBt709, contrastQ8, brightOffset, &yEv, &uEv, &vEv);
+    SrgbToYuv8Vec(vget_high_u8(r), vget_high_u8(g), vget_high_u8(b),
+                  useBt709, contrastQ8, brightOffset, &yOd, &uOd, &vOd);
+    StoreInterleavedU8(dstY, yEv, yOd);
+    vst1_u8(dstU, vrhadd_u8(uEv, uOd));
+    vst1_u8(dstV, vrhadd_u8(vEv, vOd));
 }
 
 void SunxiIspDemosaicRowKernel(
@@ -305,8 +307,8 @@ void SunxiIspDemosaicRowKernel(
     const int16x8_t vZero = vdupq_n_s16(0);
     int16x8_t prevCEv = vsetq_lane_s16(r0[-2], vZero, 7);
     int16x8_t prevCOd = vsetq_lane_s16(r0[-1], vZero, 7);
-    int16x8_t prevNOd = vsetq_lane_s16(rM1[-1], vZero, 7);
-    int16x8_t prevSOd = vsetq_lane_s16(rP1[-1], vZero, 7);
+    int16x8_t vEv = vaddq_s16(nEv, sEv), vOd = vaddq_s16(nOd, sOd);
+    int16x8_t prevVOd = vsetq_lane_s16((int16_t)(rM1[-1] + rP1[-1]), vZero, 7);
 
     for (uint32_t x = 0u; x + 16u <= count; x += 16u) {
         int16x8_t nextCEv, nextCOd, nextNEv, nextNOd, nextSEv, nextSOd;
@@ -327,21 +329,26 @@ void SunxiIspDemosaicRowKernel(
         const int16x8_t wEv  = vextq_s16(prevCOd, cOd, 7);
         const int16x8_t eOd  = vextq_s16(cEv, nextCEv, 1);
         const int16x8_t e2Od = vextq_s16(cOd, nextCOd, 1);
-        const int16x8_t nwEv = vextq_s16(prevNOd, nOd, 7);
-        const int16x8_t neOd = vextq_s16(nEv, nextNEv, 1);
-        const int16x8_t swEv = vextq_s16(prevSOd, sOd, 7);
-        const int16x8_t seOd = vextq_s16(sEv, nextSEv, 1);
+        const int16x8_t nextVEv = vaddq_s16(nextNEv, nextSEv);
+        const int16x8_t nextVOd = vaddq_s16(nextNOd, nextSOd);
+        const int16x8_t diagEv = vaddq_s16(vextq_s16(prevVOd, vOd, 7), vOd);
+        const int16x8_t diagOd = vaddq_s16(vEv, vextq_s16(vEv, nextVEv, 1));
+        const int16x8_t hEv = vaddq_s16(wEv, cOd);
+        const int16x8_t hOd = vaddq_s16(cEv, eOd);
+        const int16x8_t h2Ev = vaddq_s16(w2Ev, eOd);
+        const int16x8_t h2Od = vaddq_s16(wEv, e2Od);
 
         int16x8_t n2Ev, n2Od, s2Ev, s2Od;
         LoadEvOd(rM2 + x, &n2Ev, &n2Od);
         LoadEvOd(rP2 + x, &s2Ev, &s2Od);
+        const int16x8_t v2Ev = vaddq_s16(n2Ev, s2Ev);
+        const int16x8_t v2Od = vaddq_s16(n2Od, s2Od);
 
         int16x8_t rEv, gEv, bEv, rOd, gOd, bOd;
         if (!firstIsGreen) {
-            const int16x8_t gAtEv = FilterGAtRb(cEv, nEv, sEv, wEv, cOd, n2Ev, s2Ev, w2Ev, eOd);
-            const int16x8_t dAtEv = FilterDiag(cEv, nwEv, nOd, swEv, sOd, n2Ev, s2Ev, w2Ev, eOd);
-            const int16x8_t hAtOd = FilterHorizAtG(cOd, cEv, eOd, nEv, neOd, sEv, seOd, n2Od, s2Od, wEv, e2Od);
-            const int16x8_t vAtOd = FilterVertAtG(cOd, nOd, sOd, nEv, neOd, sEv, seOd, n2Od, s2Od, wEv, e2Od);
+            int16x8_t gAtEv, dAtEv, hAtOd, vAtOd;
+            FilterAtRb(cEv, hEv, vEv, diagEv, h2Ev, v2Ev, &gAtEv, &dAtEv);
+            FilterAtG(cOd, hOd, vOd, diagOd, h2Od, v2Od, &hAtOd, &vAtOd);
             if (isRedRow) {
                 rEv = cEv;   gEv = gAtEv; bEv = dAtEv;
                 rOd = hAtOd; gOd = cOd;   bOd = vAtOd;
@@ -350,10 +357,9 @@ void SunxiIspDemosaicRowKernel(
                 rOd = vAtOd; gOd = cOd;   bOd = hAtOd;
             }
         } else {
-            const int16x8_t hAtEv = FilterHorizAtG(cEv, wEv, cOd, nwEv, nOd, swEv, sOd, n2Ev, s2Ev, w2Ev, eOd);
-            const int16x8_t vAtEv = FilterVertAtG(cEv, nEv, sEv, nwEv, nOd, swEv, sOd, n2Ev, s2Ev, w2Ev, eOd);
-            const int16x8_t gAtOd = FilterGAtRb(cOd, nOd, sOd, cEv, eOd, n2Od, s2Od, wEv, e2Od);
-            const int16x8_t dAtOd = FilterDiag(cOd, nEv, neOd, sEv, seOd, n2Od, s2Od, wEv, e2Od);
+            int16x8_t hAtEv, vAtEv, gAtOd, dAtOd;
+            FilterAtG(cEv, hEv, vEv, diagEv, h2Ev, v2Ev, &hAtEv, &vAtEv);
+            FilterAtRb(cOd, hOd, vOd, diagOd, h2Od, v2Od, &gAtOd, &dAtOd);
             if (isRedRow) {
                 rEv = hAtEv; gEv = cEv;   bEv = vAtEv;
                 rOd = cOd;   gOd = gAtOd; bOd = dAtOd;
@@ -364,33 +370,19 @@ void SunxiIspDemosaicRowKernel(
         }
 
         prevCEv = cEv; prevCOd = cOd; cEv = nextCEv; cOd = nextCOd;
-        prevNOd = nOd; nEv = nextNEv; nOd = nextNOd;
-        prevSOd = sOd; sEv = nextSEv; sOd = nextSOd;
+        prevVOd = vOd; vEv = nextVEv; vOd = nextVOd;
 
-        uint8x8_t yEv, uEv, vEv, yOd, uOd, vOd;
-        Rgb10ToYuv8Vec(rEv, gEv, bEv, enableCcm, useBt709, contrastQ8, brightOffset, srgbLut, &yEv, &uEv, &vEv);
-        Rgb10ToYuv8Vec(rOd, gOd, bOd, enableCcm, useBt709, contrastQ8, brightOffset, srgbLut, &yOd, &uOd, &vOd);
-
-        StoreInterleavedU8(dstYRow + x, yEv, yOd);
-        vst1_u8(dstURow + (x >> 1), vrhadd_u8(uEv, uOd));
-        vst1_u8(dstVRow + (x >> 1), vrhadd_u8(vEv, vOd));
+        Convert16(rEv, gEv, bEv, rOd, gOd, bOd,
+                  enableCcm, useBt709, contrastQ8, brightOffset, srgbLut,
+                  dstYRow + x, dstURow + (x >> 1), dstVRow + (x >> 1));
     }
 }
 
 static ISP_INLINE int16x8_t ApplyObLscGainNeon(
-    uint16x8_t raw, uint16x8_t vBlack, uint16x8_t vGain, uint16x8_t vMask10)
+    uint16x8_t raw, uint16x8_t vBlack, int16x8_t gainX4, uint16x8_t vMask10)
 {
-    const uint16x8_t lin = vqsubq_u16(raw, vBlack);
-    const uint16x4_t lo = vqrshrn_n_u32(vmull_u16(vget_low_u16(lin), vget_low_u16(vGain)), 8);
-    const uint16x4_t hi = vqrshrn_n_u32(vmull_u16(vget_high_u16(lin), vget_high_u16(vGain)), 8);
-    return vreinterpretq_s16_u16(vminq_u16(vcombine_u16(lo, hi), vMask10));
-}
-
-static ISP_INLINE uint16x8_t ScaleEffLscNeon(uint16x8_t vEff, uint16x8_t vLsc)
-{
-    const uint16x4_t lo = vqrshrn_n_u32(vmull_u16(vget_low_u16(vEff), vget_low_u16(vLsc)), 8);
-    const uint16x4_t hi = vqrshrn_n_u32(vmull_u16(vget_high_u16(vEff), vget_high_u16(vLsc)), 8);
-    return vcombine_u16(lo, hi);
+    const int16x8_t scaled = ApplyGainQ8(vqsubq_u16(raw, vBlack), gainX4);
+    return vminq_s16(scaled, vreinterpretq_s16_u16(vMask10));
 }
 
 static ISP_INLINE void Rgb10ToYuv8ScalarTail(
@@ -437,9 +429,9 @@ void SunxiIspDownscale3To2RowKernel(
     const int16x8_t vNegShift = vdupq_n_s16((int16_t)(-(int32_t)(shift & 15u)));
     const uint16x8_t vMask10 = vdupq_n_u16(0x03FFu);
     const uint16x8_t vBlack = vdupq_n_u16((uint16_t)blackLevel);
-    const uint16x8_t vEffR = vdupq_n_u16((uint16_t)effR);
-    const uint16x8_t vEffG = vdupq_n_u16((uint16_t)effG);
-    const uint16x8_t vEffB = vdupq_n_u16((uint16_t)effB);
+    const int16x8_t vEffR = vdupq_n_s16((int16_t)(effR << 2));
+    const int16x8_t vEffG = vdupq_n_s16((int16_t)(effG << 2));
+    const int16x8_t vEffB = vdupq_n_s16((int16_t)(effB << 2));
     const uint16x8_t vBaseLscY = vdupq_n_u16((uint16_t)baseLscY);
     static const uint16_t kEvenLane[8] = {
         0xFFFFu, 0u, 0xFFFFu, 0u, 0xFFFFu, 0u, 0xFFFFu, 0u
@@ -447,8 +439,10 @@ void SunxiIspDownscale3To2RowKernel(
     const uint16x8_t vEvenLaneMask = vld1q_u16(kEvenLane);
     const uint32_t ord = orderBits & 3u;
 
+    const uint32_t maxEff = SUNXI_ISP_NEON_MAX_GAIN_Q8(lscX != NULL);
+    const uint32_t vectorEnd = (effR <= maxEff && effG <= maxEff && effB <= maxEff) ? count : 0u;
     uint32_t x = 0u;
-    for (; x + 16u <= count; x += 16u) {
+    for (; x + 16u <= vectorEnd; x += 16u) {
         const uint32_t sx = (x >> 1) * 3u;
         const uint16x8x3_t rE = vld3q_u16(rowEvenY + sx);
         const uint16x8x3_t rO = vld3q_u16(rowOddY + sx);
@@ -485,18 +479,18 @@ void SunxiIspDownscale3To2RowKernel(
             rRawOd = p00Od; gRawOd = vrhaddq_u16(p01Od, p10Od); bRawOd = p11Od;
         }
 
-        uint16x8_t gREv = vEffR, gGEv = vEffG, gBEv = vEffB;
-        uint16x8_t gROd = vEffR, gGOd = vEffG, gBOd = vEffB;
+        int16x8_t gREv = vEffR, gGEv = vEffG, gBEv = vEffB;
+        int16x8_t gROd = vEffR, gGOd = vEffG, gBOd = vEffB;
         if (lscX != NULL) {
             const uint16x8x2_t lPair = vld2q_u16(lscX + x);
             const uint16x8_t lscEv = vaddq_u16(lPair.val[0], vBaseLscY);
             const uint16x8_t lscOd = vaddq_u16(lPair.val[1], vBaseLscY);
-            gREv = ScaleEffLscNeon(vEffR, lscEv);
-            gGEv = ScaleEffLscNeon(vEffG, lscEv);
-            gBEv = ScaleEffLscNeon(vEffB, lscEv);
-            gROd = ScaleEffLscNeon(vEffR, lscOd);
-            gGOd = ScaleEffLscNeon(vEffG, lscOd);
-            gBOd = ScaleEffLscNeon(vEffB, lscOd);
+            gREv = ScaleGainQ8(vEffR, lscEv);
+            gGEv = ScaleGainQ8(vEffG, lscEv);
+            gBEv = ScaleGainQ8(vEffB, lscEv);
+            gROd = ScaleGainQ8(vEffR, lscOd);
+            gGOd = ScaleGainQ8(vEffG, lscOd);
+            gBOd = ScaleGainQ8(vEffB, lscOd);
         }
 
         const int16x8_t r10Ev = ApplyObLscGainNeon(rRawEv, vBlack, gREv, vMask10);
@@ -506,13 +500,9 @@ void SunxiIspDownscale3To2RowKernel(
         const int16x8_t g10Od = ApplyObLscGainNeon(gRawOd, vBlack, gGOd, vMask10);
         const int16x8_t b10Od = ApplyObLscGainNeon(bRawOd, vBlack, gBOd, vMask10);
 
-        uint8x8_t yEv, uEv, vEv, yOd, uOd, vOd;
-        Rgb10ToYuv8Vec(r10Ev, g10Ev, b10Ev, enableCcm, useBt709, contrastQ8, brightOffset, srgbLut, &yEv, &uEv, &vEv);
-        Rgb10ToYuv8Vec(r10Od, g10Od, b10Od, enableCcm, useBt709, contrastQ8, brightOffset, srgbLut, &yOd, &uOd, &vOd);
-
-        StoreInterleavedU8(dstYRow + x, yEv, yOd);
-        vst1_u8(dstURow + (x >> 1), vrhadd_u8(uEv, uOd));
-        vst1_u8(dstVRow + (x >> 1), vrhadd_u8(vEv, vOd));
+        Convert16(r10Ev, g10Ev, b10Ev, r10Od, g10Od, b10Od,
+                  enableCcm, useBt709, contrastQ8, brightOffset, srgbLut,
+                  dstYRow + x, dstURow + (x >> 1), dstVRow + (x >> 1));
     }
 
     const uint32_t sh = shift & 15u;
@@ -566,28 +556,25 @@ void SunxiIspSharpenRowKernel(
         for (uint32_t i = 0u; i < count; ++i) dstY[i] = yCur[i];
         return;
     }
-    const int16x8_t vZero = vdupq_n_s16(0);
-    const int16x8_t vTwo = vdupq_n_s16(2);
     const int16x8_t vCoring = vdupq_n_s16((int16_t)coring);
+    const int16x8_t vNegCoring = vdupq_n_s16(-(int16_t)coring);
     const int16x8_t vMaxDet = vdupq_n_s16(48);
+    const int16x8_t vMinDet = vdupq_n_s16(-48);
     const int16x8_t vLo = vdupq_n_s16(16);
     const int16x8_t vHi = vdupq_n_s16(235);
     const int16_t sGain = (int16_t)(effSharpen > 512u ? 512u : effSharpen);
 
     uint32_t i = 0u;
     for (; i + 8u <= count; i += 8u) {
-        const int16x8_t up = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(yPrev + i)));
-        const int16x8_t dn = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(yNext + i)));
-        const int16x8_t lf = vreinterpretq_s16_u16(vmovl_u8(vld1_u8((yCur - 1) + i)));
-        const int16x8_t rt = vreinterpretq_s16_u16(vmovl_u8(vld1_u8((yCur + 1) + i)));
+        const uint16x8_t vertical = vaddl_u8(vld1_u8(yPrev + i), vld1_u8(yNext + i));
+        const uint16x8_t horizontal = vaddl_u8(vld1_u8(yCur + i - 1), vld1_u8(yCur + i + 1));
+        const int16x8_t blur = vreinterpretq_s16_u16(vrshrq_n_u16(vaddq_u16(vertical, horizontal), 2));
         const int16x8_t cur = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(yCur + i)));
-
-        const int16x8_t blur = vshrq_n_s16(vaddq_s16(vaddq_s16(vaddq_s16(up, dn), vaddq_s16(lf, rt)), vTwo), 2);
         const int16x8_t diff = vsubq_s16(cur, blur);
-        int16x8_t mag = vminq_s16(vmaxq_s16(vsubq_s16(vabsq_s16(diff), vCoring), vZero), vMaxDet);
-        const int16x8_t detail = vbslq_s16(vcltq_s16(diff, vZero), vnegq_s16(mag), mag);
-        const int16x8_t delta = vshrq_n_s16(vmulq_n_s16(detail, sGain), 7);
-        vst1_u8(dstY + i, vqmovun_s16(vmaxq_s16(vLo, vminq_s16(vHi, vaddq_s16(cur, delta)))));
+        const int16x8_t core = vmaxq_s16(vNegCoring, vminq_s16(diff, vCoring));
+        const int16x8_t det = vmaxq_s16(vMinDet, vminq_s16(vsubq_s16(diff, core), vMaxDet));
+        const int16x8_t y = vsraq_n_s16(cur, vmulq_n_s16(det, sGain), 7);
+        vst1_u8(dstY + i, vqmovun_s16(vmaxq_s16(vLo, vminq_s16(vHi, y))));
     }
 
     for (; i < count; ++i) {
@@ -608,81 +595,52 @@ void SunxiIspSharpenRowKernel(
     }
 }
 
+static ISP_INLINE uint8x8_t Chroma8(const uint8_t *a, const uint8_t *b, int16_t gain, int32_t satQ8)
+{
+    const uint8x8_t center = vrhadd_u8(vld1_u8(a), vld1_u8(b));
+    int16x8_t c = vreinterpretq_s16_u16(vmovl_u8(center));
+    if (gain) {
+        const uint8x8_t left = vrhadd_u8(vld1_u8(a - 1), vld1_u8(b - 1));
+        const uint8x8_t right = vrhadd_u8(vld1_u8(a + 1), vld1_u8(b + 1));
+        /* floor((left + 2*center + right + 2) / 4) exactly. */
+        const uint8x8_t smooth = vrhadd_u8(vhadd_u8(left, right), center);
+        const int16x8_t delta = vreinterpretq_s16_u16(vsubl_u8(smooth, center));
+        c = vrsraq_n_s16(c, vmulq_n_s16(delta, gain), 8);
+    }
+    if (satQ8 != 256) {
+        const int16x8_t mid = vdupq_n_s16(128);
+        const int16x8_t d = vshlq_n_s16(vsubq_s16(c, mid), 2);
+        c = vaddq_s16(mid, vqrdmulhq_s16(d, vdupq_n_s16((int16_t)(satQ8 * 32))));
+        c = vmaxq_s16(vdupq_n_s16(16), vminq_s16(vdupq_n_s16(240), c));
+    }
+    return vqmovun_s16(c);
+}
+
+static ISP_INLINE uint8_t ChromaTail(const uint8_t *a, const uint8_t *b, int16_t gain, int32_t satQ8)
+{
+    int32_t c = (a[0] + b[0] + 1) >> 1;
+    if (gain) {
+        const int32_t left = (a[-1] + b[-1] + 1) >> 1, right = (a[1] + b[1] + 1) >> 1;
+        const int32_t smooth = (left + 2 * c + right + 2) >> 2;
+        c += KernelArithShiftRight32((smooth - c) * gain + 128, 8u);
+    }
+    return KernelClampU8Range(128 + KernelArithShiftRight32((c - 128) * satQ8 + 128, 8u), 16, 240);
+}
+
 void SunxiIspChromaRowKernel(
     const uint8_t *uRow0, const uint8_t *uRow1,
     const uint8_t *vRow0, const uint8_t *vRow1,
     uint8_t *dstUv, uint32_t chromaCount, uint32_t effChroma, int32_t satQ8)
 {
-    uint8_t uAvg[144], vAvg[144];
-    const uint32_t total = chromaCount + 2u;
-
-    uint32_t k = 0u;
-    for (; k + 16u <= total; k += 16u) {
-        vst1q_u8(uAvg + k, vrhaddq_u8(vld1q_u8((uRow0 - 1) + k), vld1q_u8((uRow1 - 1) + k)));
-        vst1q_u8(vAvg + k, vrhaddq_u8(vld1q_u8((vRow0 - 1) + k), vld1q_u8((vRow1 - 1) + k)));
-    }
-    for (; k < total; ++k) {
-        uAvg[k] = (uint8_t)(((uint32_t)((uRow0 - 1)[k]) + (uint32_t)((uRow1 - 1)[k]) + 1u) >> 1);
-        vAvg[k] = (uint8_t)(((uint32_t)((vRow0 - 1)[k]) + (uint32_t)((vRow1 - 1)[k]) + 1u) >> 1);
-    }
-
-    const int16x8_t vTwo = vdupq_n_s16(2);
-    const int16x8_t v128 = vdupq_n_s16(128);
-    const int16x8_t vLo = vdupq_n_s16(16);
-    const int16x8_t vHi = vdupq_n_s16(240);
-    const int16_t cGain = (int16_t)(effChroma > 256u ? 256u : effChroma);
-
+    const int16_t gain = (int16_t)(effChroma > 256u ? 256u : effChroma);
     uint32_t i = 0u;
     for (; i + 8u <= chromaCount; i += 8u) {
-        int16x8_t u16 = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(uAvg + i + 1u)));
-        int16x8_t v16 = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(vAvg + i + 1u)));
-
-        if (cGain > 0) {
-            const int16x8_t uL = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(uAvg + i)));
-            const int16x8_t uR = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(uAvg + i + 2u)));
-            const int16x8_t uFilt = vshrq_n_s16(
-                vaddq_s16(vaddq_s16(uL, uR), vaddq_s16(vshlq_n_s16(u16, 1), vTwo)), 2);
-            u16 = vaddq_s16(u16, vshrq_n_s16(vaddq_s16(vmulq_n_s16(vsubq_s16(uFilt, u16), cGain), v128), 8));
-
-            const int16x8_t vL = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(vAvg + i)));
-            const int16x8_t vR = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(vAvg + i + 2u)));
-            const int16x8_t vFilt = vshrq_n_s16(
-                vaddq_s16(vaddq_s16(vL, vR), vaddq_s16(vshlq_n_s16(v16, 1), vTwo)), 2);
-            v16 = vaddq_s16(v16, vshrq_n_s16(vaddq_s16(vmulq_n_s16(vsubq_s16(vFilt, v16), cGain), v128), 8));
-        }
-
-        if (satQ8 != 256) {
-            const int16x8_t du = vsubq_s16(u16, v128);
-            u16 = vaddq_s16(vcombine_s16(
-                vqrshrn_n_s32(vmull_n_s16(vget_low_s16(du), (int16_t)satQ8), 8),
-                vqrshrn_n_s32(vmull_n_s16(vget_high_s16(du), (int16_t)satQ8), 8)), v128);
-
-            const int16x8_t dv = vsubq_s16(v16, v128);
-            v16 = vaddq_s16(vcombine_s16(
-                vqrshrn_n_s32(vmull_n_s16(vget_low_s16(dv), (int16_t)satQ8), 8),
-                vqrshrn_n_s32(vmull_n_s16(vget_high_s16(dv), (int16_t)satQ8), 8)), v128);
-        }
-
-        const uint8x8_t u8 = vqmovun_s16(vmaxq_s16(vLo, vminq_s16(vHi, u16)));
-        const uint8x8_t v8 = vqmovun_s16(vmaxq_s16(vLo, vminq_s16(vHi, v16)));
-        StoreInterleavedU8(dstUv + (i << 1), u8, v8);
+        StoreInterleavedU8(dstUv + (i << 1), Chroma8(uRow0 + i, uRow1 + i, gain, satQ8),
+                           Chroma8(vRow0 + i, vRow1 + i, gain, satQ8));
     }
-
     for (; i < chromaCount; ++i) {
-        int32_t u = (int32_t)uAvg[i + 1u];
-        int32_t v = (int32_t)vAvg[i + 1u];
-        if (cGain > 0) {
-            const int32_t uFilt = ((int32_t)uAvg[i] + 2 * u + (int32_t)uAvg[i + 2u] + 2) >> 2;
-            const int32_t vFilt = ((int32_t)vAvg[i] + 2 * v + (int32_t)vAvg[i + 2u] + 2) >> 2;
-            u += KernelArithShiftRight32((uFilt - u) * (int32_t)cGain + 128, 8u);
-            v += KernelArithShiftRight32((vFilt - v) * (int32_t)cGain + 128, 8u);
-        }
-        if (satQ8 != 256) {
-            u = 128 + KernelArithShiftRight32((u - 128) * satQ8 + 128, 8u);
-            v = 128 + KernelArithShiftRight32((v - 128) * satQ8 + 128, 8u);
-        }
-        dstUv[i << 1]        = KernelClampU8Range(u, 16, 240);
-        dstUv[(i << 1) + 1u] = KernelClampU8Range(v, 16, 240);
+        dstUv[i << 1] = ChromaTail(uRow0 + i, uRow1 + i, gain, satQ8);
+        dstUv[(i << 1) + 1u] = ChromaTail(vRow0 + i, vRow1 + i, gain, satQ8);
     }
 }
 
