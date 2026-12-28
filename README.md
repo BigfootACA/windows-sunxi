@@ -55,7 +55,7 @@ Legend: ✅ Board-verified on A733 (A7Z / CM-A7) · 🚧 In progress / partially
 |---|---|---|---|---|
 | [`sunxi_cedar_ve`](drivers/sunxi_cedar_ve/) | `ACPI\RADXA900` / `901` | KMDF Cedar VE hardware decode (H.264/HEVC/VP8/VP9/VC-1/MPEG/MJPEG) + VE2 hardware encode (H.264/HEVC/MJPEG up to 4K, ARM64 + x86) | 🚧 | [Status Matrix](docs/en/status/sunxi_cedar_ve.md) |
 | [`sunxi_video_mft`](umd/sunxi_video_mft/) | System MFT (via GPU/VE INF) | Media Foundation HW decode & encode MFTs (ARM64 + x86 WOW64, zero-copy direct transcode) | ✅ | [Status Matrix](docs/en/status/sunxi_video_mft.md) |
-| [`sunxi_vivante_npu`](drivers/sunxi_vivante_npu/) | `ACPI\RADXA920` | WDDM ComputeAccelerator + UMD12 GPUVA + ONNX Runtime EP / Windows ML (INT8/FP16/FP32, MobileNetV2 0.186 s on A76) | 🚧 | [Status Matrix](docs/en/status/sunxi_vivante_npu.md) |
+| [`sunxi_vivante_npu`](drivers/sunxi_vivante_npu/) | `ACPI\RADXA920` | WDDM ComputeAccelerator + UMD12 GPUVA + ONNX Runtime EP / Windows ML (INT8/FP16/FP32, MobileNetV2 INT8) | 🚧 | [Status Matrix](docs/en/status/sunxi_vivante_npu.md) |
 | [`sunxi_deinterlacer`](drivers/sunxi_deinterlacer/) | `ACPI\RADXA940` | KMDF DI 3.x de-interlacer & TNR, wired to D3D11 VideoProcessorBlt | ✅ | [Status Matrix](docs/en/status/sunxi_deinterlacer.md) |
 | [`sunxi_g2d`](drivers/sunxi_g2d/) | `ACPI\RADXA910` | KMDF 2D graphics engine (fill/blit/blend/rotate/scale/CSC) | ✅ | [Status Matrix](docs/en/status/sunxi_g2d.md) |
 | [`sunxi_vin_camera`](drivers/sunxi_vin_camera/) | `ACPI\RADXA930` | KMDF / AVStream VIN & MIPI CSI-2 camera driver (IMX214 1080p/4K/13MP, integer Bayer10→NV12 ISP + 3A, IOMMU CSI) | ✅ | [Status Matrix](docs/en/status/sunxi_vin_camera.md) |

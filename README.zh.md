@@ -55,7 +55,7 @@
 |---|---|---|---|---|
 | [`sunxi_cedar_ve`](drivers/sunxi_cedar_ve/) | `ACPI\RADXA900` / `901` | KMDF Cedar VE 硬件解码（H.264/HEVC/VP8/VP9/VC-1/MPEG/MJPEG）+ VE2 硬件编码（H.264/HEVC/MJPEG 最高 4K，ARM64 + x86） | 🚧 | [详细状态](docs/zh/status/sunxi_cedar_ve.md) |
 | [`sunxi_video_mft`](umd/sunxi_video_mft/) | 系统 MFT（随 GPU/VE INF 注册） | Media Foundation 硬件解码与编码 MFT（ARM64 + x86 WOW64，支持显式零拷贝直连转码） | ✅ | [详细状态](docs/zh/status/sunxi_video_mft.md) |
-| [`sunxi_vivante_npu`](drivers/sunxi_vivante_npu/) | `ACPI\RADXA920` | WDDM ComputeAccelerator + UMD12 GPUVA + ONNX Runtime EP / Windows ML（INT8/FP16/FP32，MobileNetV2 A76 0.186 s） | 🚧 | [详细状态](docs/zh/status/sunxi_vivante_npu.md) |
+| [`sunxi_vivante_npu`](drivers/sunxi_vivante_npu/) | `ACPI\RADXA920` | WDDM ComputeAccelerator + UMD12 GPUVA + ONNX Runtime EP / Windows ML（INT8/FP16/FP32，MobileNetV2 INT8） | 🚧 | [详细状态](docs/zh/status/sunxi_vivante_npu.md) |
 | [`sunxi_deinterlacer`](drivers/sunxi_deinterlacer/) | `ACPI\RADXA940` | KMDF DI 3.x 硬件去交错与 TNR，联动 D3D11 VideoProcessorBlt | ✅ | [详细状态](docs/zh/status/sunxi_deinterlacer.md) |
 | [`sunxi_g2d`](drivers/sunxi_g2d/) | `ACPI\RADXA910` | KMDF 2D 图形引擎（填充 / Blit / 混合 / 旋转 / 缩放 / CSC） | ✅ | [详细状态](docs/zh/status/sunxi_g2d.md) |
 | [`sunxi_vin_camera`](drivers/sunxi_vin_camera/) | `ACPI\RADXA930` | KMDF / AVStream VIN 与 MIPI CSI-2 相机驱动（IMX214 1080p/4K/13MP、整数 Bayer10→NV12 ISP + 3A、IOMMU CSI） | ✅ | [详细状态](docs/zh/status/sunxi_vin_camera.md) |
