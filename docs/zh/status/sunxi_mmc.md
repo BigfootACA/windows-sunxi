@@ -27,3 +27,4 @@
 
 - SD 卡的供电同时供给板上其他电路，不能切断。曾切到 1.8 V 的卡会保持 1.8 V 直到整板断电；驱动通过 CMD6 识别这种卡，直接把主控 IO 切到 1.8 V，不再发送 CMD11。
 - eMMC 目前以高速模式运行，HS200 待继续标定。
+- `24.1.0.26`（已通过 GCC/Clang ASan/UBSan 宿主机单测，并完成 CM-A7 与 Cubie A7A 实机验证；A7Z 1.8 V UHS-I 复测待补）：加固 DIRQL/DISPATCH 中断掩码原子更新与 ISR 软件掩码过滤、`SdResetHost`/`SdSetPower` 复位与恢复路径的 SDCLK 门控与 IDMAC 软复位、采样延时抽头钳位（含未启用的 TM4 种子路径）与调谐软复位寄存器保护、PIO 超过 512 字节排空与错误恢复、eMMC `BUSTEST_W` 完成路径、`BusyWait` 重入与拔卡处理、原生卡检测热插拔状态清理、`VoltageArmed`/`VoltageUnknown` 异常清理以及多段 PnP 资源列表裁剪。CM-A7（`oem15.inf`）上 `RADXA210\0` 与 `\2`（eMMC 启动盘与副卡槽）均正常上线，32 MB 读写 SHA-256 校验一致且零存储错误；Cubie A7A（`oem135.inf`）冷启动正常（`Status=OK`），系统事件日志零报错。
