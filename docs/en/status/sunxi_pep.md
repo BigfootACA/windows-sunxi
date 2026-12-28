@@ -10,7 +10,7 @@
 | **Hardware ID / Binding** | `ACPI\RADXA001` |
 | **Windows Setup Class** | System (`{4d36e97d-e325-11ce-bfc1-08002be10318}`) |
 | **Driver Model** | WDM PoFx PEP (centralized clocks, resets, power domains, regulators & CPU/GPU/VE/DMC/NSI DVFS) |
-| **Verification** | Radxa Cubie A7Z & CM-A7 (core runtime component, stress-tested on hardware) |
+| **Verification** | Radxa Cubie A7Z, CM-A7 & Cubie A7A (core runtime component, stress-tested on hardware) |
 
 Legend: ✅ Board-verified · 🟡 Build-only / Partial · 🚧 In progress · ⏳ Planned · ⏸️ Paused
 
@@ -26,3 +26,4 @@ Legend: ✅ Board-verified · 🟡 Build-only / Partial · 🚧 In progress · �
 ## Known Limitations & Notes
 
 - PEP relies on firmware ACPI `_DSD` tables for OPP/PLL/domain topology.
+- `21.9.5.737` (host-verified and board-verified on CM-A7 & Cubie A7A): hardens clock gate, DMC/VE policy, ACPI parser and DPM unregister paths, fixes PPM `STOP`/`START` reset and regulator lock ordering, tightens GPU/DMC/G2D/VE/NPU concurrency and `StartPep` rollback guards. Cold-booted cleanly on CM-A7 (`oem17.inf`, 6 ACPI thermal zones `42.5–47.5 °C`, live DVFS verified on both little and big clusters `55.1% → 100.0%` / `0.0% → 100.0%`) and Cubie A7A (`oem137.inf`, 6 thermal zones `28.8–32.5 °C`, CPU `2002 MHz`) with zero System Event Log errors.
