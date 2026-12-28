@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: MIT
 """Check production MMC tuning and register selection with recorded FIFO patterns."""
 from pathlib import Path
+import os
+import shlex
 import subprocess
 import tempfile
 
@@ -77,7 +79,7 @@ fifo = r"""
 static ULONG pos,lo,hi,bad,seen;
 static int failReset;
 static ULONG broken; /* what a tap outside the window does: 0 wrong data, 1 no end, 2 an error flag */
-static ULONG resets, waits, clock;
+static ULONG resets, waits, clock, sampleWrites;
 static ULONG MmcRead(MMC_SLOT *s, ULONG reg) {
     assert(reg%4==0 && reg<sizeof(s->Mmio));
     if (reg==SmRint) {
@@ -103,10 +105,14 @@ static void MmcWrite(MMC_SLOT *s, ULONG reg, ULONG v) {
     }
     if (reg==SmGctrl && (v&GctrlSoftReset)) {
         /* What the host loses. */
-        s->Mmio[SmWidth/4]=s->Mmio[SmBlockSize/4]=s->Mmio[SmByteCount/4]=s->Mmio[SmThreshold/4]=0;
-        s->Mmio[SmCrcDetect/4]=s->Mmio[SmDriveDelay/4]=s->Mmio[SmSampleDelay/4]=s->Mmio[SmTiming/4]=0;
+        s->Mmio[SmTimeout/4]=s->Mmio[SmWidth/4]=s->Mmio[SmBlockSize/4]=s->Mmio[SmByteCount/4]=0;
+        s->Mmio[SmFifoTrigger/4]=s->Mmio[SmThreshold/4]=s->Mmio[SmCrcDetect/4]=s->Mmio[SmEmmcDdr/4]=0;
+        s->Mmio[SmDriveDelay/4]=s->Mmio[SmSampleDelay/4]=s->Mmio[SmStrobeDelay/4]=s->Mmio[SmTiming/4]=0;
         resets++;
         v&=~(GctrlSoftReset|GctrlFifoReset|GctrlDmaReset);
+    }
+    if (reg==SmSampleDelay && (v&BIT32(7))) {
+        sampleWrites++;
     }
     s->Mmio[reg/4]=v;
 }
@@ -197,18 +203,56 @@ int main(void) {
     MmcWrite(&s,SmBlockSize,512);MmcWrite(&s,SmByteCount,1024);
     lo=0;hi=11;bad=15;
     assert(TuneSd(&s)==0 && s.Sample==6);
+    /* SampleDelay clamps out-of-range taps/seeds to 63 (0x3f) instead of wrapping or corrupting bit 6. */
+    {
+        MMC_SLOT t=s;
+        t.Tm4=1; t.Tuned=0; t.Tm4Sm3[1]=0xff00u;
+        MmcWrite(&t,SmSampleDelay,0x10000);
+        ApplyTiming(&t,200000000);
+        assert(MmcRead(&t,SmSampleDelay)==(0x10000u|BIT32(7)|0x3fu));
+        t.Tm4Sm3[1]=0x4800u;
+        ApplyTiming(&t,200000000);
+        assert(MmcRead(&t,SmSampleDelay)==(0x10000u|BIT32(7)|0x3fu));
+        t.Tm4=0;
+        SampleDelay(&t,0xc5u);
+        assert(MmcRead(&t,SmSampleDelay)==(BIT32(7)|0x3fu));
+        SampleDelay(&t,0x48u);
+        assert(MmcRead(&t,SmSampleDelay)==(BIT32(7)|0x3fu));
+        /* SetReadThreshold disables when > 512 bytes (within FIFO depth minus RX trigger). */
+        SetReadThreshold(&t,512u);
+        assert(MmcRead(&t,SmThreshold)==((512u<<16)|1u));
+        SetReadThreshold(&t,516u);
+        assert(MmcRead(&t,SmThreshold)==0u);
+        SetReadThreshold(&t,0x1000u);
+        assert(MmcRead(&t,SmThreshold)==0u);
+    }
     /* A block that does not end, or ends with an error: the host is reset, keeps its
-     * settings, and the window is found all the same. */
+     * settings (including Timeout, FifoTrigger, StrobeDelay, EmmcDdr), and the window is found. */
     for (broken=1;broken<=2;broken++) {
         MMC_SLOT t=s;
         t.Tuned=0;resets=waits=0;
         MmcWrite(&t,SmDriveDelay,BIT32(16));
+        MmcWrite(&t,SmTimeout,0xffffff40u);
+        MmcWrite(&t,SmFifoTrigger,0x200700f8u);
+        MmcWrite(&t,SmStrobeDelay,0x85u);
+        MmcWrite(&t,SmEmmcDdr,0x1234u);
         assert(TuneSd(&t)==0 && t.Tuned && t.Sample==6 && !t.TuningFallback);
         assert(resets==52 && waits==52);
         assert(MmcRead(&t,SmWidth)==1 && MmcRead(&t,SmDriveDelay)==BIT32(16));
+        assert(MmcRead(&t,SmTimeout)==0xffffff40u && MmcRead(&t,SmFifoTrigger)==0x200700f8u);
+        assert(MmcRead(&t,SmStrobeDelay)==0x85u && MmcRead(&t,SmEmmcDdr)==0x1234u);
         assert(MmcRead(&t,SmBlockSize)==512 && MmcRead(&t,SmByteCount)==1024);
     }
-    broken=0;
+    /* If soft reset times out inside TuningReset, TuneSd aborts after tap 0 (1 sample write, not 64). */
+    {
+        MMC_SLOT t=s;
+        t.Tuned=0; t.RecoveryRequired=0;
+        MmcWrite(&t,SmSampleDelay,0);
+        lo=10; hi=25; broken=2; seen=0; failReset=1; resets=0; sampleWrites=0;
+        assert(TuneSd(&t)==STATUS_IO_TIMEOUT && !t.Tuned && t.RecoveryRequired);
+        assert(resets==1 && seen==1 && sampleWrites==1);
+        failReset=0; broken=0;
+    }
     /* No window: an SD card goes on at 50 MHz, and is not tuned again. */
     hi=10;s.RequestedHz=208000000;clock=0;
     assert(TuneSd(&s)==0 && !s.Tuned && s.TuningFallback && s.Speed==SdBusSpeedSDR25 && clock==208000000u);
@@ -265,9 +309,10 @@ source = ''.join([preamble, part(regs, '#define BIT32', '} MMC_VARIANT;'), '} MM
                   setclock[0], part(driver, '        if (Op->Parameters.FrequencyKhz', '    case SdSetVoltage:'), setclock[1],
                   uhs[uhs.index('static VOID TuningSettle'):],
                   part(driver, 'static ULONG ReportedBusHz', 'static VOID TraceBusState'), main])
+cc = shlex.split(os.environ.get('CC') or 'cc')
 with tempfile.TemporaryDirectory() as tmp:
     test = Path(tmp) / "tuning"
-    subprocess.run(['cc', '-x', 'c', '-std=c11', '-Wall', '-Wextra', '-Werror', '-Wno-unused-variable', '-O1',
+    subprocess.run([*cc, '-x', 'c', '-std=c11', '-Wall', '-Wextra', '-Werror', '-Wno-unused-variable', '-O1',
                     '-fsanitize=address,undefined', '-fno-sanitize-recover=all', '-', '-o', test],
                    input=source, text=True, check=True)
     subprocess.run([test], check=True)

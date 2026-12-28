@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: MIT
 """Run the miniport's descriptor allocation and BuildDma code with guarded storage."""
 from pathlib import Path
+import os
+import shlex
 import subprocess
 import tempfile
 
@@ -9,6 +11,7 @@ root = Path(__file__).resolve().parents[2] / 'drivers/sunxi_mmc'
 driver = (root / 'driver.c').read_text()
 requests = (root / 'requests.inc').read_text()
 limits = (root / 'smhc.h').read_text()
+platform = (root / 'platform.c').read_text()
 common = root.parents[1] / 'lib/sunxi_common'
 dma_header = (common / 'sunxi_dma_mem.h').read_text()
 dma_code = (common / 'sunxi_dma_mem.c').read_text()
@@ -27,14 +30,18 @@ types = r"""
 #include <stdlib.h>
 #include <string.h>
 typedef uint32_t ULONG, *PULONG;
+typedef uint8_t UCHAR;
 typedef uint64_t ULONGLONG;
 typedef size_t SIZE_T;
 typedef int NTSTATUS, BOOLEAN;
 typedef void VOID;
 typedef void *PVOID;
 typedef unsigned char *PUCHAR;
+typedef const char *PCSTR;
 typedef uintptr_t ULONG_PTR;
 typedef int64_t LONGLONG;
+typedef struct { PCSTR Compatible; const VOID *Data; } SUNXI_VARIANT;
+#define RTL_NUMBER_OF(a) (sizeof(a)/sizeof(*(a)))
 #define MAXULONGLONG UINT64_MAX
 #define MAXULONG_PTR UINTPTR_MAX
 #define RtlZeroMemory(p,n) memset(p,0,n)
@@ -74,8 +81,7 @@ struct Ops {
 struct Adapter { struct Ops *DmaOperations; };
 """
 mock = r"""
-typedef struct { ULONG DescriptorLimit; } MMC_VARIANT;
-typedef struct { MMC_VARIANT *Variant; ULONG AddressShift; SUNXI_DMA_ALLOCATION Descriptors; void *Pdo; } MMC_SLOT;
+typedef struct { const MMC_VARIANT *Variant; ULONG AddressShift; SUNXI_DMA_ALLOCATION Descriptors; void *Pdo; } MMC_SLOT;
 typedef struct { ULONG Version, InterfaceType, Master, Dma32BitAddresses, MaximumLength; } DEVICE_DESCRIPTION;
 static int refs, fail;
 static void *allocation;
@@ -145,9 +151,25 @@ static void exercise(MMC_SLOT *s, ULONG bytes, ULONG count, int bad) {
     for (size_t k=n*sizeof(*p);k<ring->Length;k++) assert(((unsigned char *)ring->CpuAddress)[k]==0xa5);
 }
 int main(void) {
-    const ULONG limits[]={2048,4096,8192,65536};
+    /* Validate production platform.c MmcVariants DescriptorLimit bounds against hardware buf_size width. */
+    for (unsigned i = 0; i < RTL_NUMBER_OF(MmcVariants); i++) {
+        const MMC_VARIANT *mv = MmcVariants[i].Data;
+        assert(mv->DescriptorLimit != 0 && (mv->DescriptorLimit & 3u) == 0);
+        if (strstr(MmcVariants[i].Compatible, "v5p6x")) {
+            assert(mv->DescriptorLimit <= 2048u);
+        } else if (strstr(MmcVariants[i].Compatible, "a100-emmc") ||
+                   strstr(MmcVariants[i].Compatible, "v4p6x") ||
+                   strstr(MmcVariants[i].Compatible, "v5p3x")) {
+            /* 13-bit hardware buf_size field (max 8192 = 0 encoding); keep strictly < 8192. */
+            assert(mv->DescriptorLimit <= 8188u);
+        } else {
+            /* 16-bit hardware buf_size field (max 65536 = 0 encoding); keep strictly < 65536. */
+            assert(mv->DescriptorLimit <= 65532u);
+        }
+    }
+    const ULONG limits[]={2048,4096,8192,32768};
     for (unsigned v=0;v<4;v++) {
-        MMC_VARIANT variant={limits[v]};
+        MMC_VARIANT variant={.DescriptorLimit=limits[v]};
         MMC_SLOT slot={.Variant=&variant,.AddressShift=v>=2?2:0};
         for (fail=1;fail<=5;fail++) {
             assert(AllocateDescriptors(&slot)<0);
@@ -166,6 +188,15 @@ int main(void) {
         assert(cap==(513u+(MMC_MAX_DATA-1)/limits[v])*16);
         sg.Elements[0]=(SCATTER_GATHER_ELEMENT){{0xfffff000},4096,0};
         exercise(&slot,4096,1,0);
+        /* Reject negative / >32-bit addresses and unaligned DescriptorLimit. */
+        sg.Elements[0]=(SCATTER_GATHER_ELEMENT){{-4096LL},4096,0};
+        exercise(&slot,4096,1,1);
+        sg.Elements[0]=(SCATTER_GATHER_ELEMENT){{0xfffffffcLL},8,0};
+        exercise(&slot,8,1,1);
+        variant.DescriptorLimit=limits[v]+2;
+        sg.Elements[0]=(SCATTER_GATHER_ELEMENT){{0x40000000},4096,0};
+        exercise(&slot,4096,1,1);
+        variant.DescriptorLimit=limits[v];
         exercise(&slot,4096,0,1);
         exercise(&slot,0,1,1);
         exercise(&slot,MMC_MAX_DATA+4,1,1);
@@ -220,17 +251,30 @@ int main(void) {
         }
         FreeDescriptors(&slot); FreeDescriptors(&slot); assert(!refs);
     }
-    printf("PASS %u IDMA chains, allocation failure and repeated cleanup\n",cases);
+    /* Reject invalid DescriptorLimit in AllocateDescriptors. */
+    {
+        MMC_VARIANT bad0={.DescriptorLimit=0}, bad2={.DescriptorLimit=4098};
+        MMC_SLOT s0={.Variant=&bad0}, s2={.Variant=&bad2};
+        assert(AllocateDescriptors(&s0)==STATUS_DEVICE_CONFIGURATION_ERROR);
+        assert(AllocateDescriptors(&s2)==STATUS_DEVICE_CONFIGURATION_ERROR);
+        assert(!refs);
+    }
+    printf("PASS %u IDMA chains, %zu production variants, allocation failure and repeated cleanup\n",
+           cases, RTL_NUMBER_OF(MmcVariants));
 }
 """
 code = ''.join([types, dma_header[dma_header.index('// Non-owning'):],
-                dma_code[dma_code.index('static BOOLEAN ValidParameters'):], mock,
+                dma_code[dma_code.index('static BOOLEAN ValidParameters'):],
+                part(limits, 'typedef struct {\n    ULONG FifoOffset;', '} MMC_VARIANT;'), '} MMC_VARIANT;\n',
+                part(platform, 'static const MMC_VARIANT Vendor46', 'static NTSTATUS ReadInteger'),
+                mock,
                 part(limits, '#define MMC_MAX_BLOCK_SIZE', '#define MMC_ACPI_PATH'),
                 part(driver, 'typedef struct {\n    ULONG Flags, Bytes, Buffer, Next;', 'static NTSTATUS Initialize('),
                 part(requests, '#define IDMA_CHAIN', '#define MMC_COMMAND_DEADLINE'),
                 part(requests, 'static NTSTATUS BuildDma(', 'static VOID MovePio('), main])
+cc = shlex.split(os.environ.get('CC') or 'cc')
 with tempfile.TemporaryDirectory() as tmp:
     exe = Path(tmp)/'mmc-test'
-    subprocess.run(['cc','-x','c','-std=c11','-O1','-fsanitize=address,undefined','-fno-sanitize-recover=all',
+    subprocess.run([*cc,'-x','c','-std=c11','-O1','-fsanitize=address,undefined','-fno-sanitize-recover=all',
                     '-Wall','-Wextra','-Werror','-','-o',exe],input=code,text=True,check=True)
     subprocess.run([exe],check=True)
