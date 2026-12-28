@@ -29,6 +29,8 @@ EVT_SPB_TARGET_CONNECT SpiTargetConnect;
 EVT_SPB_CONTROLLER_READ SpiOnRead;
 EVT_SPB_CONTROLLER_WRITE SpiOnWrite;
 EVT_SPB_CONTROLLER_SEQUENCE SpiOnSequence;
+EVT_SPB_CONTROLLER_OTHER SpiOnOther;
+EVT_WDF_IO_IN_CALLER_CONTEXT SpiCapture;
 
 NTSTATUS
 DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING RegistryPath)
@@ -121,6 +123,7 @@ SpiDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT DeviceInit)
     if (NT_SUCCESS(status)) {
         WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attributes, SPI_TARGET);
         SpbControllerSetTargetAttributes(device, &attributes);
+        SpbControllerSetIoOtherCallback(device, SpiOnOther, SpiCapture);
     }
     return status;
 }
@@ -136,7 +139,7 @@ SpiPrepareHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST Raw, _In_ WDFCMRESLI
     SUNXI_ARG clockArg = NULL;
     const SUNXI_VARIANT *match = NULL;
     ULONGLONG clockHz = 0;
-    ULONGLONG inputHz = 0;
+    ULONGLONG csMask = 0;
     NTSTATUS status;
 
     UNREFERENCED_PARAMETER(Raw);
@@ -161,11 +164,11 @@ SpiPrepareHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST Raw, _In_ WDFCMRESLI
     if (NT_SUCCESS(status)) {
         status = SunxiProperty(dsd, "sunxi,spi-cs-mask", &clockArg);
     }
-    if (NT_SUCCESS(status)) status = SunxiInteger(clockArg, &inputHz);
-    if (NT_SUCCESS(status) && (clockHz < 187500 || clockHz > 150000000 ||
-        !inputHz || inputHz > 15 || memory->u.Memory.Length != 0x1000 ||
+    if (NT_SUCCESS(status)) status = SunxiInteger(clockArg, &csMask);
+    if (NT_SUCCESS(status) && (clockHz < SPI_MIN_CLOCK || clockHz > SPI_MAX_CLOCK ||
+        !csMask || csMask > 15 || memory->u.Memory.Length != 0x1000 ||
         WdfCmResourceListGetCount(Translated) != 2)) status = STATUS_DEVICE_CONFIGURATION_ERROR;
-    if (NT_SUCCESS(status)) { spi->Clock = (ULONG)clockHz; spi->Mask = (ULONG)inputHz; }
+    if (NT_SUCCESS(status)) { spi->Clock = (ULONG)clockHz; spi->Mask = (ULONG)csMask; }
     ExFreePool(dsd);
     if (!NT_SUCCESS(status)) {
         return status;
@@ -185,6 +188,8 @@ SpiReleaseHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST Translated)
 {
     SPI_DEVICE *spi = SpiGetDevice(Device);
     UNREFERENCED_PARAMETER(Translated);
+    InterlockedExchange(&spi->Online, 0);
+    WdfWorkItemFlush(spi->WorkItem);
     if (spi->Registers.Base != NULL) {
         MmUnmapIoSpace(spi->Registers.Base, spi->Registers.Length);
         spi->Registers.Base = NULL;
@@ -207,9 +212,9 @@ SpiD0Exit(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STATE TargetState)
 {
     SPI_DEVICE *spi = SpiGetDevice(Device);
     UNREFERENCED_PARAMETER(TargetState);
+    InterlockedExchange(&spi->Online, 0);
     WdfWorkItemFlush(spi->WorkItem);
-    SpiPower(spi, FALSE);
-    return STATUS_SUCCESS;
+    return SpiPower(spi, FALSE);
 }
 
 NTSTATUS
@@ -229,28 +234,47 @@ SpiTargetConnect(_In_ WDFDEVICE Device, _In_ SPBTARGET Target)
     }
     RtlCopyMemory(&descriptor, connection->ConnectionProperties, sizeof(descriptor));
     if (descriptor.Header.SerialBusType != 2 || descriptor.Header.TypeDataLength < 9 ||
-        (descriptor.Header.GeneralFlags & 1) || (descriptor.Header.TypeSpecificFlags & ~2u) ||
-        descriptor.Speed != spi->Clock || descriptor.Bits != 8 || descriptor.Phase > 1 ||
-        descriptor.Polarity > 1 || descriptor.Select > 3 || !(spi->Mask & (1u << descriptor.Select)))
+        descriptor.Header.TypeDataLength > connection->PropertiesLength - sizeof(descriptor.Header) ||
+        (descriptor.Header.GeneralFlags & 1) || (descriptor.Header.TypeSpecificFlags & ~2u))
         return STATUS_NOT_SUPPORTED;
-    target->Tcr = (descriptor.Select << 4) | 0x40 | descriptor.Phase | (descriptor.Polarity << 1);
-    target->High = !!(descriptor.Header.TypeSpecificFlags & 2);
-    if (!target->High) target->Tcr |= 4;
-    return STATUS_SUCCESS;
+    return SpiConfigureTarget(spi, target, descriptor.Speed, descriptor.Bits, descriptor.Phase,
+                              descriptor.Polarity, descriptor.Select,
+                              (descriptor.Header.TypeSpecificFlags & 2u) != 0);
 }
+
+/* SpbCx treats FULL_DUPLEX as a custom IOCTL. Capture the transfer list
+ * before leaving the caller's address space, then use the serialized queue. */
+VOID SpiCapture(_In_ WDFDEVICE Device, _In_ WDFREQUEST Request)
+{
+    WDF_REQUEST_PARAMETERS params;
+    NTSTATUS status = STATUS_NOT_SUPPORTED;
+    WDF_REQUEST_PARAMETERS_INIT(&params);
+    WdfRequestGetParameters(Request, &params);
+    if ((params.Type == WdfRequestTypeDeviceControl || params.Type == WdfRequestTypeDeviceControlInternal) &&
+        params.Parameters.DeviceIoControl.IoControlCode == IOCTL_SPB_FULL_DUPLEX) {
+        status = SpbRequestCaptureIoOtherTransferList((SPBREQUEST)Request);
+        if (NT_SUCCESS(status)) status = WdfDeviceEnqueueRequest(Device, Request);
+    }
+    if (!NT_SUCCESS(status)) WdfRequestComplete(Request, status);
+}
+
 static
 VOID
-SpiSubmit(_In_ WDFDEVICE Device, _In_ SPBTARGET Target, _In_ SPBREQUEST Request, ULONG Count)
+SpiSubmit(_In_ WDFDEVICE Device, _In_ SPBTARGET Target, _In_ SPBREQUEST Request, ULONG Count, BOOLEAN Duplex)
 {
     SPI_DEVICE *spi = SpiGetDevice(Device);
     SPB_REQUEST_PARAMETERS parameters;
     SPB_REQUEST_PARAMETERS_INIT(&parameters);
     SpbRequestGetParameters(Request, &parameters);
+    if (!InterlockedCompareExchange(&spi->Online, 0, 0)) {
+        SpbRequestComplete(Request, STATUS_DEVICE_NOT_READY);
+        return;
+    }
     if (parameters.Position != SpbRequestSequencePositionSingle) {
         SpbRequestComplete(Request, STATUS_NOT_SUPPORTED);
         return;
     }
-    if (Count == 0 || Count > SPI_MAX_TRANSFERS) {
+    if (!Count || Count > SPI_MAX_TRANSFERS || (Duplex && parameters.SequenceTransferCount != 2u)) {
         SpbRequestComplete(Request, STATUS_INVALID_PARAMETER);
         return;
     }
@@ -258,6 +282,7 @@ SpiSubmit(_In_ WDFDEVICE Device, _In_ SPBTARGET Target, _In_ SPBREQUEST Request,
     // Only one request is dispatched by the sequential SpbCx controller queue.
     spi->Request = Request;
     spi->Target = *SpiGetTarget(Target);
+    spi->Duplex = Duplex;
     spi->TransferCount = Count;
     WdfWorkItemEnqueue(spi->WorkItem);
 }
@@ -266,36 +291,52 @@ VOID
 SpiOnRead(_In_ WDFDEVICE Device, _In_ SPBTARGET Target, _In_ SPBREQUEST Request, _In_ size_t Length)
 {
     UNREFERENCED_PARAMETER(Length);
-    SpiSubmit(Device, Target, Request, 1);
+    SpiSubmit(Device, Target, Request, 1, FALSE);
 }
 
 VOID
 SpiOnWrite(_In_ WDFDEVICE Device, _In_ SPBTARGET Target, _In_ SPBREQUEST Request, _In_ size_t Length)
 {
     UNREFERENCED_PARAMETER(Length);
-    SpiSubmit(Device, Target, Request, 1);
+    SpiSubmit(Device, Target, Request, 1, FALSE);
 }
 
 VOID
 SpiOnSequence(_In_ WDFDEVICE Device, _In_ SPBTARGET Target, _In_ SPBREQUEST Request,
     _In_ ULONG TransferCount)
 {
-    SpiSubmit(Device, Target, Request, TransferCount);
+    SpiSubmit(Device, Target, Request, TransferCount, FALSE);
+}
+
+VOID
+SpiOnOther(_In_ WDFDEVICE Device, _In_ SPBTARGET Target, _In_ SPBREQUEST Request,
+           _In_ size_t OutputBufferLength, _In_ size_t InputBufferLength, _In_ ULONG IoControlCode)
+{
+    UNREFERENCED_PARAMETER(OutputBufferLength);
+    UNREFERENCED_PARAMETER(InputBufferLength);
+    if (IoControlCode != IOCTL_SPB_FULL_DUPLEX) {
+        SpbRequestComplete(Request, STATUS_NOT_SUPPORTED);
+        return;
+    }
+    SpiSubmit(Device, Target, Request, 2, TRUE);
 }
 
 NTSTATUS
-SpiValidateRequest(_In_ SPBREQUEST Request, ULONG Count)
+SpiValidateRequest(_In_ SPBREQUEST Request, ULONG Count, BOOLEAN Duplex)
 {
     SIZE_T total = 0;
+    if (!Count || Count > SPI_MAX_TRANSFERS || (Duplex && Count != 2)) return STATUS_INVALID_PARAMETER;
     for (ULONG index = 0; index < Count; ++index) {
         SPB_TRANSFER_DESCRIPTOR transfer;
         PMDL mdl;
         SIZE_T remaining;
         SPB_TRANSFER_DESCRIPTOR_INIT(&transfer);
         SpbRequestGetTransferParameters(Request, index, &transfer, &mdl);
+        if (Duplex && transfer.Direction != (index ? SpbTransferDirectionFromDevice : SpbTransferDirectionToDevice))
+            return STATUS_INVALID_PARAMETER;
         if ((transfer.Direction != SpbTransferDirectionFromDevice &&
              transfer.Direction != SpbTransferDirectionToDevice) ||
-            transfer.TransferLength == 0 || transfer.TransferLength > SPI_MAX_BYTES - total ||
+            transfer.TransferLength == 0 || transfer.TransferLength > SPI_MAX_BYTES - (Duplex ? 0u : total) ||
             transfer.DelayInUs > SPI_MAX_DELAY_US) {
             return STATUS_INVALID_PARAMETER;
         }
