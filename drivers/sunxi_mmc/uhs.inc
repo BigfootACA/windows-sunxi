@@ -38,13 +38,15 @@ static ULONG SpeedLimit(SDPORT_BUS_SPEED speed)
 
 static VOID SetReadThreshold(MMC_SLOT *s, ULONG bytes)
 {
-    // SDR50/104 cannot pause mid-block. Wait for space for a complete block.
+    // SDR50/104 cannot pause mid-block. Wait for space for a complete block,
+    // bounded to 512 bytes (within FIFO depth minus RX trigger; BSP SDXC_CARD_RD_THLD_SIZE).
     ULONG v = MmcRead(s, SmThreshold) & ~0x0fff0001UL;
-    MmcWrite(s, SmThreshold, bytes ? v | (bytes << 16) | 1 : v);
+    MmcWrite(s, SmThreshold, (bytes && bytes <= 512u) ? v | (bytes << 16) | 1u : v);
 }
 
 static VOID SampleDelay(MMC_SLOT *s, ULONG tap)
 {
+    if (tap > 0x3fu) tap = 0x3fu;
     if (s->Tm4) {
         // TM4 phase and CRC mode are already set while the bus clock is gated.
         MmcWrite(s, SmSampleDelay, (MmcRead(s, SmSampleDelay) & ~0x3fu) | BIT32(7) | tap);
@@ -69,7 +71,7 @@ static VOID ApplyTiming(MMC_SLOT *s, ULONG hz)
     BOOLEAN high = hz > 26000000 && hz <= 52000000;
     ULONG drive = MmcRead(s, SmDriveDelay) & ~(BIT32(16) | BIT32(17));
     ULONG phase = MmcRead(s, SmTiming) & ~(TimingNew | 0x330u);
-    ULONG control = MmcRead(s, SmGctrl) & ~GctrlDdr;
+    ULONG control = MmcRead(s, SmGctrl) & ~(GctrlDdr | GctrlSoftReset | GctrlFifoReset | GctrlDmaReset);
     if (s->Speed == SdBusSpeedDDR50) control |= GctrlDdr;
     MmcWrite(s, SmGctrl, control);
     MmcWrite(s, SmDriveDelay, drive | BIT32(16) | (high ? BIT32(17) : 0));
@@ -182,11 +184,12 @@ static VOID TuningSettle(VOID)
 // alone does not end that: every later sample point then fails too. Reset the
 // host and put back what the reset loses, as SunxiSmhcDxe does. The clock of
 // the card runs on, so the card can finish.
-static VOID TuningReset(MMC_SLOT *s, ULONG raw, ULONG words, MMC_TUNING_FAILURES *f)
+static BOOLEAN TuningReset(MMC_SLOT *s, ULONG raw, ULONG words, MMC_TUNING_FAILURES *f)
 {
     static const ULONG Kept[] = {
-        SmWidth, SmBlockSize, SmByteCount, SmThreshold, SmCrcDetect,
-        SmDriveDelay, SmSampleDelay, SmTiming
+        SmTimeout, SmWidth, SmBlockSize, SmByteCount, SmFifoTrigger,
+        SmThreshold, SmCrcDetect, SmEmmcDdr, SmDriveDelay, SmSampleDelay,
+        SmStrobeDelay, SmTiming
     };
     ULONG value[RTL_NUMBER_OF(Kept)];
     const ULONG bits = GctrlSoftReset | GctrlFifoReset | GctrlDmaReset;
@@ -199,20 +202,21 @@ static VOID TuningReset(MMC_SLOT *s, ULONG raw, ULONG words, MMC_TUNING_FAILURES
     if (raw & MMC_INT_ERROR) ++f->Errors; else ++f->Late;
     for (ULONG i = 0; i < RTL_NUMBER_OF(Kept); ++i) value[i] = MmcRead(s, Kept[i]);
     MmcWrite(s, SmGctrl, MmcRead(s, SmGctrl) | bits);
-    (void)SunxiPoll32(&s->Mmio, SmGctrl, bits, 0, 10000);
+    if (!NT_SUCCESS(SunxiPoll32(&s->Mmio, SmGctrl, bits, 0, 10000))) return FALSE;
     for (ULONG i = 0; i < RTL_NUMBER_OF(Kept); ++i) MmcWrite(s, Kept[i], value[i]);
-    (void)MmcUpdateClock(s, FALSE);
+    if (!NT_SUCCESS(MmcUpdateClock(s, FALSE))) return FALSE;
     TuningSettle();
     MmcWrite(s, SmRint, MAXULONG & ~(IntSdio | MMC_INT_CARD));
+    return TRUE;
 }
 
-static BOOLEAN ReadTuningBlock(MMC_SLOT *s, BOOLEAN emmc8, MMC_TUNING_FAILURES *f)
+static BOOLEAN ReadTuningBlock(MMC_SLOT *s, BOOLEAN emmc8, MMC_TUNING_FAILURES *f, BOOLEAN *fatal)
 {
     ULONG i = 0;
     const ULONG *pattern = emmc8 ? MmcPattern : SdPattern;
     const ULONG words = emmc8 ? RTL_NUMBER_OF(MmcPattern) : RTL_NUMBER_OF(SdPattern);
     const ULONG cmdIdx = emmc8 ? 21u : 19u;
-    ULONG ctrl = (MmcRead(s, SmGctrl) & ~GctrlDma) | GctrlAhb;
+    ULONG ctrl = (MmcRead(s, SmGctrl) & ~(GctrlDma | GctrlSoftReset | GctrlFifoReset | GctrlDmaReset)) | GctrlAhb;
     MmcWrite(s, SmGctrl, ctrl | GctrlFifoReset);
     if (!NT_SUCCESS(SunxiPoll32(&s->Mmio, SmGctrl, GctrlFifoReset, 0, 100))) return FALSE;
     MmcWrite(s, SmRint, MAXULONG & ~(IntSdio | MMC_INT_CARD));
@@ -226,7 +230,7 @@ static BOOLEAN ReadTuningBlock(MMC_SLOT *s, BOOLEAN emmc8, MMC_TUNING_FAILURES *
     do {
         raw = MmcRead(s, SmRint);
         if (raw & MMC_INT_ERROR) {
-            TuningReset(s, raw, i, f);
+            if (!TuningReset(s, raw, i, f)) *fatal = TRUE;
             return FALSE;
         }
         if (i < words && !(MmcRead(s, SmStatus) & StatusFifoEmpty)) {
@@ -238,7 +242,7 @@ static BOOLEAN ReadTuningBlock(MMC_SLOT *s, BOOLEAN emmc8, MMC_TUNING_FAILURES *
             (raw & (IntCommandDone | IntDataDone)) == (IntCommandDone | IntDataDone))
             return match;
     } while (KeQueryInterruptTimePrecise(&counter) - start < 40000u);
-    TuningReset(s, raw, i, f);
+    if (!TuningReset(s, raw, i, f)) *fatal = TRUE;
     return FALSE;
 }
 
@@ -262,6 +266,7 @@ static NTSTATUS TuneSd(MMC_SLOT *s)
     ULONG threshold = MmcRead(s, SmThreshold);
     ULONG block = MmcRead(s, SmBlockSize), count = MmcRead(s, SmByteCount);
     ULONG best = 0, width = 0, run = 0;
+    BOOLEAN fatal = FALSE;
     MMC_TUNING_FAILURES failures = { 0 };
     NTSTATUS status = STATUS_IO_DEVICE_ERROR;
     s->Tuned = FALSE;
@@ -274,19 +279,29 @@ static NTSTATUS TuneSd(MMC_SLOT *s)
             break;
         }
         SampleDelay(s, tap);
-        if (ReadTuningBlock(s, emmc8, &failures) && ReadTuningBlock(s, emmc8, &failures)) {
+        if (ReadTuningBlock(s, emmc8, &failures, &fatal) &&
+            ReadTuningBlock(s, emmc8, &failures, &fatal)) {
             if (++run > width) {
                 width = run;
                 best = tap + 1 - run;
             }
         } else {
             run = 0;
+            if (fatal) {
+                s->RecoveryRequired = TRUE;
+                status = STATUS_IO_TIMEOUT;
+                break;
+            }
         }
     }
     ULONG center = best + width / 2;
-    if (status != STATUS_NO_MEDIA_IN_DEVICE && width >= 12) {
+    if (status == STATUS_IO_DEVICE_ERROR && width >= 12) {
         SampleDelay(s, center);
-        if (ReadTuningBlock(s, emmc8, &failures)) status = STATUS_SUCCESS;
+        if (ReadTuningBlock(s, emmc8, &failures, &fatal)) status = STATUS_SUCCESS;
+        else if (fatal) {
+            s->RecoveryRequired = TRUE;
+            status = STATUS_IO_TIMEOUT;
+        }
     }
     MmcWrite(s, SmThreshold, threshold);
     MmcWrite(s, SmGctrl, ctrl | GctrlFifoReset);
@@ -303,9 +318,14 @@ static NTSTATUS TuneSd(MMC_SLOT *s)
         s->Sample = center;
         s->Tuned = TRUE;
     } else {
+        ULONG clk = MmcRead(s, SmClock) & ~ClockMaskData0;
+        MmcWrite(s, SmClock, clk & ~ClockEnable);
+        (void)MmcUpdateClock(s, FALSE);
         MmcWrite(s, SmTiming, timing);
         MmcWrite(s, SmCrcDetect, crc);
         MmcWrite(s, SmSampleDelay, sample);
+        MmcWrite(s, SmClock, clk);
+        (void)MmcUpdateClock(s, FALSE);
     }
     if (status == STATUS_IO_DEVICE_ERROR && !emmc8) {
         // sdport gives the card up when tuning fails. SDR50 and SDR104 work

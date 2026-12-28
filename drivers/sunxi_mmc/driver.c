@@ -54,29 +54,41 @@ static ULONG StripConnections(_Inout_opt_ PCM_RESOURCE_LIST List, BOOLEAN KeepCa
 {
     ULONG removed = 0;
     if (!List) return 0;
-    PCM_FULL_RESOURCE_DESCRIPTOR full = List->List;
+    PUCHAR src = (PUCHAR)List->List;
+    PUCHAR dst = src;
     for (ULONG i = 0; i < List->Count; i++) {
-        PCM_PARTIAL_RESOURCE_LIST part = &full->PartialResourceList;
+        PCM_FULL_RESOURCE_DESCRIPTOR srcFull = (PCM_FULL_RESOURCE_DESCRIPTOR)src;
+        PCM_PARTIAL_RESOURCE_LIST srcPart = &srcFull->PartialResourceList;
+        ULONG origCount = srcPart->Count;
+        PUCHAR nextSrc = (PUCHAR)(srcPart->PartialDescriptors + origCount);
+        PCM_FULL_RESOURCE_DESCRIPTOR dstFull = (PCM_FULL_RESOURCE_DESCRIPTOR)dst;
+        if (dst != src) {
+            RtlMoveMemory(dstFull, srcFull,
+                FIELD_OFFSET(CM_FULL_RESOURCE_DESCRIPTOR, PartialResourceList) +
+                FIELD_OFFSET(CM_PARTIAL_RESOURCE_LIST, PartialDescriptors));
+        }
+        PCM_PARTIAL_RESOURCE_LIST dstPart = &dstFull->PartialResourceList;
         ULONG kept = 0, interrupts = 0, gpioIo = 0;
-        for (ULONG j = 0; j < part->Count; j++) {
-            PCM_PARTIAL_RESOURCE_DESCRIPTOR d = &part->PartialDescriptors[j];
-            TraceLoggingWrite(SunxiTrace,"DbgRes",TraceLoggingUInt32(d->Type,"Type"));
-            UCHAR type = d->Type;
+        for (ULONG j = 0; j < origCount; j++) {
+            CM_PARTIAL_RESOURCE_DESCRIPTOR desc = srcPart->PartialDescriptors[j];
+            TraceLoggingWrite(SunxiTrace,"DbgRes",TraceLoggingUInt32(desc.Type,"Type"));
+            UCHAR type = desc.Type;
             BOOLEAN keepIo = FALSE;
             if (type == CmResourceTypeInterrupt) interrupts++;
             if (type == CmResourceTypeConnection &&
-                d->u.Connection.Class == CM_RESOURCE_CONNECTION_CLASS_GPIO &&
-                d->u.Connection.Type == CM_RESOURCE_CONNECTION_TYPE_GPIO_IO)
+                desc.u.Connection.Class == CM_RESOURCE_CONNECTION_CLASS_GPIO &&
+                desc.u.Connection.Type == CM_RESOURCE_CONNECTION_TYPE_GPIO_IO)
                 keepIo = KeepCardDetect && ++gpioIo == 1;
             if ((type == CmResourceTypeInterrupt && interrupts > (KeepCardDetect ? 2u : 1u)) ||
                 (type == CmResourceTypeConnection && !keepIo)) {
                 removed++;
                 continue;
             }
-            part->PartialDescriptors[kept++] = part->PartialDescriptors[j];
+            dstPart->PartialDescriptors[kept++] = desc;
         }
-        part->Count = kept;
-        full = (PCM_FULL_RESOURCE_DESCRIPTOR)(part->PartialDescriptors + part->Count);
+        dstPart->Count = kept;
+        dst = (PUCHAR)(dstPart->PartialDescriptors + kept);
+        src = nextSrc;
     }
     return removed;
 }
@@ -84,7 +96,9 @@ static ULONG StripConnections(_Inout_opt_ PCM_RESOURCE_LIST List, BOOLEAN KeepCa
 static NTSTATUS MmcPnp(_In_ PDEVICE_OBJECT Device, _Inout_ PIRP Irp)
 {
     PIO_STACK_LOCATION stack = IoGetCurrentIrpStackLocation(Irp);
-    if (stack->MinorFunction == IRP_MN_START_DEVICE) {
+    if (stack->MinorFunction == IRP_MN_START_DEVICE &&
+        (stack->Parameters.StartDevice.AllocatedResources ||
+         stack->Parameters.StartDevice.AllocatedResourcesTranslated)) {
         PDEVICE_OBJECT pdo = IoGetDeviceAttachmentBaseRef(Device);
         BOOLEAN keep = MmcHasExternalCardDetect(pdo);
         ObDereferenceObject(pdo);
@@ -129,37 +143,63 @@ NTSTATUS DriverEntry(_In_ PDRIVER_OBJECT Driver, _In_ PUNICODE_STRING RegistryPa
 
 VOID MmcApplyInterrupts(MMC_SLOT *Slot)
 {
-    MmcWrite(Slot, SmImask, Slot->AsyncInterrupts | Slot->RequestInterrupts);
+    for (;;) {
+        ULONG mask = (ULONG)(InterlockedOr(&Slot->AsyncInterrupts, 0) |
+            InterlockedOr(&Slot->RequestInterrupts, 0));
+        MmcWrite(Slot, SmImask, mask);
+        KeMemoryBarrier();
+        ULONG after = (ULONG)(InterlockedOr(&Slot->AsyncInterrupts, 0) |
+            InterlockedOr(&Slot->RequestInterrupts, 0));
+        if (after == mask) break;
+    }
 }
 
 static NTSTATUS ResetController(MMC_SLOT *slot, ULONG bits)
 {
+    NTSTATUS status = STATUS_SUCCESS;
     MmcWrite(slot, SmIdie, 0);
     MmcWrite(slot, SmDmac, 0);
-    slot->RequestInterrupts = 0;
+    InterlockedExchange(&slot->RequestInterrupts, 0);
     slot->TransferDone = FALSE;
     slot->VoltageArmed = FALSE;
     slot->Dma = FALSE;
     MmcApplyInterrupts(slot);
     InvalidateInterruptResult(slot);
     MmcWrite(slot, SmGctrl, (MmcRead(slot, SmGctrl) & ~GctrlDma) | bits);
-    NTSTATUS status = SunxiPoll32(&slot->Mmio, SmGctrl, bits, 0, 10000);
-    if (!NT_SUCCESS(status)) return status;
+    NTSTATUS step = SunxiPoll32(&slot->Mmio, SmGctrl, bits, 0, 10000);
+    if (!NT_SUCCESS(step) && NT_SUCCESS(status)) status = step;
+    if (bits & (GctrlSoftReset | GctrlDmaReset)) {
+        MmcWrite(slot, SmDmac, DmacReset);
+        step = SunxiPoll32(&slot->Mmio, SmDmac, DmacReset, 0, 10000);
+        if (!NT_SUCCESS(step) && NT_SUCCESS(status)) status = step;
+    }
     MmcWrite(slot, SmRint, MAXULONG & ~(ULONG)(IntSdio | MMC_INT_CARD));
     MmcWrite(slot, SmIdst, 0x337);
     if (bits & GctrlSoftReset) {
         slot->Speed = SdBusSpeedNormal;
         slot->Tuned = FALSE;
+        slot->TuningFallback = FALSE;
+        slot->HsFallback = FALSE;
+        slot->ActualHz = 0;
+        slot->RequestedHz = 0;
+        if (MmcRead(slot, SmClock) & (ClockEnable | ClockMaskData0)) {
+            MmcWrite(slot, SmClock, MmcRead(slot, SmClock) & ~(ClockEnable | ClockMaskData0));
+            (void)MmcUpdateClock(slot, FALSE);
+        }
         MmcWrite(slot, SmTimeout, MAXULONG);
         MmcWrite(slot, SmFifoTrigger, slot->Variant->FifoTrigger);
         MmcWrite(slot, SmGctrl, GctrlInterrupt | GctrlAhb);
         MmcWrite(slot, SmWidth, 0);
+        if (slot->Variant->HasCalibration && slot->Variant->NewTiming) {
+            MmcWrite(slot, SmSampleDelay, MmcRead(slot, SmSampleDelay) & ~BIT32(7));
+            MmcWrite(slot, SmThreshold, MmcRead(slot, SmThreshold) & ~0x0fff0001UL);
+        }
         if (slot->Variant->NewTiming) {
             MmcWrite(slot, SmTiming, MmcRead(slot, SmTiming) | TimingNew);
         }
     }
     MmcApplyInterrupts(slot);
-    return STATUS_SUCCESS;
+    return status;
 }
 
 typedef struct {
@@ -223,7 +263,7 @@ static NTSTATUS Initialize(_In_ PVOID Extension, _In_ PHYSICAL_ADDRESS PhysicalB
     slot->Mmio.Base = VirtualBase;
     slot->Mmio.Length = Length;
     slot->Pdo = IoGetDeviceAttachmentBaseRef(port->Miniport->ConfigurationInfo.DeviceObject);
-    status = MmcReadFirmware(slot);
+    status = slot->Pdo ? MmcReadFirmware(slot) : STATUS_NO_SUCH_DEVICE;
     if (NT_SUCCESS(status)) status = AllocateDescriptors(slot);
     if (NT_SUCCESS(status)) status = ResetController(slot, GctrlSoftReset | GctrlFifoReset | GctrlDmaReset);
 
@@ -234,8 +274,10 @@ static NTSTATUS Initialize(_In_ PVOID Extension, _In_ PHYSICAL_ADDRESS PhysicalB
             ExDeleteTimer(slot->BusyTimer, TRUE, TRUE, NULL);
             slot->BusyTimer = NULL;
         }
-        ObDereferenceObject(slot->Pdo);
-        slot->Pdo = NULL;
+        if (slot->Pdo) {
+            ObDereferenceObject(slot->Pdo);
+            slot->Pdo = NULL;
+        }
     }
     TraceLoggingWrite(SunxiTrace,"DbgInit",TraceLoggingUInt32(MMC_DBG_SLOT,"Slot"),TraceLoggingHexInt32(status,"Status"),TraceLoggingUInt32(slot->InputHz,"InputHz"),TraceLoggingUInt32(slot->MaxHz,"MaxHz"),TraceLoggingUInt32(slot->BusWidth,"BusWidth"));
     return status;
@@ -246,12 +288,14 @@ static VOID Cleanup(_In_ PSD_MINIPORT Miniport)
     TraceLoggingWrite(SunxiTrace,"DbgCleanup",TraceLoggingUInt32(MMC_DBG_SLOT,"Slot"),TraceLoggingUInt32(Miniport->SlotCount,"SlotCount"));
     if (!Miniport->SlotCount || !Miniport->SlotExtensionList[0]) return;
     MMC_SLOT *slot = (MMC_SLOT *)Miniport->SlotExtensionList[0]->PrivateExtension;
-    MmcReleaseCardDetect(slot);
     if (slot->Pdo) {
         StopRequests(slot);
         FreeDescriptors(slot);
+        MmcReleaseCardDetect(slot);
         ObDereferenceObject(slot->Pdo);
         slot->Pdo = NULL;
+    } else {
+        MmcReleaseCardDetect(slot);
     }
 }
 
@@ -332,6 +376,30 @@ static VOID GetCapabilities(_In_ PVOID Extension, _Out_ PSDPORT_CAPABILITIES cap
     }
 }
 
+static VOID NoteCardPresence(MMC_SLOT *slot, BOOLEAN present)
+{
+    KIRQL irql;
+    KeAcquireSpinLock(&slot->RequestLock, &irql);
+    if (!present && slot->CdPresent && !slot->Stopping) {
+        // The timer DPC owns recovery and completion. Never call
+        // the passive GPIO provider from a request or timer DPC.
+        slot->TransferDone = FALSE;
+        slot->Tuned = FALSE;
+        slot->TuningFallback = FALSE;
+        slot->HsFallback = FALSE;
+        slot->CardAt18 = FALSE;          // no contact, no power
+        slot->VoltageArmed = FALSE;
+        if (slot->Current && NT_SUCCESS(slot->ResetStatus)) {
+            slot->ResetStatus = STATUS_NO_MEDIA_IN_DEVICE;
+            KeCancelTimer(&slot->RequestTimer);
+            if (slot->BusyTimer) ExCancelTimer(slot->BusyTimer, NULL);
+            KeInsertQueueDpc(&slot->RequestTimerDpc, NULL, NULL);
+        }
+    }
+    slot->CdPresent = present;
+    KeReleaseSpinLock(&slot->RequestLock, irql);
+}
+
 static BOOLEAN MmcCardPresent(_In_ PVOID Extension)
 {
     MMC_SLOT *slot = Extension;
@@ -349,33 +417,15 @@ static BOOLEAN MmcCardPresent(_In_ PVOID Extension)
             BOOLEAN present = FALSE;
             NTSTATUS status = MmcReadCardDetect(slot,&present);
             TraceLoggingWrite(SunxiTrace,"MmcCardDetectRead",TraceLoggingNTStatus(status,"Status"),TraceLoggingBoolean(present,"Present"));
-            if (NT_SUCCESS(status)) {
-                KIRQL irql;
-                KeAcquireSpinLock(&slot->RequestLock, &irql);
-                if (!present && slot->CdPresent && !slot->Stopping) {
-                    // The timer DPC owns recovery and completion. Never call
-                    // the passive GPIO provider from a request or timer DPC.
-                    slot->TransferDone = FALSE;
-                    slot->Tuned = FALSE;
-                    slot->HsFallback = FALSE;
-                    slot->CardAt18 = FALSE;          // no contact, no power
-                    slot->VoltageArmed = FALSE;
-                    if (slot->Current && NT_SUCCESS(slot->ResetStatus)) {
-                        slot->ResetStatus = STATUS_NO_MEDIA_IN_DEVICE;
-                        KeCancelTimer(&slot->RequestTimer);
-                        if (slot->BusyTimer) ExCancelTimer(slot->BusyTimer, NULL);
-                        KeInsertQueueDpc(&slot->RequestTimerDpc, NULL, NULL);
-                    }
-                }
-                slot->CdPresent = present;
-                KeReleaseSpinLock(&slot->RequestLock, irql);
-            }
+            if (NT_SUCCESS(status)) NoteCardPresence(slot, present);
         }
         return slot->CdPresent;
     }
     // A slot without any card detect (broken-cd) always counts as occupied.
     // DAT3 is no substitute: it carries data once the card uses four bits.
     p = !slot->NativeCardDetect || (MmcRead(slot, SmStatus) & StatusCardPresent) != 0;
+    if (slot->NativeCardDetect && KeGetCurrentIrql() <= DISPATCH_LEVEL)
+        NoteCardPresence(slot, p);
     TraceLoggingWrite(SunxiTrace,"DbgCd",TraceLoggingUInt32(p,"Present"));
     if (MMC_DBG_OK()) {
         ULONG slotNo = MMC_DBG_SLOT, present = p, nonRem = FALSE, native = slot->NativeCardDetect;
@@ -438,7 +488,11 @@ NTSTATUS MmcClock(MMC_SLOT *slot, ULONG hertz)
     }
     MmcWrite(slot, SmClock, control);
     NTSTATUS status = MmcUpdateClock(slot, FALSE);
-    if (!NT_SUCCESS(status) || hertz == 0) return status;
+    if (!NT_SUCCESS(status)) return status;
+    if (hertz == 0) {
+        slot->ActualHz = 0;
+        return STATUS_SUCCESS;
+    }
     if (slot->Variant->HasCalibration && slot->Variant->NewTiming) {
         ULONG actual = divisor ? base / (2 * divisor) : base;
         if (slot->ActualHz != actual) slot->Tuned = FALSE;
@@ -451,15 +505,23 @@ NTSTATUS MmcClock(MMC_SLOT *slot, ULONG hertz)
 
 static NTSTATUS RecoverController(MMC_SLOT *slot)
 {
-    ULONG clock = MmcRead(slot, SmClock);
+    ULONG clock = MmcRead(slot, SmClock) & ~ClockMaskData0;
     ULONG width = MmcRead(slot, SmWidth);
     SDPORT_BUS_SPEED speed = slot->Speed;
     BOOLEAN tuned = slot->Tuned;
+    BOOLEAN tuningFallback = slot->TuningFallback;
+    BOOLEAN hsFallback = slot->HsFallback;
+    ULONG actualHz = slot->ActualHz;
+    ULONG requestedHz = slot->RequestedHz;
     NTSTATUS status = ResetController(slot, GctrlSoftReset | GctrlFifoReset | GctrlDmaReset);
     if (NT_SUCCESS(status)) {
         MmcWrite(slot, SmWidth, width);
-        if (slot->Variant->HasCalibration && slot->Variant->NewTiming) {
-            slot->Speed = speed;
+        slot->Speed = speed;
+        slot->TuningFallback = tuningFallback;
+        slot->HsFallback = hsFallback;
+        slot->ActualHz = actualHz;
+        slot->RequestedHz = requestedHz;
+        if (slot->Variant->HasCalibration && slot->Variant->NewTiming && (clock & ClockEnable)) {
             slot->Tuned = tuned;
             ApplyTiming(slot, slot->ActualHz);
         }
@@ -489,7 +551,8 @@ static NTSTATUS BusOperationImpl(_In_ PVOID Extension, _In_ PSDPORT_BUS_OPERATIO
             status = ResetController(slot, bits);
         slot->RecoveryRequired = !NT_SUCCESS(status);
         if (slot->Current) {
-            slot->ResetStatus = NT_SUCCESS(status) ? STATUS_CANCELLED : status;
+            if (NT_SUCCESS(slot->ResetStatus))
+                slot->ResetStatus = NT_SUCCESS(status) ? STATUS_CANCELLED : status;
             KeCancelTimer(&slot->RequestTimer);
             if (slot->BusyTimer) ExCancelTimer(slot->BusyTimer, NULL);
             KeInsertQueueDpc(&slot->RequestTimerDpc, NULL, NULL);
@@ -513,13 +576,13 @@ static NTSTATUS BusOperationImpl(_In_ PVOID Extension, _In_ PSDPORT_BUS_OPERATIO
             Op->Parameters.Voltage == SdBusVoltageOff ? STATUS_SUCCESS : STATUS_NOT_SUPPORTED;
     case SdSetPower:
         if (Op->Parameters.PowerEnabled) return STATUS_SUCCESS;
-        if (MmcUhsCapable(slot)) {
-            slot->Tuned = FALSE;
-            slot->HsFallback = FALSE;
-            slot->VoltageArmed = FALSE;
-            slot->Speed = SdBusSpeedNormal;
-            slot->RequestedHz = 0;
-        }
+        slot->Tuned = FALSE;
+        slot->TuningFallback = FALSE;
+        slot->HsFallback = FALSE;
+        slot->VoltageArmed = FALSE;
+        slot->Speed = SdBusSpeedNormal;
+        slot->RequestedHz = 0;
+        slot->ActualHz = 0;
         return MmcClock(slot, 0);
     case SdSetBusWidth:
         if ((ULONG)Op->Parameters.BusWidth > slot->BusWidth) return STATUS_NOT_SUPPORTED;

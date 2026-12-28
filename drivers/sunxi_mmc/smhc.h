@@ -76,8 +76,8 @@ typedef struct {
     ULONG BusWidth;
     ULONG AddressShift;
     SUNXI_DMA_ALLOCATION Descriptors;
-    ULONG AsyncInterrupts;
-    ULONG RequestInterrupts;
+    volatile LONG AsyncInterrupts;
+    volatile LONG RequestInterrupts;
     ULONG VoltageBank;
     BOOLEAN NonRemovable;
     BOOLEAN Sdio;

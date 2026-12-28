@@ -46,7 +46,7 @@ static NTSTATUS BuildDma(MMC_SLOT *slot, const SDPORT_COMMAND *cmd, PULONG base)
     ULONG header = FIELD_OFFSET(SCATTER_GATHER_LIST, Elements);
     const SUNXI_DMA_RING *ring = &slot->Descriptors.Ring;
     const SIZE_T capacity = ring->Length / sizeof(IDMA_DESCRIPTOR);
-    if (!ring->CpuAddress || !capacity || !limit || !cmd->Length || cmd->Length > MMC_MAX_DATA ||
+    if (!ring->CpuAddress || !capacity || !limit || (limit & 3u) || !cmd->Length || cmd->Length > MMC_MAX_DATA ||
         !list || cmd->ScatterGatherListSize < header ||
         list->NumberOfElements == 0 ||
         list->NumberOfElements > (cmd->ScatterGatherListSize - header) / sizeof(list->Elements[0])) {
@@ -93,10 +93,11 @@ static NTSTATUS BuildDma(MMC_SLOT *slot, const SDPORT_COMMAND *cmd, PULONG base)
     return STATUS_SUCCESS;
 }
 
-static VOID MovePio(MMC_SLOT *slot, const SDPORT_COMMAND *cmd)
+static VOID MovePio(MMC_SLOT *slot, const SDPORT_COMMAND *cmd, BOOLEAN drain)
 {
     ULONG block = cmd->TransferDirection == SdTransferDirectionRead ? StatusFifoEmpty : StatusFifoFull;
-    for (ULONG words = 0; words < 128 && slot->DataOffset < cmd->Length; ++words) {
+    ULONG limit = drain ? ((cmd->Length - slot->DataOffset + 3u) / 4u) : 256u;
+    for (ULONG words = 0; words < limit && slot->DataOffset < cmd->Length; ++words) {
         if (MmcRead(slot, SmStatus) & block) break;
         ULONG word = 0;
         ULONG length = min(sizeof(word), cmd->Length - slot->DataOffset);
@@ -114,16 +115,19 @@ static VOID MovePio(MMC_SLOT *slot, const SDPORT_COMMAND *cmd)
 
 static VOID QuiesceTransfer(MMC_SLOT *slot)
 {
-    slot->RequestInterrupts = 0;
+    InterlockedExchange(&slot->RequestInterrupts, 0);
     MmcApplyInterrupts(slot);
     MmcWrite(slot, SmIdie, 0);
     if (slot->Dma) {
-        MmcWrite(slot, SmIdst, 0x337);
         MmcWrite(slot, SmDmac, DmacReset);
-        (void)SunxiPoll32(&slot->Mmio, SmDmac, DmacReset, 0, 10000);
+        if (!NT_SUCCESS(SunxiPoll32(&slot->Mmio, SmDmac, DmacReset, 0, 10000)))
+            slot->RecoveryRequired = TRUE;
         MmcWrite(slot, SmGctrl, MmcRead(slot, SmGctrl) | GctrlDmaReset | GctrlFifoReset);
-        (void)SunxiPoll32(&slot->Mmio, SmGctrl, GctrlDmaReset | GctrlFifoReset, 0, 10000);
-        MmcWrite(slot, SmGctrl, (MmcRead(slot, SmGctrl) & ~GctrlDma) | GctrlAhb);
+        if (!NT_SUCCESS(SunxiPoll32(&slot->Mmio, SmGctrl, GctrlDmaReset | GctrlFifoReset, 0, 10000)))
+            slot->RecoveryRequired = TRUE;
+        MmcWrite(slot, SmIdst, 0x337);
+        MmcWrite(slot, SmGctrl, (MmcRead(slot, SmGctrl) & ~(GctrlDma | GctrlSoftReset | GctrlFifoReset | GctrlDmaReset)) | GctrlAhb);
+        slot->Dma = FALSE;
     }
 }
 
@@ -163,9 +167,11 @@ static NTSTATUS StartCommand(MMC_SLOT *slot, PSDPORT_REQUEST Request)
     // next command (CMD23, CMD17...) at once; a card still in prg state does
     // not answer it. So a write completes only once DAT0 is released too.
     slot->BusyResponse = cmd->ResponseType == SdResponseTypeR1B || cmd->ResponseType == SdResponseTypeR5B ||
-        (cmd->TransferType >= SdTransferTypeSingleBlock && cmd->TransferDirection == SdTransferDirectionWrite);
+        (data && cmd->TransferType >= SdTransferTypeSingleBlock && cmd->TransferDirection == SdTransferDirectionWrite);
     slot->BusyWait = FALSE;
     slot->VoltageCommand = cmd->Index == 11 && cmd->Class != SdCommandClassApp &&
+        !slot->FixedIo18 && !slot->NonRemovable &&
+        (slot->UhsSdr50 || slot->UhsDdr50 || slot->UhsSdr104) &&
         slot->PmicPath[0] && slot->GpioPath[0] && (slot->RailName[0] || slot->Rail18[0]);
     if (slot->VoltageCommand) {
         slot->VoltageArmed = FALSE;
@@ -178,7 +184,7 @@ static NTSTATUS StartCommand(MMC_SLOT *slot, PSDPORT_REQUEST Request)
     if (slot->VoltageCommand) flags |= IntVoltageDone;
     if (data) {
         if (!cmd->BlockSize || !cmd->BlockCount || !cmd->Length || cmd->Length > MMC_MAX_DATA ||
-            cmd->Length != (ULONG)cmd->BlockSize * cmd->BlockCount ||
+            (ULONG)cmd->BlockSize * (ULONG)cmd->BlockCount != cmd->Length ||
             (cmd->TransferDirection != SdTransferDirectionRead &&
              cmd->TransferDirection != SdTransferDirectionWrite)) {
             ULONG len = cmd->Length, blocks = cmd->BlockCount, bsz = cmd->BlockSize, idx = cmd->Index;
@@ -221,13 +227,15 @@ static NTSTATUS StartCommand(MMC_SLOT *slot, PSDPORT_REQUEST Request)
             MmcWrite(slot, SmGctrl, MmcRead(slot, SmGctrl) | GctrlDmaReset | GctrlFifoReset);
             status = SunxiPoll32(&slot->Mmio, SmGctrl, GctrlDmaReset | GctrlFifoReset, 0, 10000);
             if (!NT_SUCCESS(status)) {
-                QuiesceTransfer(slot);
+                slot->RecoveryRequired = TRUE;
+                slot->Dma = FALSE;
                 return status;
             }
             MmcWrite(slot, SmDmac, DmacReset);
             status = SunxiPoll32(&slot->Mmio, SmDmac, DmacReset, 0, 10000);
             if (!NT_SUCCESS(status)) {
-                QuiesceTransfer(slot);
+                slot->RecoveryRequired = TRUE;
+                slot->Dma = FALSE;
                 return status;
             }
             MmcWrite(slot, SmIdst, 0x337);
@@ -238,8 +246,13 @@ static NTSTATUS StartCommand(MMC_SLOT *slot, PSDPORT_REQUEST Request)
                 (cmd->TransferDirection == SdTransferDirectionRead ? IdRx : IdTx));
         } else {
             MmcWrite(slot, SmFifoTrigger, 1);
-            MmcWrite(slot, SmGctrl, (MmcRead(slot, SmGctrl) & ~GctrlDma) | GctrlAhb);
-            if (cmd->TransferDirection == SdTransferDirectionWrite) MovePio(slot, cmd);
+            MmcWrite(slot, SmGctrl, (MmcRead(slot, SmGctrl) & ~GctrlDma) | GctrlAhb | GctrlFifoReset);
+            status = SunxiPoll32(&slot->Mmio, SmGctrl, GctrlFifoReset, 0, 10000);
+            if (!NT_SUCCESS(status)) {
+                slot->RecoveryRequired = TRUE;
+                return status;
+            }
+            if (cmd->TransferDirection == SdTransferDirectionWrite) MovePio(slot, cmd, FALSE);
             if (slot->DataOffset == cmd->Length) flags &= ~IntTxRequest;
         }
     }
@@ -251,7 +264,7 @@ static NTSTATUS StartCommand(MMC_SLOT *slot, PSDPORT_REQUEST Request)
     due.QuadPart = -(data || slot->BusyResponse ? MMC_TRANSFER_DEADLINE : MMC_COMMAND_DEADLINE);
     slot->RequestDeadline = KeQueryInterruptTime() + (ULONGLONG)(-due.QuadPart);
     KeSetTimer(&slot->RequestTimer, due, &slot->RequestTimerDpc);
-    slot->RequestInterrupts = flags;
+    InterlockedExchange(&slot->RequestInterrupts, (LONG)flags);
     MmcApplyInterrupts(slot);
     ULONG argument = cmd->Argument;
     if (cmd->Index == 0) slot->HsFallback = FALSE;
@@ -365,16 +378,17 @@ static BOOLEAN Interrupt(_In_ PVOID Extension, _Out_ PULONG Events, _Out_ PULONG
     ULONGLONG epoch = (ULONGLONG)InterlockedOr64(&slot->InterruptResult, 0) & ~MMC_INTERRUPT_BITS;
     ULONG raw = MmcRead(slot, SmMint);
     ULONG dma = MmcRead(slot, SmIdst) & MmcRead(slot, SmIdie);
-    *CardChange = (raw & MMC_INT_CARD) != 0;
-    *Sdio = (raw & IntSdio) != 0;
+    ULONG async = (ULONG)InterlockedOr(&slot->AsyncInterrupts, 0);
+    ULONG reqMask = (ULONG)InterlockedOr(&slot->RequestInterrupts, 0);
+    ULONG reqRaw = raw & reqMask & 0xffffu;
+    *CardChange = (raw & async & MMC_INT_CARD) != 0;
+    *Sdio = (raw & async & IntSdio) != 0;
     *Tuning = FALSE;
-    DecodeInterrupt(slot, raw, dma, Events, Errors);
+    DecodeInterrupt(slot, reqRaw, dma, Events, Errors);
     if (!raw && !dma) return FALSE;
-    LatchInterruptResult(slot, epoch, raw, dma);
-    if (*Sdio) {
-        slot->AsyncInterrupts &= ~IntSdio;
-        MmcApplyInterrupts(slot);
-    }
+    if (reqRaw || dma) LatchInterruptResult(slot, epoch, reqRaw, dma);
+    if (*Sdio) InterlockedAnd(&slot->AsyncInterrupts, (LONG)~(ULONG)IntSdio);
+    if (*Sdio || (raw & ~async & (IntSdio | MMC_INT_CARD))) MmcApplyInterrupts(slot);
     if (raw) MmcWrite(slot, SmRint, raw);
     if (dma) MmcWrite(slot, SmIdst, dma);
     return TRUE;
@@ -490,6 +504,9 @@ static VOID StopRequests(MMC_SLOT *slot)
     KIRQL irql;
     KeAcquireSpinLock(&slot->RequestLock, &irql);
     slot->Stopping = TRUE;
+    InterlockedExchange(&slot->AsyncInterrupts, 0);
+    InterlockedExchange(&slot->RequestInterrupts, 0);
+    MmcApplyInterrupts(slot);
     KeCancelTimer(&slot->RequestTimer);
     if (slot->BusyTimer) ExCancelTimer(slot->BusyTimer, NULL);
     if (slot->Current) {
@@ -510,6 +527,7 @@ static VOID RequestDpc(_In_ PVOID Extension, _Inout_ PSDPORT_REQUEST Request,
 {
     MMC_SLOT *slot = Extension;
     NTSTATUS status = STATUS_SUCCESS;
+    BOOLEAN busTestIgnored = FALSE;
     KIRQL irql;
     KeAcquireSpinLock(&slot->RequestLock, &irql);
     {
@@ -518,7 +536,7 @@ static VOID RequestDpc(_In_ PVOID Extension, _Inout_ PSDPORT_REQUEST Request,
         ULONG isCur = slot->Current == Request, rst = (ULONG)slot->ResetStatus;
         TraceLoggingWrite(SunxiTrace,"DbgDpc",TraceLoggingUInt32(slotNo,"Slot"),TraceLoggingUInt32(seq,"Seq"),TraceLoggingHexUInt32(ev,"Events"),TraceLoggingHexUInt32(er,"Errors"),TraceLoggingUInt32(isCur,"IsCurrent"),TraceLoggingHexInt32(rst,"ResetStatus"));
     }
-    if (slot->Current != Request || !NT_SUCCESS(slot->ResetStatus)) {
+    if (slot->Current != Request || !NT_SUCCESS(slot->ResetStatus) || slot->BusyWait) {
         KeReleaseSpinLock(&slot->RequestLock, irql);
         return;
     }
@@ -526,12 +544,15 @@ static VOID RequestDpc(_In_ PVOID Extension, _Inout_ PSDPORT_REQUEST Request,
     DecodeInterrupt(slot, flags & 0xffffu, flags >> 16, &Events, &Errors);
     // eMMC BUSTEST_W (CMD19, write): the card sends no CRC status token, so the
     // host always flags a data CRC/end bit error. Like Linux mmc_send_bus_test,
-    // ignore the write's data errors; sdport judges the width by CMD14's pattern.
-    // (SD's CMD19 is the tuning block, a read, and is not affected.)
-    if (Request->Command.Index == 19 && Request->Command.TransferDirection == SdTransferDirectionWrite &&
+    // ignore the write's data errors without killing pending completion IRQs;
+    // sdport judges the width by CMD14's pattern. (SD's CMD19 is a read.)
+    if (Request->Type == SdRequestTypeCommandWithTransfer &&
+        Request->Command.Class != SdCommandClassApp &&
+        Request->Command.Index == 19 &&
+        Request->Command.TransferDirection == SdTransferDirectionWrite &&
         Errors && !(Errors & ~(SDPORT_ERROR_DATA_CRC_ERROR | SDPORT_ERROR_DATA_END_BIT_ERROR))) {
         TraceLoggingWrite(SunxiTrace,"DbgBusTestW",TraceLoggingHexUInt32(Errors,"IgnoredErrors"),TraceLoggingHexUInt32(Events,"Events"));
-        ResetController(slot, GctrlFifoReset);
+        busTestIgnored = TRUE;
         Errors = 0;
         Events &= ~SDPORT_EVENT_ERROR;
     }
@@ -543,9 +564,9 @@ static VOID RequestDpc(_In_ PVOID Extension, _Inout_ PSDPORT_REQUEST Request,
     }
     if (NT_SUCCESS(status) && Request->Type == SdRequestTypeCommandWithTransfer && !slot->Dma) {
         if (Events & (SDPORT_EVENT_BUFFER_FULL | SDPORT_EVENT_BUFFER_EMPTY | SDPORT_EVENT_CARD_RW_END)) {
-            MovePio(slot, &Request->Command);
+            MovePio(slot, &Request->Command, (Events & SDPORT_EVENT_CARD_RW_END) != 0);
             if (slot->DataOffset == Request->Command.Length) {
-                slot->RequestInterrupts &= ~(IntRxRequest | IntTxRequest);
+                InterlockedAnd(&slot->RequestInterrupts, (LONG)~(ULONG)(IntRxRequest | IntTxRequest));
                 MmcApplyInterrupts(slot);
             } else if (Events & SDPORT_EVENT_CARD_RW_END) {
                 status = STATUS_DEVICE_DATA_ERROR;
@@ -563,16 +584,19 @@ static VOID RequestDpc(_In_ PVOID Extension, _Inout_ PSDPORT_REQUEST Request,
         // the payload, avoiding any timer wakeup latency.
         for (ULONG u = 0; u < MMC_BUSY_SPIN_US / 5u; ++u) {
             KeStallExecutionProcessor(5);
-            if (!(MmcRead(slot, SmStatus) & StatusCardBusy)) break;
+            if (!(MmcRead(slot, SmStatus) & StatusCardBusy) || MediaAbsent(slot)) break;
         }
-        if (MmcRead(slot, SmStatus) & StatusCardBusy) {
+        if (MediaAbsent(slot)) {
+            status = STATUS_NO_MEDIA_IN_DEVICE;
+        } else if (MmcRead(slot, SmStatus) & StatusCardBusy) {
             // Card still busy: cancel the coarse deadline timer and poll DAT0
             // via the high-resolution EX_TIMER (250 us) until RequestDeadline.
             ULONG seq = slot->DbgCurSeq, idx = Request->Command.Index;
             slot->BusyWait = TRUE;
             slot->BusyStart = KeQueryInterruptTime();
-            slot->RequestInterrupts = 0;
+            InterlockedExchange(&slot->RequestInterrupts, 0);
             MmcApplyInterrupts(slot);
+            MmcWrite(slot, SmIdie, 0);
             KeCancelTimer(&slot->RequestTimer);
             if (slot->BusyTimer) {
                 ExSetTimer(slot->BusyTimer, -MMC_BUSY_POLL, 0, NULL);
@@ -586,13 +610,20 @@ static VOID RequestDpc(_In_ PVOID Extension, _Inout_ PSDPORT_REQUEST Request,
             return;
         }
     }
+    ULONG resp0 = MmcRead(slot, SmResponse);
+    if (NT_SUCCESS(status) && busTestIgnored && !slot->Dma) {
+        MmcWrite(slot, SmGctrl, MmcRead(slot, SmGctrl) | GctrlFifoReset);
+        if (!NT_SUCCESS(SunxiPoll32(&slot->Mmio, SmGctrl, GctrlFifoReset, 0, 10000)))
+            slot->RecoveryRequired = TRUE;
+    }
     if (!NT_SUCCESS(status))
         TraceBusState(slot, MAXULONG, Request->Command.Index, slot->DbgCurSeq, status);
-    if (!NT_SUCCESS(status) && (slot->Dma || (MmcRead(slot, SmCommand) & CmdStart)))
+    if (!NT_SUCCESS(status) && (slot->Dma || Request->Type == SdRequestTypeCommandWithTransfer ||
+        (Errors & SDPORT_GENERIC_IO_ERROR) || (MmcRead(slot, SmCommand) & CmdStart)))
         RecoverController(slot);
     {
         ULONG slotNo = MMC_DBG_SLOT, seq = slot->DbgCurSeq, evs = Events;
-        TraceLoggingWrite(SunxiTrace,"DbgDone",TraceLoggingHexInt32(status,"Status"),TraceLoggingHexUInt32(Errors,"Errors"),TraceLoggingHexUInt32(MmcRead(slot,SmResponse),"R0"),TraceLoggingUInt32(Request->Command.Index,"Idx"),
+        TraceLoggingWrite(SunxiTrace,"DbgDone",TraceLoggingHexInt32(status,"Status"),TraceLoggingHexUInt32(Errors,"Errors"),TraceLoggingHexUInt32(resp0,"R0"),TraceLoggingUInt32(Request->Command.Index,"Idx"),
             TraceLoggingUInt32(seq,"Seq"),TraceLoggingUInt32(slotNo,"Slot"),TraceLoggingHexUInt32(evs,"Events"));
     }
     if (NT_SUCCESS(status) && (Request->Command.Index == 51 || Request->Command.Index == 6) &&
@@ -613,11 +644,12 @@ static VOID ToggleEvents(_In_ PVOID Extension, _In_ ULONG Events, _In_ BOOLEAN E
     ULONG mask = 0;
     if (slot->Sdio && (Events & SDPORT_EVENT_CARD_INTERRUPT)) mask |= IntSdio;
     if (slot->NativeCardDetect && (Events & SDPORT_EVENT_CARD_CHANGE)) mask |= MMC_INT_CARD;
-    if (Enable) slot->AsyncInterrupts |= mask;
-    else slot->AsyncInterrupts &= ~mask;
+    if (Enable) InterlockedOr(&slot->AsyncInterrupts, (LONG)mask);
+    else InterlockedAnd(&slot->AsyncInterrupts, (LONG)~mask);
     MmcApplyInterrupts(slot);
     if (MMC_DBG_OK()) {
-        ULONG slotNo = MMC_DBG_SLOT, ev = Events, en = Enable, m = mask, async = slot->AsyncInterrupts;
+        ULONG slotNo = MMC_DBG_SLOT, ev = Events, en = Enable, m = mask;
+        ULONG async = (ULONG)InterlockedOr(&slot->AsyncInterrupts, 0);
         TraceLoggingWrite(SunxiTrace,"DbgToggle",TraceLoggingUInt32(slotNo,"Slot"),TraceLoggingHexUInt32(ev,"Events"),TraceLoggingUInt32(en,"Enable"),TraceLoggingHexUInt32(m,"Mask"),TraceLoggingHexUInt32(async,"Async"));
     }
 }

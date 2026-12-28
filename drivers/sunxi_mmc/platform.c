@@ -13,8 +13,8 @@ static const MMC_VARIANT Vendor46 = {0x200,4096,0x300f00f0,0,TRUE,TRUE,TRUE,TRUE
 static const MMC_VARIANT Vendor53 = {0x200,4096,0x200700f8,0,TRUE,TRUE,TRUE,TRUE};
 static const MMC_VARIANT Vendor56 = {0x200,2048,0x300f00f0,0,TRUE,TRUE,TRUE,TRUE};
 static const MMC_VARIANT D1Class = {0x200,8192,0x300f00f0,2,FALSE,TRUE,TRUE,TRUE};
-static const MMC_VARIANT H616Class = {0x200,65536,0x300f00f0,2,FALSE,TRUE,TRUE,TRUE};
-static const MMC_VARIANT A100Emmc = {0x200,8192,0x300f00f0,2,FALSE,TRUE,FALSE,TRUE};
+static const MMC_VARIANT H616Class = {0x200,32768,0x300f00f0,2,FALSE,TRUE,TRUE,TRUE};
+static const MMC_VARIANT A100Emmc = {0x200,4096,0x300f00f0,2,FALSE,TRUE,FALSE,TRUE};
 static const SUNXI_VARIANT MmcVariants[] = {
     {"allwinner,sunxi-mmc-v4p6x", &Vendor46},
     {"allwinner,sunxi-mmc-v5p3x", &Vendor53},
@@ -309,7 +309,12 @@ NTSTATUS MmcReadCardDetect(MMC_SLOT *Slot, PBOOLEAN Present)
         SUNXI_GPIO_PIN_INTERFACE pins = {0};
         status = FindProvider(&GUID_DEVINTERFACE_SUNXI_GPIO_VOLTAGE_PROVIDER,Slot->CdPath,
             &GpioPinQuery,&pins.Header,sizeof(pins));
-        if (NT_SUCCESS(status) && !pins.ReadPin) status = STATUS_NOT_SUPPORTED;
+        if (NT_SUCCESS(status) && (pins.Header.Version != 1 ||
+            pins.Header.Size < sizeof(pins) || !pins.ReadPin)) {
+            if (pins.Header.InterfaceDereference)
+                pins.Header.InterfaceDereference(pins.Header.Context);
+            status = STATUS_NOT_SUPPORTED;
+        }
         if (!NT_SUCCESS(status)) return status;
         Slot->CdGpio = pins;
     }
@@ -333,9 +338,10 @@ static NTSTATUS SwitchVoltage(MMC_SLOT *slot, BOOLEAN io18)
     ULONG rail = MAXULONG;
     BOOLEAN dualRail = slot->Rail18[0] != 0;
     PCSTR name = dualRail ? (io18 ? slot->Rail18 : slot->Rail33) : slot->RailName;
-    ULONG clock = MmcRead(slot, SmClock);
+    ULONG clock = MmcRead(slot, SmClock) & ~ClockMaskData0;
     BOOLEAN command11 = slot->VoltageArmed;
     NTSTATUS status;
+    slot->VoltageArmed = FALSE;
     if (slot->EmmcDdr52 || slot->EmmcHs200) {
         slot->AtIo18 = TRUE;
         slot->VoltageUnknown = FALSE;
@@ -366,16 +372,22 @@ static NTSTATUS SwitchVoltage(MMC_SLOT *slot, BOOLEAN io18)
     MmcWrite(slot, SmClock, clock & ~ClockEnable);
     status = MmcUpdateClock(slot,command11);
     if (!NT_SUCCESS(status)) goto release;
-    slot->VoltageUnknown = TRUE;
-    slot->Tuned = FALSE;
-    slot->HsFallback = FALSE;
     if (dualRail) {
         ULONG measured = 0;
         status = regulator.GetVoltage(regulator.Header.Context,rail,&measured);
         if (NT_SUCCESS(status) && measured != voltage) status = STATUS_DEVICE_CONFIGURATION_ERROR;
         if (status == STATUS_NOT_SUPPORTED) status = STATUS_SUCCESS; // fixed switch, checked by GPIO
+        if (!NT_SUCCESS(status)) {
+            MmcWrite(slot, SmClock, clock);
+            (void)MmcUpdateClock(slot,command11);
+            goto release;
+        }
     }
-    if (NT_SUCCESS(status) && !dualRail) status = regulator.SetVoltage(regulator.Header.Context,rail,voltage);
+    slot->VoltageUnknown = TRUE;
+    slot->Tuned = FALSE;
+    slot->TuningFallback = FALSE;
+    slot->HsFallback = FALSE;
+    if (!dualRail) status = regulator.SetVoltage(regulator.Header.Context,rail,voltage);
     if (NT_SUCCESS(status)) status = regulator.Enable(regulator.Header.Context,rail);
     if (NT_SUCCESS(status)) status = gpio.SetVoltage(gpio.Header.Context,slot->VoltageBank,voltage/1000);
     if (!NT_SUCCESS(status)) goto release;
@@ -432,7 +444,7 @@ NTSTATUS MmcPowerVoltage(MMC_SLOT *Slot, BOOLEAN Io18)
     // sdport can call bus operations under an APC-level fast mutex. The
     // providers' public calls require PASSIVE_LEVEL and run on a work item.
     if (KeGetCurrentIrql() == PASSIVE_LEVEL) return SwitchVoltage(Slot,Io18);
-    if (KeGetCurrentIrql() > APC_LEVEL) return STATUS_INVALID_DEVICE_STATE;
+    if (KeGetCurrentIrql() > APC_LEVEL || !Slot->Pdo) return STATUS_INVALID_DEVICE_STATE;
     VOLTAGE_TASK task = {0};
     task.Slot = Slot;
     task.Io18 = Io18;
