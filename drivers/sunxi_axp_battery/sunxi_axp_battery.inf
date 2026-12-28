@@ -5,7 +5,7 @@ Class=Battery
 ClassGuid={72631e54-78a4-11d0-bcf7-00aa00b7b32a}
 Provider=%Provider%
 CatalogFile=sunxi_axp_battery.cat
-DriverVer=12/10/2026,1.0.0.1
+DriverVer=12/26/2026,1.0.0.2
 PnpLockdown=1
 
 [Manufacturer]

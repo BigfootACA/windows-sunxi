@@ -39,7 +39,10 @@
   </ItemDefinitionGroup>
   <ItemGroup>
     <ClCompile Include="driver.c" />
+    <ClCompile Include="battery_state.c" />
     <ClCompile Include="telemetry.c" />
+    <ClInclude Include="battery_provider.h" />
+    <ClInclude Include="battery_state.h" />
     <ClInclude Include="telemetry.h" />
     <Inf Include="sunxi_axp_battery.inf" />
     <FilesToPackage Include="$(TargetPath)" />

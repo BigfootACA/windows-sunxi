@@ -1,5 +1,11 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 #include "battery_provider.h"
+#include "battery_state.h"
+
+C_ASSERT(SUNXI_BATTERY_WIN_POWER_ON_LINE == BATTERY_POWER_ON_LINE);
+C_ASSERT(SUNXI_BATTERY_WIN_DISCHARGING == BATTERY_DISCHARGING);
+C_ASSERT(SUNXI_BATTERY_WIN_CHARGING == BATTERY_CHARGING);
+C_ASSERT(SUNXI_BATTERY_WIN_CRITICAL == BATTERY_CRITICAL);
 
 static const GUID BatteryProviderGuid = SUNXI_BATTERY_PROVIDER_GUID;
 
@@ -13,10 +19,8 @@ typedef struct {
     SUNXI_BATTERY_PROVIDER Provider;
     PVOID Subscription;
     PVOID volatile ClassData;
-    ULONGLONG LastSample;
-    ULONGLONG Generation;
-    ULONG Tag;
-    ULONG LastTag;
+    volatile LONG DevicePowerState;
+    SUNXI_BATTERY_STATE State;
     BOOLEAN AccessDrained;
 } BATTERY_CONTEXT;
 
@@ -28,14 +32,46 @@ static NTSTATUS Complete(PIRP irp, NTSTATUS status)
     return status;
 }
 
+static NTSTATUS MapStateStatus(SUNXI_BATTERY_STATUS result, int32_t providerStatus)
+{
+    switch (result) {
+    case SunxiBatteryStatusOk:
+        return STATUS_SUCCESS;
+    case SunxiBatteryStatusProviderError:
+        return (NTSTATUS)providerStatus;
+    case SunxiBatteryStatusUnknown:
+    case SunxiBatteryStatusNotReady:
+        return STATUS_DEVICE_NOT_READY;
+    case SunxiBatteryStatusNoSuchDevice:
+        return STATUS_NO_SUCH_DEVICE;
+    case SunxiBatteryStatusOverflow:
+        return STATUS_INTEGER_OVERFLOW;
+    default:
+        return STATUS_DEVICE_PROTOCOL_ERROR;
+    }
+}
+
+static BOOLEAN IsPoweredOn(BATTERY_CONTEXT *battery)
+{
+    return InterlockedCompareExchange(&battery->DevicePowerState,
+        PowerDeviceD0, PowerDeviceD0) == PowerDeviceD0;
+}
+
 // Access protects the provider's lifetime. SampleLock serializes snapshot
-// validation and the last confirmed pack identity, independent of class I/O.
+// validation, the last confirmed pack identity, and D3 draining.
 static NTSTATUS EnterSample(BATTERY_CONTEXT *battery)
 {
-    if (KeGetCurrentIrql() != PASSIVE_LEVEL ||
+    if (!battery || KeGetCurrentIrql() != PASSIVE_LEVEL || !IsPoweredOn(battery) ||
         !ExAcquireRundownProtection(&battery->Access))
         return STATUS_DEVICE_NOT_READY;
     KeWaitForSingleObject(&battery->SampleLock, Executive, KernelMode, FALSE, NULL);
+    if (!IsPoweredOn(battery)) {
+        SunxiBatteryStateSetPower(&battery->State, 0);
+        KeReleaseMutex(&battery->SampleLock, FALSE);
+        ExReleaseRundownProtection(&battery->Access);
+        return STATUS_DEVICE_NOT_READY;
+    }
+    SunxiBatteryStateSetPower(&battery->State, 1);
     return STATUS_SUCCESS;
 }
 
@@ -45,64 +81,43 @@ static void LeaveSample(BATTERY_CONTEXT *battery)
     ExReleaseRundownProtection(&battery->Access);
 }
 
-static NTSTATUS ReadSample(BATTERY_CONTEXT *battery, SUNXI_BATTERY_REPORT *report,
-    BOOLEAN *onLine)
+static VOID NotifyClass(BATTERY_CONTEXT *battery)
 {
-    SUNXI_BATTERY_TELEMETRY sample = {0};
-    NTSTATUS status = battery->Provider.Read(battery->Provider.Header.Context, &sample);
-    if (!NT_SUCCESS(status))
-        return status;
-
-    const ULONGLONG now = KeQueryInterruptTime();
-    if (!sample.SampleTime100ns || sample.SampleTime100ns > now ||
-        sample.SampleTime100ns < battery->LastSample ||
-        now - sample.SampleTime100ns > battery->Provider.MaxSampleAge100ns)
-        return STATUS_DEVICE_NOT_READY;
-    const ULONGLONG generation = sample.PackGeneration;
-    const SUNXI_BATTERY_SAMPLE_RESULT result = SunxiBatteryValidateAndConvert(
-        &sample, generation, now, battery->Provider.MaxSampleAge100ns, report);
-    switch (result) {
-    case SunxiBatterySampleUnknown:
-    case SunxiBatterySampleStale:
-        return STATUS_DEVICE_NOT_READY;
-    case SunxiBatterySampleAbsent:
-        battery->LastSample = sample.SampleTime100ns;
-        battery->Tag = BATTERY_TAG_INVALID;
-        return STATUS_NO_SUCH_DEVICE;
-    case SunxiBatterySampleOk:
-        break;
-    default:
-        return STATUS_DEVICE_PROTOCOL_ERROR;
+    if (!battery || KeGetCurrentIrql() > DISPATCH_LEVEL)
+        return;
+    if (ExAcquireRundownProtection(&battery->Access)) {
+        PVOID classData = InterlockedCompareExchangePointer(&battery->ClassData, NULL, NULL);
+        if (classData)
+            BatteryClassStatusNotify(classData);
+        ExReleaseRundownProtection(&battery->Access);
     }
+}
 
-    if (generation < battery->Generation ||
-        (!battery->Tag && generation == battery->Generation))
-        return STATUS_DEVICE_NOT_READY;
-    if (generation != battery->Generation) {
-        if (battery->LastTag == MAXULONG) {
-            battery->Tag = BATTERY_TAG_INVALID;
-            return STATUS_INTEGER_OVERFLOW;
-        }
-        battery->Generation = generation;
-        battery->Tag = ++battery->LastTag;
-    }
-    battery->LastSample = sample.SampleTime100ns;
-    *onLine = (sample.Valid & SUNXI_BATTERY_VALID_INPUT) != 0 && sample.InputPresent == 1;
-    return STATUS_SUCCESS;
+static int32_t ProviderReadAdapter(void *context, SUNXI_BATTERY_TELEMETRY *sample)
+{
+    BATTERY_CONTEXT *battery = context;
+    return (int32_t)battery->Provider.Read(battery->Provider.Header.Context, sample);
 }
 
 static NTSTATUS QueryTag(PVOID context, PULONG tag)
 {
     BATTERY_CONTEXT *battery = context;
-    SUNXI_BATTERY_REPORT report;
-    BOOLEAN onLine;
+    uint32_t outTag = BATTERY_TAG_INVALID;
+    int32_t providerStatus = 0;
+
+    if (!context || !tag)
+        return STATUS_INVALID_PARAMETER;
     *tag = BATTERY_TAG_INVALID;
     NTSTATUS status = EnterSample(battery);
     if (!NT_SUCCESS(status))
         return status;
-    status = ReadSample(battery, &report, &onLine);
+    SUNXI_BATTERY_STATUS result = SunxiBatteryStateQueryTag(
+        &battery->State, ProviderReadAdapter, battery,
+        KeQueryInterruptTime(), battery->Provider.MaxSampleAge100ns,
+        &outTag, &providerStatus);
+    status = MapStateStatus(result, providerStatus);
     if (NT_SUCCESS(status))
-        *tag = battery->Tag;
+        *tag = outTag;
     LeaveSample(battery);
     return status;
 }
@@ -110,27 +125,26 @@ static NTSTATUS QueryTag(PVOID context, PULONG tag)
 static NTSTATUS QueryStatus(PVOID context, ULONG tag, PBATTERY_STATUS state)
 {
     BATTERY_CONTEXT *battery = context;
-    SUNXI_BATTERY_REPORT report;
-    BOOLEAN onLine;
+    SUNXI_BATTERY_QUERY_STATUS_OUT out = {0};
+    int32_t providerStatus = 0;
+
+    if (!context || !state)
+        return STATUS_INVALID_PARAMETER;
     if (!tag)
         return STATUS_NO_SUCH_DEVICE;
     NTSTATUS status = EnterSample(battery);
     if (!NT_SUCCESS(status))
         return status;
-    status = ReadSample(battery, &report, &onLine);
+    SUNXI_BATTERY_STATUS result = SunxiBatteryStateQueryStatus(
+        &battery->State, tag, ProviderReadAdapter, battery,
+        KeQueryInterruptTime(), battery->Provider.MaxSampleAge100ns,
+        &out, &providerStatus);
+    status = MapStateStatus(result, providerStatus);
     if (NT_SUCCESS(status)) {
-        if (tag != battery->Tag) {
-            status = STATUS_NO_SUCH_DEVICE;
-        } else {
-            state->PowerState = onLine ? BATTERY_POWER_ON_LINE : 0;
-            if (report.PowerState & SUNXI_BATTERY_POWER_CHARGING)
-                state->PowerState |= BATTERY_CHARGING;
-            if (report.PowerState & SUNXI_BATTERY_POWER_DISCHARGING)
-                state->PowerState |= BATTERY_DISCHARGING;
-            state->Capacity = report.RemainingMilliwattHours;
-            state->Voltage = report.VoltageMillivolts;
-            state->Rate = report.RateMilliwatts;
-        }
+        state->PowerState = out.PowerState;
+        state->Capacity = out.Capacity;
+        state->Voltage = out.Voltage;
+        state->Rate = out.Rate;
     }
     LeaveSample(battery);
     return status;
@@ -142,34 +156,69 @@ static NTSTATUS QueryInfo(PVOID context, ULONG tag, BATTERY_QUERY_INFORMATION_LE
     BATTERY_CONTEXT *battery = context;
     SUNXI_BATTERY_REPORT report;
     BATTERY_INFORMATION info = {0};
-    BOOLEAN onLine;
+    int32_t providerStatus = 0;
+    ULONG required;
 
-    UNREFERENCED_PARAMETER(rate);
+    if (!context || !returned)
+        return STATUS_INVALID_PARAMETER;
     *returned = 0;
     if (!tag)
         return STATUS_NO_SUCH_DEVICE;
-    if (level != BatteryInformation)
+    switch (level) {
+    case BatteryInformation:
+        required = sizeof(info);
+        break;
+    case BatteryEstimatedTime:
+    case BatteryTemperature:
+        required = sizeof(ULONG);
+        break;
+    default:
         return STATUS_INVALID_DEVICE_REQUEST;
-    if (!buffer || length < sizeof(info))
+    }
+    if (!buffer || length < required)
         return STATUS_BUFFER_TOO_SMALL;
 
     NTSTATUS status = EnterSample(battery);
     if (!NT_SUCCESS(status))
         return status;
-    status = ReadSample(battery, &report, &onLine);
-    if (NT_SUCCESS(status) && tag != battery->Tag)
-        status = STATUS_NO_SUCH_DEVICE;
+    SUNXI_BATTERY_STATUS result = SunxiBatteryStateQuerySampleForTag(
+        &battery->State, tag, ProviderReadAdapter, battery,
+        KeQueryInterruptTime(), battery->Provider.MaxSampleAge100ns,
+        &report, &providerStatus);
+    status = MapStateStatus(result, providerStatus);
     if (NT_SUCCESS(status)) {
-        status = battery->Provider.DescribePack(battery->Provider.Header.Context,
-            battery->Generation, &info);
-        if (NT_SUCCESS(status)) {
-            if ((info.Capabilities & BATTERY_CAPACITY_RELATIVE) != 0) {
-                status = STATUS_DEVICE_PROTOCOL_ERROR;
+        if (level == BatteryInformation) {
+            status = battery->Provider.DescribePack(battery->Provider.Header.Context,
+                battery->State.Generation, &info);
+            if (NT_SUCCESS(status)) {
+                uint32_t caps = info.Capabilities;
+                uint32_t full = info.FullChargedCapacity;
+                SUNXI_BATTERY_STATUS merge = SunxiBatteryStateMergePackInfo(
+                    info.Capabilities,
+                    BATTERY_SYSTEM_BATTERY | BATTERY_IS_SHORT_TERM,
+                    BATTERY_CAPACITY_RELATIVE,
+                    report.FullChargedMilliwattHours,
+                    &caps, &full);
+                if (merge != SunxiBatteryStatusOk) {
+                    status = MapStateStatus(merge, 0);
+                } else {
+                    info.Capabilities = caps;
+                    info.FullChargedCapacity = full;
+                    RtlCopyMemory(buffer, &info, sizeof(info));
+                    *returned = sizeof(info);
+                }
+            }
+        } else if (level == BatteryEstimatedTime) {
+            ULONG estimated = SunxiBatteryEstimateTimeSeconds(&report, rate);
+            RtlCopyMemory(buffer, &estimated, sizeof(estimated));
+            *returned = sizeof(estimated);
+        } else {
+            if (report.TemperatureDeciKelvin == SUNXI_BATTERY_UNKNOWN_U32) {
+                status = STATUS_INVALID_DEVICE_REQUEST;
             } else {
-                info.Capabilities &= BATTERY_SYSTEM_BATTERY | BATTERY_IS_SHORT_TERM;
-                info.FullChargedCapacity = report.FullChargedMilliwattHours;
-                RtlCopyMemory(buffer, &info, sizeof(info));
-                *returned = sizeof(info);
+                ULONG temperature = report.TemperatureDeciKelvin;
+                RtlCopyMemory(buffer, &temperature, sizeof(temperature));
+                *returned = sizeof(temperature);
             }
         }
     }
@@ -183,34 +232,36 @@ static NTSTATUS SetInfo(PVOID context, ULONG tag, BATTERY_SET_INFORMATION_LEVEL 
     UNREFERENCED_PARAMETER(tag);
     UNREFERENCED_PARAMETER(level);
     UNREFERENCED_PARAMETER(buffer);
-    return STATUS_NOT_SUPPORTED;
+    return STATUS_INVALID_DEVICE_REQUEST;
 }
 
 static NTSTATUS SetNotify(PVOID context, ULONG tag, PBATTERY_NOTIFY notify)
 {
-    UNREFERENCED_PARAMETER(context);
-    UNREFERENCED_PARAMETER(tag);
-    UNREFERENCED_PARAMETER(notify);
-    // The supplier reports unconditional changes. We do not arm thresholds.
-    return STATUS_NOT_SUPPORTED;
+    BATTERY_CONTEXT *battery = context;
+
+    if (!context || !notify)
+        return STATUS_INVALID_PARAMETER;
+    if (!tag)
+        return STATUS_NO_SUCH_DEVICE;
+    NTSTATUS status = EnterSample(battery);
+    if (!NT_SUCCESS(status))
+        return status;
+    // ProviderChanged notifies battc unconditionally; battc re-evaluates thresholds.
+    status = MapStateStatus(SunxiBatteryStateValidateTag(&battery->State, tag), 0);
+    LeaveSample(battery);
+    return status;
 }
 
 static NTSTATUS DisableNotify(PVOID context)
 {
-    UNREFERENCED_PARAMETER(context);
-    return STATUS_NOT_SUPPORTED;
+    if (!context)
+        return STATUS_INVALID_PARAMETER;
+    return STATUS_SUCCESS;
 }
 
 static VOID ProviderChanged(PVOID context)
 {
-    BATTERY_CONTEXT *battery = context;
-    if (KeGetCurrentIrql() == PASSIVE_LEVEL &&
-        ExAcquireRundownProtection(&battery->Access)) {
-        PVOID classData = InterlockedCompareExchangePointer(&battery->ClassData, NULL, NULL);
-        if (classData)
-            BatteryClassStatusNotify(classData);
-        ExReleaseRundownProtection(&battery->Access);
-    }
+    NotifyClass((BATTERY_CONTEXT *)context);
 }
 
 static IO_COMPLETION_ROUTINE QueryCompleted;
@@ -259,7 +310,7 @@ static BOOLEAN ValidProvider(const SUNXI_BATTERY_PROVIDER *provider, PDEVICE_OBJ
         provider->ParentPdo == parent && provider->Header.Context &&
         provider->Header.InterfaceReference && provider->Header.InterfaceDereference &&
         provider->MaxSampleAge100ns && provider->Read && provider->DescribePack &&
-        provider->Unsubscribe;
+        provider->Subscribe && provider->Unsubscribe;
 }
 
 static void StopBattery(BATTERY_CONTEXT *battery)
@@ -279,9 +330,7 @@ static void StopBattery(BATTERY_CONTEXT *battery)
     ObDereferenceObject(battery->Parent);
     battery->Parent = NULL;
     RtlZeroMemory(&battery->Provider, sizeof(battery->Provider));
-    battery->Tag = BATTERY_TAG_INVALID;
-    battery->Generation = 0;
-    battery->LastSample = 0;
+    SunxiBatteryStateReset(&battery->State);
 }
 
 static NTSTATUS StartBattery(BATTERY_CONTEXT *battery, SUNXI_BATTERY_RESOLVE_PARENT resolve)
@@ -289,6 +338,7 @@ static NTSTATUS StartBattery(BATTERY_CONTEXT *battery, SUNXI_BATTERY_RESOLVE_PAR
     PDEVICE_OBJECT parent = NULL;
     SUNXI_BATTERY_PROVIDER provider = {0};
     BATTERY_MINIPORT_INFO info = {0};
+    PVOID subscription = NULL;
     PVOID classData = NULL;
     if (battery->Parent)
         return STATUS_SUCCESS;
@@ -308,7 +358,7 @@ static NTSTATUS StartBattery(BATTERY_CONTEXT *battery, SUNXI_BATTERY_RESOLVE_PAR
         ObDereferenceObject(parent);
         return status;
     }
-    if (!ValidProvider(&provider, parent) || !provider.Subscribe) {
+    if (!ValidProvider(&provider, parent)) {
         if (provider.Header.InterfaceDereference)
             provider.Header.InterfaceDereference(provider.Header.Context);
         ObDereferenceObject(parent);
@@ -323,9 +373,13 @@ static NTSTATUS StartBattery(BATTERY_CONTEXT *battery, SUNXI_BATTERY_RESOLVE_PAR
     }
 
     status = provider.Subscribe(provider.Header.Context, ProviderChanged, battery,
-        &battery->Subscription);
-    if (NT_SUCCESS(status) && !battery->Subscription)
-        status = STATUS_DEVICE_PROTOCOL_ERROR;
+        &subscription);
+    if (NT_SUCCESS(status)) {
+        if (!subscription)
+            status = STATUS_DEVICE_PROTOCOL_ERROR;
+        else
+            battery->Subscription = subscription;
+    }
     if (NT_SUCCESS(status)) {
         info.MajorVersion = BATTERY_CLASS_MAJOR_VERSION;
         info.MinorVersion = BATTERY_CLASS_MINOR_VERSION;
@@ -341,6 +395,7 @@ static NTSTATUS StartBattery(BATTERY_CONTEXT *battery, SUNXI_BATTERY_RESOLVE_PAR
     }
     if (NT_SUCCESS(status) && classData) {
         InterlockedExchangePointer(&battery->ClassData, classData);
+        BatteryClassStatusNotify(classData);
         return STATUS_SUCCESS;
     }
     StopBattery(battery);
@@ -377,10 +432,61 @@ static NTSTATUS ForwardLocked(BATTERY_CONTEXT *battery, PIRP irp)
     return IoCallDriver(battery->Lower, irp);
 }
 
+static IO_COMPLETION_ROUTINE PowerUpCompleted;
+static NTSTATUS PowerUpCompleted(PDEVICE_OBJECT device, PIRP irp, PVOID context)
+{
+    BATTERY_CONTEXT *battery = context;
+    if (irp->PendingReturned)
+        IoMarkIrpPending(irp);
+    if (battery) {
+        if (NT_SUCCESS(irp->IoStatus.Status)) {
+            POWER_STATE state;
+            state.DeviceState = PowerDeviceD0;
+            InterlockedExchange(&battery->DevicePowerState, PowerDeviceD0);
+            PoSetPowerState(device, DevicePowerState, state);
+            NotifyClass(battery);
+        }
+        IoReleaseRemoveLock(&battery->RemoveLock, irp);
+    }
+    return STATUS_CONTINUE_COMPLETION;
+}
+
+_Dispatch_type_(IRP_MJ_POWER)
+static DRIVER_DISPATCH Power;
+static NTSTATUS Power(PDEVICE_OBJECT device, PIRP irp)
+{
+    BATTERY_CONTEXT *battery = device->DeviceExtension;
+    PIO_STACK_LOCATION stack = IoGetCurrentIrpStackLocation(irp);
+    NTSTATUS status = IoAcquireRemoveLock(&battery->RemoveLock, irp);
+    if (!NT_SUCCESS(status)) {
+        PoStartNextPowerIrp(irp);
+        return Complete(irp, status);
+    }
+    if (stack->MinorFunction == IRP_MN_SET_POWER &&
+        stack->Parameters.Power.Type == DevicePowerState) {
+        DEVICE_POWER_STATE target = stack->Parameters.Power.State.DeviceState;
+        if (target == PowerDeviceD0) {
+            PoStartNextPowerIrp(irp);
+            IoCopyCurrentIrpStackLocationToNext(irp);
+            IoSetCompletionRoutine(irp, PowerUpCompleted, battery, TRUE, TRUE, TRUE);
+            return PoCallDriver(battery->Lower, irp);
+        }
+        InterlockedExchange(&battery->DevicePowerState, (LONG)target);
+        if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
+            // Drain any in-flight provider Read holding SampleLock before D3.
+            KeWaitForSingleObject(&battery->SampleLock, Executive, KernelMode, FALSE, NULL);
+            SunxiBatteryStateSetPower(&battery->State, 0);
+            KeReleaseMutex(&battery->SampleLock, FALSE);
+        }
+        PoSetPowerState(device, DevicePowerState, stack->Parameters.Power.State);
+    }
+    PoStartNextPowerIrp(irp);
+    return ForwardLocked(battery, irp);
+}
+
 _Dispatch_type_(IRP_MJ_CREATE)
 _Dispatch_type_(IRP_MJ_CLEANUP)
 _Dispatch_type_(IRP_MJ_CLOSE)
-_Dispatch_type_(IRP_MJ_POWER)
 _Dispatch_type_(IRP_MJ_SYSTEM_CONTROL)
 static DRIVER_DISPATCH PassThrough;
 static NTSTATUS PassThrough(PDEVICE_OBJECT device, PIRP irp)
@@ -390,25 +496,6 @@ static NTSTATUS PassThrough(PDEVICE_OBJECT device, PIRP irp)
     if (!NT_SUCCESS(status))
         return Complete(irp, status);
     return ForwardLocked(battery, irp);
-}
-
-static NTSTATUS CheckBatteryIoctl(ULONG code, ULONG length, PVOID buffer)
-{
-    if (code == IOCTL_BATTERY_SET_INFORMATION)
-        return STATUS_NOT_SUPPORTED;
-    if (!buffer)
-        return STATUS_BUFFER_TOO_SMALL;
-    if (code == IOCTL_BATTERY_QUERY_TAG) {
-        if (length < sizeof(ULONG))
-            return STATUS_BUFFER_TOO_SMALL;
-        return *(PULONG)buffer == 0 ? STATUS_SUCCESS : STATUS_NOT_SUPPORTED;
-    }
-    if (code == IOCTL_BATTERY_QUERY_STATUS) {
-        if (length < sizeof(BATTERY_WAIT_STATUS))
-            return STATUS_BUFFER_TOO_SMALL;
-        return ((PBATTERY_WAIT_STATUS)buffer)->Timeout == 0 ? STATUS_SUCCESS : STATUS_NOT_SUPPORTED;
-    }
-    return length >= sizeof(BATTERY_QUERY_INFORMATION) ? STATUS_SUCCESS : STATUS_BUFFER_TOO_SMALL;
 }
 
 _Dispatch_type_(IRP_MJ_DEVICE_CONTROL)
@@ -425,24 +512,23 @@ static NTSTATUS DeviceControl(PDEVICE_OBJECT device, PIRP irp)
         code != IOCTL_BATTERY_QUERY_INFORMATION && code != IOCTL_BATTERY_SET_INFORMATION)
         return ForwardLocked(battery, irp);
 
-    status = CheckBatteryIoctl(code, stack->Parameters.DeviceIoControl.InputBufferLength,
-        irp->AssociatedIrp.SystemBuffer);
-    if (NT_SUCCESS(status)) {
-        status = STATUS_DEVICE_NOT_READY;
-        if (KeGetCurrentIrql() == PASSIVE_LEVEL && ExAcquireRundownProtection(&battery->Access)) {
-            PVOID classData = InterlockedCompareExchangePointer(&battery->ClassData, NULL, NULL);
-            if (classData) {
-                status = BatteryClassIoctl(classData, irp);
-                ExReleaseRundownProtection(&battery->Access);
-                IoReleaseRemoveLock(&battery->RemoveLock, irp);
-                // BatteryClass owns every IRP it accepts, including errors.
-                return status == STATUS_NOT_SUPPORTED ? Complete(irp, status) : status;
-            }
+    status = STATUS_DEVICE_NOT_READY;
+    if (KeGetCurrentIrql() == PASSIVE_LEVEL && IsPoweredOn(battery) &&
+        ExAcquireRundownProtection(&battery->Access)) {
+        PVOID classData = InterlockedCompareExchangePointer(&battery->ClassData, NULL, NULL);
+        if (classData) {
+            // Only the 4 standard IOCTL_BATTERY_* codes reach here, so
+            // BatteryClassIoctl always owns and completes (or pends) the IRP.
+            status = BatteryClassIoctl(classData, irp);
             ExReleaseRundownProtection(&battery->Access);
+            IoReleaseRemoveLock(&battery->RemoveLock, irp);
+            return status;
         }
+        ExReleaseRundownProtection(&battery->Access);
     }
+    Complete(irp, status);
     IoReleaseRemoveLock(&battery->RemoveLock, irp);
-    return Complete(irp, status);
+    return status;
 }
 
 _Dispatch_type_(IRP_MJ_PNP)
@@ -459,20 +545,33 @@ static NTSTATUS Pnp(PDEVICE_OBJECT device, PIRP irp)
     case IRP_MN_START_DEVICE:
         status = IoForwardIrpSynchronously(battery->Lower, irp) ?
             irp->IoStatus.Status : STATUS_UNSUCCESSFUL;
-        if (NT_SUCCESS(status))
+        if (NT_SUCCESS(status)) {
+            InterlockedExchange(&battery->DevicePowerState, PowerDeviceD0);
+            SunxiBatteryStateSetPower(&battery->State, 1);
             status = StartBattery(battery, ResolveExactParent);
+        }
+        Complete(irp, status);
         IoReleaseRemoveLock(&battery->RemoveLock, irp);
-        return Complete(irp, status);
+        return status;
+
+    case IRP_MN_QUERY_STOP_DEVICE:
+    case IRP_MN_CANCEL_STOP_DEVICE:
+    case IRP_MN_QUERY_REMOVE_DEVICE:
+    case IRP_MN_CANCEL_REMOVE_DEVICE:
+        irp->IoStatus.Status = STATUS_SUCCESS;
+        return ForwardLocked(battery, irp);
 
     case IRP_MN_STOP_DEVICE:
     case IRP_MN_SURPRISE_REMOVAL:
         StopBattery(battery);
+        irp->IoStatus.Status = STATUS_SUCCESS;
         return ForwardLocked(battery, irp);
 
     case IRP_MN_REMOVE_DEVICE: {
         PDEVICE_OBJECT lower = battery->Lower;
         StopBattery(battery);
         IoReleaseRemoveLockAndWait(&battery->RemoveLock, irp);
+        irp->IoStatus.Status = STATUS_SUCCESS;
         IoSkipCurrentIrpStackLocation(irp);
         status = IoCallDriver(lower, irp);
         IoDetachDevice(lower);
@@ -496,6 +595,8 @@ static NTSTATUS Add(PDRIVER_OBJECT driver, PDEVICE_OBJECT pdo)
     BATTERY_CONTEXT *battery = device->DeviceExtension;
     RtlZeroMemory(battery, sizeof(*battery));
     battery->Pdo = pdo;
+    battery->DevicePowerState = PowerDeviceD0;
+    SunxiBatteryStateInit(&battery->State);
     IoInitializeRemoveLock(&battery->RemoveLock, 'baXS', 0, 0);
     ExInitializeRundownProtection(&battery->Access);
     KeInitializeMutex(&battery->SampleLock, 0);
@@ -525,7 +626,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT driver, PUNICODE_STRING path)
     driver->MajorFunction[IRP_MJ_CREATE] = PassThrough;
     driver->MajorFunction[IRP_MJ_CLEANUP] = PassThrough;
     driver->MajorFunction[IRP_MJ_CLOSE] = PassThrough;
-    driver->MajorFunction[IRP_MJ_POWER] = PassThrough;
+    driver->MajorFunction[IRP_MJ_POWER] = Power;
     driver->MajorFunction[IRP_MJ_SYSTEM_CONTROL] = PassThrough;
     driver->MajorFunction[IRP_MJ_DEVICE_CONTROL] = DeviceControl;
     driver->MajorFunction[IRP_MJ_PNP] = Pnp;
