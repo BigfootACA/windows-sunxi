@@ -55,6 +55,7 @@ static ULONG IdleCount(IR_TX_DEVICE *d)
 static NTSTATUS Send(IR_TX_DEVICE *d, WDFREQUEST request)
 {
     IR_TX_PACKET *p = &d->Packet;
+    if (!p->Length || p->Length > IR_TX_DEPTH) return STATUS_INVALID_BUFFER_SIZE;
     if (WdfRequestIsCanceled(request)) return STATUS_CANCELLED;
     Stop(d);
     WriteReg(d,TxMcr,p->Mcr);
@@ -72,6 +73,18 @@ static NTSTATUS Send(IR_TX_DEVICE *d, WDFREQUEST request)
     WriteReg(d,TxStatus,3);
     /* BSP NCTT encoding is count minus one. Byte writes to the FIFO. */
     WriteReg(d,TxThreshold,p->Length - 1u);
+    /* Confirm the idle threshold and the non-cyclic start threshold before
+     * any FIFO byte can reach the emitter (A733 v0.91 PDF pp. 1934, 1938). */
+    if (ReadReg(d,TxThreshold) != p->Length - 1u ||
+        (ReadReg(d,TxIdcH) & 0xfu) != (IR_TX_IDLE >> 8) ||
+        ReadReg(d,TxIdcL) != (IR_TX_IDLE & 0xffu)) {
+        Stop(d);
+        return STATUS_DEVICE_HARDWARE_ERROR;
+    }
+    if (WdfRequestIsCanceled(request)) {
+        Stop(d);
+        return STATUS_CANCELLED;
+    }
     for (ULONG i = 0; i < p->Length; ++i)
         WRITE_REGISTER_UCHAR(d->Base + TxFifo,p->Fifo[i]);
 
@@ -218,7 +231,7 @@ static NTSTATUS Prepare(WDFDEVICE device, WDFCMRESLIST raw, WDFCMRESLIST resourc
     UNREFERENCED_PARAMETER(raw);
     PCM_PARTIAL_RESOURCE_DESCRIPTOR mem = SunxiResource(resources,CmResourceTypeMemory,0,0);
     if (!mem || mem->u.Memory.Length != 0x400 || (mem->u.Memory.Start.LowPart & 3u) ||
-        (mem->Flags & CM_RESOURCE_MEMORY_READ_ONLY) ||
+        (mem->Flags & (CM_RESOURCE_MEMORY_READ_ONLY | CM_RESOURCE_MEMORY_WRITE_ONLY)) ||
         SunxiResource(resources,CmResourceTypeMemory,0,1) ||
         SunxiResource(resources,CmResourceTypeInterrupt,0,0))
         return STATUS_DEVICE_CONFIGURATION_ERROR;

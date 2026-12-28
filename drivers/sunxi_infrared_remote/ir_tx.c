@@ -52,6 +52,23 @@ IR_TX_RESULT IrTxDecodeChunks(const unsigned char *p, size_t bytes,
     return IrTxOk;
 }
 
+/* A733 User Manual v0.91 PDF pp. 1932-1934. DRMC selects the
+ * low/high ratio. MCR is an eight-bit divider minus one. Compare errors
+ * in carrier Hz, not in divider units: the intervals are reciprocal. */
+static uint32_t CarrierDivider(uint32_t hz, uint32_t factor)
+{
+    const uint32_t target = hz * factor;
+    uint32_t m = IR_TX_CLOCK / target;
+    if (!m || m > 256u) return 0;
+    const uint32_t remainder = IR_TX_CLOCK % target;
+    if (m == 256u) {
+        /* Retain the existing out-of-range rejection at the register limit. */
+        return remainder >= (target + 1u) / 2u ? 0u : m;
+    }
+    if ((uint64_t)remainder * (m + 1u) > (uint64_t)(target - remainder) * m) ++m;
+    return m;
+}
+
 IR_TX_RESULT IrTxEncode(uint32_t hz, uint32_t duty, const IR_SEGMENT *runs,
                         uint32_t count, IR_TX_PACKET *packet)
 {
@@ -63,8 +80,7 @@ IR_TX_RESULT IrTxEncode(uint32_t hz, uint32_t duty, const IR_SEGMENT *runs,
     if (!IrValidate(&limits,hz,duty,runs,count,&total)) return IrTxInvalid;
     /* 12 MHz / ((DRMC+2) * (MCR+1)), independent of TCR.RCS. */
     uint32_t drmc = duty < 292 ? 2u : duty < 417 ? 1u : 0u;
-    uint32_t divisor = hz * (drmc + 2);
-    uint32_t m = (IR_TX_CLOCK + divisor / 2) / divisor;
+    uint32_t m = CarrierDivider(hz, drmc + 2u);
     if (!m || m > 256) return IrTxUnsupported;
     packet->Glr = 0x81u | (drmc << 5);
     packet->Mcr = m - 1;
