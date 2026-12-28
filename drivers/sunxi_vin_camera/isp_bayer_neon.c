@@ -31,6 +31,16 @@ static ISP_INLINE uint8_t KernelClampU8Range(int32_t v, int32_t lo, int32_t hi)
 
 #if defined(_M_ARM64)
 #include <arm64_neon.h>
+/* WDK 10.0.26100.0 km\crt\arm64_neon.h omits vqtbl4q_u8 and vqtbx1q_u8 even
+ * though MSVC 19.x implements neon_tbl4_qq8 and neon_tbx1_qq8 natively. */
+#ifndef vqtbl4q_u8
+__n128 neon_tbl4_qq8(__n128x4 reglist, __n128 src2);
+#define vqtbl4q_u8(src1, src2) neon_tbl4_qq8((src1), (src2))
+#endif
+#ifndef vqtbx1q_u8
+__n128 neon_tbx1_qq8(__n128 src1, __n128 reglist, __n128 src2);
+#define vqtbx1q_u8(src1, src2, src3) neon_tbx1_qq8((src1), (src2), (src3))
+#endif
 #else
 #include <arm_neon.h>
 #endif
