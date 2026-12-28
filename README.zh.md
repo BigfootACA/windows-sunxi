@@ -58,7 +58,7 @@
 | [`sunxi_vivante_npu`](drivers/sunxi_vivante_npu/) | `ACPI\RADXA920` | WDDM ComputeAccelerator + UMD12 GPUVA + ONNX Runtime EP / Windows ML（INT8/FP16/FP32，MobileNetV2 INT8） | 🚧 | [详细状态](docs/zh/status/sunxi_vivante_npu.md) |
 | [`sunxi_deinterlacer`](drivers/sunxi_deinterlacer/) | `ACPI\RADXA940` | KMDF DI 3.x 硬件去交错与 TNR，联动 D3D11 VideoProcessorBlt | ✅ | [详细状态](docs/zh/status/sunxi_deinterlacer.md) |
 | [`sunxi_g2d`](drivers/sunxi_g2d/) | `ACPI\RADXA910` | KMDF 2D 图形引擎（填充 / Blit / 混合 / 旋转 / 缩放 / CSC） | ✅ | [详细状态](docs/zh/status/sunxi_g2d.md) |
-| [`sunxi_vin_camera`](drivers/sunxi_vin_camera/) | `ACPI\RADXA930` | KMDF / AVStream VIN 与 MIPI CSI-2 相机驱动（IMX214 1080p/4K/13MP、整数 Bayer10→NV12 ISP + 3A、IOMMU CSI） | ✅ | [详细状态](docs/zh/status/sunxi_vin_camera.md) |
+| [`sunxi_vin_camera`](drivers/sunxi_vin_camera/) | `ACPI\RADXA930` | KMDF / AVStream VIN 与 MIPI CSI-2 相机驱动（IMX214、720p/1080p 可用 ISP0/VIPP0、4K NEON、13 MP RAW10、自动曝光和白平衡、IOMMU） | ✅ | [详细状态](docs/zh/status/sunxi_vin_camera.md) |
 
 ### 电源管理与温控
 

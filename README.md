@@ -58,7 +58,7 @@ Legend: ✅ Board-verified on A733 (A7Z / CM-A7) · 🚧 In progress / partially
 | [`sunxi_vivante_npu`](drivers/sunxi_vivante_npu/) | `ACPI\RADXA920` | WDDM ComputeAccelerator + UMD12 GPUVA + ONNX Runtime EP / Windows ML (INT8/FP16/FP32, MobileNetV2 INT8) | 🚧 | [Status Matrix](docs/en/status/sunxi_vivante_npu.md) |
 | [`sunxi_deinterlacer`](drivers/sunxi_deinterlacer/) | `ACPI\RADXA940` | KMDF DI 3.x de-interlacer & TNR, wired to D3D11 VideoProcessorBlt | ✅ | [Status Matrix](docs/en/status/sunxi_deinterlacer.md) |
 | [`sunxi_g2d`](drivers/sunxi_g2d/) | `ACPI\RADXA910` | KMDF 2D graphics engine (fill/blit/blend/rotate/scale/CSC) | ✅ | [Status Matrix](docs/en/status/sunxi_g2d.md) |
-| [`sunxi_vin_camera`](drivers/sunxi_vin_camera/) | `ACPI\RADXA930` | KMDF / AVStream VIN & MIPI CSI-2 camera driver (IMX214 1080p/4K/13MP, integer Bayer10→NV12 ISP + 3A, IOMMU CSI) | ✅ | [Status Matrix](docs/en/status/sunxi_vin_camera.md) |
+| [`sunxi_vin_camera`](drivers/sunxi_vin_camera/) | `ACPI\RADXA930` | KMDF / AVStream VIN & MIPI CSI-2 camera driver (IMX214, optional ISP0/VIPP0 for 720p/1080p, 4K NEON, 13 MP RAW10, AE/AWB, IOMMU) | ✅ | [Status Matrix](docs/en/status/sunxi_vin_camera.md) |
 
 ### Power & Thermal
 
