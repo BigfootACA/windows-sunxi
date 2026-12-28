@@ -54,7 +54,7 @@ static NTSTATUS Report(PVOID context, SUNXI_VE_CLOCK_EVENT event, ULONG width, U
                        ULONG elapsedUs, SUNXI_VE_CLOCK_STATE *out)
 {
     VE_CLOCK *ve = context;
-    if ((ve != &Encoder && ve != &Decoder) || !out || event > VeClockIdle) return STATUS_INVALID_PARAMETER;
+    if ((ve != &Encoder && ve != &Decoder) || !out || (ULONG)event > VeClockIdle) return STATUS_INVALID_PARAMETER;
     ExAcquireFastMutex(&ve->Lock);
     SUNXI_VE_CLOCK_STATE *c = &ve->State;
     if (!ve->Reg) {
@@ -93,15 +93,18 @@ static NTSTATUS Report(PVOID context, SUNXI_VE_CLOCK_EVENT event, ULONG width, U
 static VOID Detach(VE_CLOCK *ve)
 {
     if (!ve->Initialized) return;
-    if (ve->Published) IoSetDeviceInterfaceState(&ve->Link, FALSE);
-    ve->Published = FALSE;
-    if (ve->Link.Buffer) RtlFreeUnicodeString(&ve->Link);
     ExAcquireFastMutex(&ve->Lock);
+    BOOLEAN published = ve->Published;
+    UNICODE_STRING link = ve->Link;
     volatile ULONG *reg = ve->Reg;
+    ve->Published = FALSE;
+    RtlZeroMemory(&ve->Link, sizeof(ve->Link));
     ve->Reg = NULL;
     ve->State.Enabled = FALSE;
     DmcVote(ve->DmcClient,0,1);
     ExReleaseFastMutex(&ve->Lock);
+    if (published) IoSetDeviceInterfaceState(&link, FALSE);
+    if (link.Buffer) RtlFreeUnicodeString(&link);
     if (reg) MmUnmapIoSpace((PVOID)reg, sizeof(ULONG));
 }
 
@@ -133,9 +136,14 @@ static VOID Attach(VE_CLOCK *ve, ULONG client, const GUID *id, PCSTR key, PCSTR 
     ve->State.IdleMs = SUNXI_VE_ENC_IDLE_MS;
     ve->LastStart = 0;
     ve->Quiet = ve->BusyUs = ve->LastHz = 0;
+    ve->Published = TRUE;
     ExReleaseFastMutex(&ve->Lock);
-    ve->Published = NT_SUCCESS(IoSetDeviceInterfaceState(&ve->Link, TRUE));
-    if (!ve->Published) Detach(ve);
+    if (!NT_SUCCESS(IoSetDeviceInterfaceState(&ve->Link, TRUE))) {
+        ExAcquireFastMutex(&ve->Lock);
+        ve->Published = FALSE;
+        ExReleaseFastMutex(&ve->Lock);
+        Detach(ve);
+    }
 }
 
 VOID PepVeClockAttach(PDEVICE_OBJECT pdo, PCM_RESOURCE_LIST raw, PCM_RESOURCE_LIST translated)
@@ -163,7 +171,11 @@ NTSTATUS PepVeClockQuery(PIO_STACK_LOCATION stack)
     else return STATUS_NOT_SUPPORTED;
     if (!out || stack->Parameters.QueryInterface.Version != SUNXI_VE_CLOCK_VERSION ||
         stack->Parameters.QueryInterface.Size < sizeof(*out)) return STATUS_INVALID_PARAMETER;
-    if (!ve->Published) return STATUS_DEVICE_NOT_READY;
+    if (!ve->Initialized) return STATUS_DEVICE_NOT_READY;
+    ExAcquireFastMutex(&ve->Lock);
+    BOOLEAN ready = ve->Published && ve->Reg != NULL;
+    ExReleaseFastMutex(&ve->Lock);
+    if (!ready) return STATUS_DEVICE_NOT_READY;
     RtlZeroMemory(out, sizeof(*out));
     out->Header.Size = sizeof(*out);
     out->Header.Version = SUNXI_VE_CLOCK_VERSION;

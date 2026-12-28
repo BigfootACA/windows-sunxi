@@ -77,6 +77,7 @@ static struct {
     PDEVICE_OBJECT Pdo;
     UNICODE_STRING Link;
     BOOLEAN LinkValid;
+    BOOLEAN Detaching;
     FAST_MUTEX Sequence;                /* hardware sequences, PASSIVE_LEVEL */
     KSPIN_LOCK Lock;                    /* fields below */
     BOOLEAN Leased;
@@ -156,14 +157,14 @@ static BOOLEAN PllFactors(ULONG mhz, PULONG n, PULONG p0)
     if (!RefMHz)
         return FALSE;
     for (ULONG p = 1; p <= 8u; ++p) {
-        ULONG nn = mhz * p / RefMHz;
-        ULONG vco = nn * RefMHz;
+        ULONGLONG nn = (ULONGLONG)mhz * p / RefMHz;
+        ULONGLONG vco = nn * RefMHz;
         if (nn < 12u || nn > 255u || vco < PLL_VCO_MIN_MHZ || vco > PLL_VCO_MAX_MHZ)
             continue;
-        ULONG khz = vco * 1000u / p;
+        ULONG khz = (ULONG)(vco * 1000ULL / p);
         if (khz > bestKhz) {
             bestKhz = khz;
-            *n = nn;
+            *n = (ULONG)nn;
             *p0 = p;
         }
     }
@@ -226,6 +227,7 @@ static struct {
     ULONG BootUv;
     volatile LONG Desired;              /* OPP index wanted (sunxi_gpu, SetPerformance) */
     ULONG MaxLevel;                     /* GpuOppMHz cap */
+    ULONG TransitionOpp;                /* OPP matching TransitionMux */
     volatile LONG GrantUv;              /* the rail covers this much */
     ULONG Current;                      /* OPP index of the powered GPU */
     BOOLEAN Applied;                    /* Current is running */
@@ -235,7 +237,7 @@ static struct {
 static ULONG PeriMux(ULONG khz)
 {
     for (ULONG m = 1; m < RTL_NUMBER_OF(PeriParentHz); ++m)
-        if (PeriParentHz[m] == khz * 1000u)
+        if ((ULONGLONG)PeriParentHz[m] == (ULONGLONG)khz * 1000ULL)
             return m;
     return 0;
 }
@@ -320,6 +322,7 @@ VOID GpuParseDvfs(SUNXI_DSD Dsd)
     if (safe == khzCount || Dvfs.Uv[safe] > Dvfs.Uv[0] || Dvfs.Khz[safe] % 1000u) goto Done;
     RtlCopyMemory(&PeriParentHz[1], parents, sizeof(parents));
     TransitionMux = (ULONG)transition;
+    Dvfs.TransitionOpp = safe;
     /* Without a boot reading only the lowest OPP is known to be covered. */
     if (!NT_SUCCESS(DsdInteger(Dsd, "sunxi,gpu-dvfs-boot-uv", &boot)) || !boot || boot > MAXULONG)
         boot = Dvfs.Uv[0];
@@ -340,8 +343,10 @@ VOID GpuParseDvfs(SUNXI_DSD Dsd)
     InterlockedExchange(&Dvfs.Desired, (LONG)Dvfs.MaxLevel);
     Dvfs.Active = PepGpuDvfsEnabled();
 Done:
-    if (!NT_SUCCESS(status))
+    if (!NT_SUCCESS(status)) {
         RtlZeroMemory(&Dvfs, sizeof(Dvfs));
+        RefMHz = 0;
+    }
     TraceLoggingWrite(SunxiTrace, "GpuDvfsParsed",
         TraceLoggingNTStatus(status, "Status"),
         TraceLoggingBoolean(Dvfs.Active, "Active"),
@@ -389,14 +394,32 @@ BOOLEAN GpuDvfsSettled(ULONG Uv)
  * lock), so either it sees this OPP running or this sees the lower grant.
  * FALSE when nothing changed.
  */
+/* If PllProgram switched GPU0_CLK to TransitionMux and we did not finish
+   moving to the target OPP, keep Dvfs.Current and CoreClockHz in sync with
+   hardware so GpuDvfsSettled never sees a stale higher OPP. */
+static VOID SyncTransitionState(VOID)
+{
+    ULONG clk = READ_REGISTER_ULONG(&Gpu.Clk[0]);
+    if (TransitionMux && ((clk >> 24) & 7u) == TransitionMux) {
+        ULONG hz = CoreClockHz();
+        KIRQL irql;
+        KeAcquireSpinLock(&Gpu.Lock, &irql);
+        Dvfs.Current = Dvfs.TransitionOpp;
+        Gpu.CoreClockHz = hz;
+        KeReleaseSpinLock(&Gpu.Lock, irql);
+    }
+}
+
 static BOOLEAN ApplyOppLocked(ULONG opp)
 {
     KIRQL irql;
     BOOLEAN done = FALSE;
     ULONG mux = PeriMux(Dvfs.Khz[opp]);
     if (!mux) {
-        if (!RefMHz || !PllProgram(Dvfs.Khz[opp] / 1000u))
+        if (!RefMHz || !PllProgram(Dvfs.Khz[opp] / 1000u)) {
+            SyncTransitionState();
             return FALSE;
+        }
         PllReal = TRUE;
     }
     KeAcquireSpinLock(&Gpu.Lock, &irql);
@@ -406,8 +429,11 @@ static BOOLEAN ApplyOppLocked(ULONG opp)
         done = TRUE;
     }
     KeReleaseSpinLock(&Gpu.Lock, irql);
-    if (!done)
+    if (!done) {
+        if (!mux)
+            SyncTransitionState();
         return FALSE;
+    }
     /* GPU0_UPD clears once the GPU acknowledged the new configuration. */
     BOOLEAN acked = WaitBits(&Gpu.Clk[0], CLK_UPDATE, 0, 1000u);
     ULONG hz = CoreClockHz();
@@ -456,9 +482,7 @@ static NTSTATUS SetPerformance(PVOID context, ULONGLONG token, ULONG level, ULON
         return STATUS_NOT_SUPPORTED;
     if (level > Dvfs.MaxLevel)
         level = Dvfs.MaxLevel;
-    /* The rail follows the wish in the background (vreg worker). */
-    InterlockedExchange(&Dvfs.Desired, (LONG)level);
-    GpuDvfsKickVreg();
+    BOOLEAN kick = FALSE;
     ExAcquireFastMutex(&Gpu.Sequence);
     KeAcquireSpinLock(&Gpu.Lock, &irql);
     BOOLEAN ours = Gpu.Leased && Gpu.Token == token && Dvfs.Applied;
@@ -467,6 +491,9 @@ static NTSTATUS SetPerformance(PVOID context, ULONGLONG token, ULONG level, ULON
     if (!ours || !Mapped()) {
         status = STATUS_INVALID_DEVICE_STATE;
     } else {
+        /* The rail follows the wish in the background (vreg worker). */
+        InterlockedExchange(&Dvfs.Desired, (LONG)level);
+        kick = TRUE;
         to = DvfsClamp();
         if (to != from)
             (void)ApplyOppLocked(to);
@@ -488,6 +515,8 @@ static NTSTATUS SetPerformance(PVOID context, ULONGLONG token, ULONG level, ULON
             TraceLoggingHexUInt32(Mapped() ? READ_REGISTER_ULONG(Gpu.Pll) : 0, "Pll"),
             TraceLoggingHexUInt32(Mapped() ? READ_REGISTER_ULONG(&Gpu.Clk[0]) : 0, "Clk"));
     ExReleaseFastMutex(&Gpu.Sequence);
+    if (kick)
+        GpuDvfsKickVreg();
     return status;
 }
 
@@ -517,6 +546,7 @@ static VOID PowerDown(VOID)
     KIRQL irql;
     KeAcquireSpinLock(&Gpu.Lock, &irql);
     Dvfs.Applied = FALSE;               /* clock gated: the rail may drop */
+    DmcVote(DmcGpu, 0, 1);
     KeReleaseSpinLock(&Gpu.Lock, irql);
     TraceLoggingWrite(SunxiTrace, "GpuPowerDown",
         TraceLoggingBoolean(off, "CoreOff"),
@@ -528,18 +558,21 @@ static ULONG PowerUp(VOID)
 {
     KIRQL irql;
     BOOLEAN dvfs = Dvfs.Active;
-    ULONG opp = dvfs ? DvfsClamp() : 0;
+    ULONG opp = 0;
+    if (dvfs) {
+        /* Clamp and publish Applied atomically under Gpu.Lock so vreg's
+           GpuDvfsSettled cannot lower the rail between clamp and power-up. */
+        KeAcquireSpinLock(&Gpu.Lock, &irql);
+        opp = DvfsClamp();
+        Dvfs.Current = opp;
+        Dvfs.Applied = TRUE;
+        KeReleaseSpinLock(&Gpu.Lock, irql);
+    }
     /* PLL-backed OPPs start at their target. For PERI-backed OPPs use
        the validated transition source's rate for the domain handshake. */
     ULONG mhz = !dvfs ? PepGpuPllMHz() : PeriMux(Dvfs.Khz[opp]) ?
         PeriParentHz[TransitionMux] / 1000000u : Dvfs.Khz[opp] / 1000u;
     if (!TransitionMux) mhz = 0;
-    if (dvfs) {
-        KeAcquireSpinLock(&Gpu.Lock, &irql);
-        Dvfs.Current = opp;
-        Dvfs.Applied = TRUE;
-        KeReleaseSpinLock(&Gpu.Lock, irql);
-    }
     WRITE_REGISTER_ULONG(&Gpu.Clk[1], READ_REGISTER_ULONG(&Gpu.Clk[1]) | BGR_GATE | BGR_RESET);
     PllReal = mhz && PllProgram(mhz);
     if (mhz && !PllReal)
@@ -623,7 +656,7 @@ static NTSTATUS Acquire(PVOID context, SUNXI_GPU_POWER_LEASE *lease)
         return STATUS_INVALID_PARAMETER;
     Fill(lease, SunxiGpuPowerFaulted, 0, 0);
     ExAcquireFastMutex(&Gpu.Sequence);
-    if (!Mapped()) {
+    if (!Mapped() || Gpu.Detaching) {
         status = STATUS_DEVICE_NOT_READY;
     } else if (Gpu.Leased) {
         status = STATUS_DEVICE_BUSY;
@@ -636,6 +669,8 @@ static NTSTATUS Acquire(PVOID context, SUNXI_GPU_POWER_LEASE *lease)
             hz = CoreClockHz();
             KeAcquireSpinLock(&Gpu.Lock, &irql);
             token = ++Gpu.NextToken;
+            if (!token)
+                token = ++Gpu.NextToken;
             Gpu.Token = token;
             Gpu.Leased = TRUE;
             Gpu.State = SunxiGpuPowerReady;
@@ -790,6 +825,7 @@ VOID GpuAttachResources(PDEVICE_OBJECT fdo, PDEVICE_OBJECT pdo, PCM_RESOURCE_LIS
             Gpu.Pll = pll;
             Gpu.Clk = clk;
             Gpu.Pck = pck;
+            Gpu.Detaching = FALSE;
             ExReleaseFastMutex(&Gpu.Sequence);
         } else {
             if (pll) MmUnmapIoSpace(pll, GPU_PLL_LEN);
@@ -820,39 +856,54 @@ VOID GpuDetachResources(BOOLEAN surprise)
     KIRQL irql;
     PFN_SUNXI_GPU_POWER_NOTIFY callback;
     PVOID callbackContext;
-    BOOLEAN leased;
+    BOOLEAN leased, stillLeased;
     if (KeGetCurrentIrql() != PASSIVE_LEVEL)
         return;
     if (Gpu.LinkValid)
         (void)IoSetDeviceInterfaceState(&Gpu.Link, FALSE);
+    ExAcquireFastMutex(&Gpu.Sequence);
+    Gpu.Detaching = TRUE;
     KeAcquireSpinLock(&Gpu.Lock, &irql);
     leased = Gpu.Leased;
     callback = Gpu.Callback;
     callbackContext = Gpu.CallbackContext;
     KeReleaseSpinLock(&Gpu.Lock, irql);
+    ExReleaseFastMutex(&Gpu.Sequence);
     /* The consumer stops touching the GPU before its clocks go away. */
     if (leased && callback)
         callback(callbackContext, SunxiGpuPowerRevoked);
     ExAcquireFastMutex(&Gpu.Sequence);
     KeAcquireSpinLock(&Gpu.Lock, &irql);
+    stillLeased = Gpu.Leased;
     Gpu.Leased = FALSE;
     Gpu.Token = 0;
-    Gpu.State = leased ? SunxiGpuPowerRevoked : SunxiGpuPowerOff;
+    Gpu.State = (leased || stillLeased) ? SunxiGpuPowerRevoked : SunxiGpuPowerOff;
     Gpu.CoreClockHz = 0;
     KeReleaseSpinLock(&Gpu.Lock, irql);
     if (Mapped()) {
-        if (leased && !surprise)
+        if (stillLeased && !surprise)
             PowerDown();
+        else {
+            KeAcquireSpinLock(&Gpu.Lock, &irql);
+            Dvfs.Applied = FALSE;
+            DmcVote(DmcGpu, 0, 1);
+            KeReleaseSpinLock(&Gpu.Lock, irql);
+        }
         MmUnmapIoSpace(Gpu.Pll, GPU_PLL_LEN);
         MmUnmapIoSpace(Gpu.Clk, GPU_CLK_LEN);
         MmUnmapIoSpace(Gpu.Pck, GPU_PCK_LEN);
         Gpu.Pll = NULL;
         Gpu.Clk = NULL;
         Gpu.Pck = NULL;
+    } else {
+        KeAcquireSpinLock(&Gpu.Lock, &irql);
+        Dvfs.Applied = FALSE;
+        DmcVote(DmcGpu, 0, 1);
+        KeReleaseSpinLock(&Gpu.Lock, irql);
     }
     ExReleaseFastMutex(&Gpu.Sequence);
     TraceLoggingWrite(SunxiTrace, "GpuLeaseRevoke",
-        TraceLoggingBoolean(leased, "WasLeased"),
+        TraceLoggingBoolean(leased || stillLeased, "WasLeased"),
         TraceLoggingBoolean(surprise, "Surprise"));
 }
 
@@ -877,7 +928,10 @@ NTSTATUS GpuQueryInterface(PIO_STACK_LOCATION stack)
     BOOLEAN v2 = version == SUNXI_GPU_POWER_INTERFACE_VERSION_2 && size >= sizeof(SUNXI_GPU_POWER_INTERFACE_V2);
     if (!out || (!v2 && (version != SUNXI_GPU_POWER_INTERFACE_VERSION || size < sizeof(*out))))
         return STATUS_INVALID_PARAMETER;
-    if (!Mapped())
+    ExAcquireFastMutex(&Gpu.Sequence);
+    BOOLEAN ready = Mapped() && !Gpu.Detaching;
+    ExReleaseFastMutex(&Gpu.Sequence);
+    if (!ready)
         return STATUS_DEVICE_NOT_READY;
     RtlZeroMemory(out, v2 ? sizeof(SUNXI_GPU_POWER_INTERFACE_V2) : sizeof(*out));
     if (v2) {

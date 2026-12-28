@@ -24,6 +24,7 @@ static NTSTATUS Activity(PVOID context, BOOLEAN busy, ULONG *hz)
 {
     KIRQL irql;
     if (context != &Npu || !hz) return STATUS_INVALID_PARAMETER;
+    *hz = 0;
     NTSTATUS status = STATUS_DEVICE_NOT_READY;
     KeAcquireSpinLock(&Npu.Lock,&irql);
     if (Npu.Reg) {
@@ -38,7 +39,7 @@ static NTSTATUS Activity(PVOID context, BOOLEAN busy, ULONG *hz)
             *hz = MediaOppHz(t,READ_REGISTER_ULONG(Npu.Reg));
             if (*hz == t->Hz[next]) {
                 Npu.Current = next;
-                DmcVote(DmcNpu,busy,1);
+                DmcVote(DmcNpu,busy ? 1u : 0u,1u);
                 status = STATUS_SUCCESS;
             } else status = STATUS_IO_DEVICE_ERROR;
         }
@@ -69,22 +70,31 @@ VOID PepNpuClockAttach(PDEVICE_OBJECT pdo, PCM_RESOURCE_LIST raw, PCM_RESOURCE_L
     Npu.Table = table;
     Npu.Current = table.Boot;
     Npu.Reg = reg;
+    Npu.Published = TRUE;
     KeReleaseSpinLock(&Npu.Lock,irql);
-    Npu.Published = NT_SUCCESS(IoSetDeviceInterfaceState(&Npu.Link,TRUE));
-    if (!Npu.Published) PepNpuClockDetach();
+    if (!NT_SUCCESS(IoSetDeviceInterfaceState(&Npu.Link,TRUE))) {
+        KeAcquireSpinLock(&Npu.Lock,&irql);
+        Npu.Published = FALSE;
+        KeReleaseSpinLock(&Npu.Lock,irql);
+        PepNpuClockDetach();
+    }
 }
 
 VOID PepNpuClockDetach(VOID)
 {
     if (!Npu.Ready) return;
-    if (Npu.Published) IoSetDeviceInterfaceState(&Npu.Link,FALSE);
-    Npu.Published = FALSE;
-    if (Npu.Link.Buffer) RtlFreeUnicodeString(&Npu.Link);
     KIRQL irql;
     KeAcquireSpinLock(&Npu.Lock,&irql);
+    BOOLEAN published = Npu.Published;
+    UNICODE_STRING link = Npu.Link;
     volatile ULONG *reg = Npu.Reg;
+    Npu.Published = FALSE;
+    RtlZeroMemory(&Npu.Link,sizeof(Npu.Link));
     Npu.Reg = NULL;
+    DmcVote(DmcNpu,0,1);
     KeReleaseSpinLock(&Npu.Lock,irql);
+    if (published) IoSetDeviceInterfaceState(&link,FALSE);
+    if (link.Buffer) RtlFreeUnicodeString(&link);
     if (reg) MmUnmapIoSpace((PVOID)reg,sizeof(ULONG));
 }
 
@@ -98,14 +108,23 @@ NTSTATUS PepNpuClockQuery(PIO_STACK_LOCATION stack)
     if (!type || !IsEqualGUID(type,&GUID_SUNXI_NPU_CLOCK)) return STATUS_NOT_SUPPORTED;
     if (!out || stack->Parameters.QueryInterface.Version != SUNXI_NPU_CLOCK_VERSION ||
         stack->Parameters.QueryInterface.Size < sizeof(*out)) return STATUS_INVALID_PARAMETER;
-    if (!Npu.Published) return STATUS_DEVICE_NOT_READY;
+    if (!Npu.Ready) return STATUS_DEVICE_NOT_READY;
+    KIRQL irql;
+    ULONG bootHz = 0;
+    BOOLEAN ready;
+    KeAcquireSpinLock(&Npu.Lock,&irql);
+    ready = Npu.Published && Npu.Reg != NULL;
+    if (ready)
+        bootHz = Npu.Table.Hz[Npu.Table.Boot];
+    KeReleaseSpinLock(&Npu.Lock,irql);
+    if (!ready) return STATUS_DEVICE_NOT_READY;
     RtlZeroMemory(out,sizeof(*out));
     out->Header.Size = sizeof(*out);
     out->Header.Version = SUNXI_NPU_CLOCK_VERSION;
     out->Header.Context = &Npu;
     out->Header.InterfaceReference = Ref;
     out->Header.InterfaceDereference = Unref;
-    out->BootHz = Npu.Table.Hz[Npu.Table.Boot];
+    out->BootHz = bootHz;
     out->Activity = Activity;
     Ref(&Npu);
     return STATUS_SUCCESS;

@@ -15,6 +15,7 @@ static struct {
     volatile ULONG *Clock;
     ULONG Hz[STATES], Div[STATES], HoldMs;
     HANDLE Worker;
+    KEVENT Gate;
     KEVENT Wake;
     volatile LONG Stop, Online, Vote[DmcClients];
 } Dmc;
@@ -186,7 +187,7 @@ out:
 VOID DmcVote(ULONG client, ULONG level, ULONG maximum)
 {
     if (client>=DmcClients || !maximum || level>maximum) return;
-    LONG vote=(LONG)((level*(STATES-1)+maximum-1)/maximum);
+    LONG vote=(LONG)(((ULONGLONG)level*(STATES-1)+maximum-1)/maximum);
     if (InterlockedExchange(&Dmc.Vote[client],vote)!=vote &&
         ReadAcquire(&Dmc.Online) && KeGetCurrentIrql()<=DISPATCH_LEVEL)
         KeSetEvent(&Dmc.Wake,IO_NO_INCREMENT,FALSE);
@@ -246,7 +247,7 @@ static BOOLEAN Change(ULONG id)
     TraceLoggingWrite(SunxiTrace,"DmcTransition",
         TraceLoggingUInt32(id,"Id"),TraceLoggingUInt32(Dmc.Hz[id],"RequestedHz"),
         TraceLoggingHexUInt64(result,"SmcResult"),TraceLoggingHexUInt32(clock,"Clock"),
-        TraceLoggingUInt64((end.QuadPart-start.QuadPart)*1000000ull/freq.QuadPart,"ElapsedUs"),
+        TraceLoggingUInt64(freq.QuadPart ? (end.QuadPart-start.QuadPart)*1000000ull/freq.QuadPart : 0,"ElapsedUs"),
         TraceLoggingBoolean(ok,"Verified"));
     return ok;
 }
@@ -315,43 +316,60 @@ static VOID Worker(PVOID unused)
         if (ReadAcquire(&Dmc.Stop)!=2 && (current || failed)) {
             ULONG actual=READ_REGISTER_ULONG(Dmc.Clock)&CLK_FIELDS;
             for (ULONG i=1; i<STATES; ++i)
-                if (actual==Dmc.Div[i]) (void)Change(0);
+                if (actual==Dmc.Div[i]) { (void)Change(0); break; }
         }
     }
     InterlockedExchange(&Dmc.Online,0);
     PsTerminateSystemThread(STATUS_SUCCESS);
 }
 
+VOID DmcInitialize(VOID)
+{
+    KeInitializeEvent(&Dmc.Gate,SynchronizationEvent,TRUE);
+    KeInitializeEvent(&Dmc.Wake,SynchronizationEvent,FALSE);
+}
+
 VOID DmcDetach(BOOLEAN surprise)
 {
-    if (!Dmc.Worker) return;
-    InterlockedExchange(&Dmc.Online,0);
-    InterlockedExchange(&Dmc.Stop,surprise?2:1);
-    KeSetEvent(&Dmc.Wake,IO_NO_INCREMENT,FALSE);
-    ZwWaitForSingleObject(Dmc.Worker,FALSE,NULL);
-    ZwClose(Dmc.Worker);
-    Dmc.Worker=NULL;
-    NsiRelease(surprise);
-    MmUnmapIoSpace((PVOID)Dmc.Clock,sizeof(ULONG));
-    Dmc.Clock=NULL;
+    KeWaitForSingleObject(&Dmc.Gate,Executive,KernelMode,FALSE,NULL);
+    if (Dmc.Worker) {
+        InterlockedExchange(&Dmc.Online,0);
+        InterlockedExchange(&Dmc.Stop,surprise?2:1);
+        KeSetEvent(&Dmc.Wake,IO_NO_INCREMENT,FALSE);
+        (void)ZwWaitForSingleObject(Dmc.Worker,FALSE,NULL);
+        ZwClose(Dmc.Worker);
+        Dmc.Worker=NULL;
+        NsiRelease(surprise);
+        MmUnmapIoSpace((PVOID)Dmc.Clock,sizeof(ULONG));
+        Dmc.Clock=NULL;
+    }
+    KeSetEvent(&Dmc.Gate,IO_NO_INCREMENT,FALSE);
 }
 
 VOID DmcAttach(PDEVICE_OBJECT pdo, PCM_RESOURCE_LIST raw, PCM_RESOURCE_LIST translated)
 {
+    OBJECT_ATTRIBUTES attributes;
+    KeWaitForSingleObject(&Dmc.Gate,Executive,KernelMode,FALSE,NULL);
     if (pdo) Dmc.Pdo=pdo;
     ULONG mode=0;
-    if (Dmc.Worker || !DmcParameter(L"DmcMode",&mode) || (mode!=1 && mode!=2) || !ReadStates(Dmc.Pdo)) return;
+    if (Dmc.Worker || !DmcParameter(L"DmcMode",&mode) || (mode!=1 && mode!=2) || !ReadStates(Dmc.Pdo))
+        goto out;
     Dmc.Clock=MediaMapRegister("sunxi,dmc-clock",Dmc.Pdo,raw,translated,PAGE_READONLY);
-    if (!Dmc.Clock) return;
+    if (!Dmc.Clock) goto out;
     if ((READ_REGISTER_ULONG(Dmc.Clock)&CLK_FIELDS)==Dmc.Div[0]) {
         if (mode==1) NsiAttach(raw,translated);
         Dmc.Stop=0;
-        KeInitializeEvent(&Dmc.Wake,SynchronizationEvent,FALSE);
+        KeClearEvent(&Dmc.Wake);
         InterlockedExchange(&Dmc.Online,1);
-        if (NT_SUCCESS(PsCreateSystemThread(&Dmc.Worker,SYNCHRONIZE,NULL,NULL,NULL,Worker,NULL))) return;
+        InitializeObjectAttributes(&attributes,NULL,OBJ_KERNEL_HANDLE,NULL,NULL);
+        if (NT_SUCCESS(PsCreateSystemThread(&Dmc.Worker,SYNCHRONIZE,&attributes,NULL,NULL,Worker,NULL)))
+            goto out;
+        Dmc.Worker=NULL;
         InterlockedExchange(&Dmc.Online,0);
         NsiRelease(FALSE);
     }
     MmUnmapIoSpace((PVOID)Dmc.Clock,sizeof(ULONG));
     Dmc.Clock=NULL;
+out:
+    KeSetEvent(&Dmc.Gate,IO_NO_INCREMENT,FALSE);
 }
