@@ -44,6 +44,7 @@ typedef struct _SUNXI_USB_ROLE_STATUS_OUT {
 typedef struct _SUNXI_ROLE_CTX {
     WDFDEVICE Device;
     WDFINTERRUPT Interrupt;
+    WDFSPINLOCK Lock;
     PUCHAR Regs;
     SIZE_T RegBytes;
     struct role_state State;
@@ -51,8 +52,39 @@ typedef struct _SUNXI_ROLE_CTX {
     URS_ROLE CurrentUrsRole;
     volatile LONG RoleChanges;
     BOOLEAN Mapped;
+    BOOLEAN InD0;
+    BOOLEAN IrqConnected;
+    BOOLEAN IrqActive;
 } SUNXI_ROLE_CTX;
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(SUNXI_ROLE_CTX, RoleCtx)
+
+static BOOLEAN RoleAcquireHwLock(SUNXI_ROLE_CTX *r)
+{
+    WdfSpinLockAcquire(r->Lock);
+    if (r->IrqActive && r->Interrupt) {
+        WdfInterruptAcquireLock(r->Interrupt);
+        return TRUE;
+    }
+    return FALSE;
+}
+
+static VOID RoleReleaseHwLock(SUNXI_ROLE_CTX *r, BOOLEAN lockedIrq)
+{
+    if (lockedIrq) {
+        WdfInterruptReleaseLock(r->Interrupt);
+    }
+    WdfSpinLockRelease(r->Lock);
+}
+
+static VOID RoleForceDetachedIscrLocked(SUNXI_ROLE_CTX *r)
+{
+    if (!r || !r->Mapped || !r->Regs) return;
+    ULONG v = READ_REGISTER_ULONG((volatile ULONG *)(r->Regs + SUNXI_USB_ISCR));
+    v &= ~(SUNXI_USB_ISCR_FORCE_ID_MASK | SUNXI_USB_ISCR_FORCE_VBUS_MASK |
+           SUNXI_USB_ISCR_DPDM_PULLUP_EN | SUNXI_USB_ISCR_IRQ_MASK);
+    v |= SUNXI_USB_ISCR_FORCE_ID_HIGH | SUNXI_USB_ISCR_FORCE_VBUS_LOW;
+    WRITE_REGISTER_ULONG((volatile ULONG *)(r->Regs + SUNXI_USB_ISCR), v);
+}
 
 static bool RoleSourceCb(void *ctx, bool on)
 {
@@ -72,7 +104,8 @@ static bool RoleSwitchCb(void *ctx, enum role target)
     ULONG v = READ_REGISTER_ULONG((volatile ULONG *)(r->Regs + SUNXI_USB_ISCR));
     v &= ~(SUNXI_USB_ISCR_FORCE_ID_MASK | SUNXI_USB_ISCR_FORCE_VBUS_MASK | SUNXI_USB_ISCR_IRQ_MASK);
     if (target == ROLE_HOST) {
-        v |= SUNXI_USB_ISCR_FORCE_ID_LOW | SUNXI_USB_ISCR_FORCE_VBUS_HIGH |
+        /* Leave VBUS forced low here; role_transition enables VBUS via RoleSourceCb after confirm */
+        v |= SUNXI_USB_ISCR_FORCE_ID_LOW | SUNXI_USB_ISCR_FORCE_VBUS_LOW |
              SUNXI_USB_ISCR_DPDM_PULLUP_EN | SUNXI_USB_ISCR_ID_PULLUP_EN;
     } else if (target == ROLE_DEVICE) {
         v |= SUNXI_USB_ISCR_FORCE_ID_HIGH | SUNXI_USB_ISCR_FORCE_VBUS_HIGH |
@@ -93,13 +126,33 @@ static bool RoleConfirmCb(void *ctx, enum role target)
         return (v & SUNXI_USB_ISCR_FORCE_ID_MASK) == SUNXI_USB_ISCR_FORCE_ID_LOW;
     }
     if (target == ROLE_DEVICE) {
-        return (v & SUNXI_USB_ISCR_FORCE_ID_MASK) == SUNXI_USB_ISCR_FORCE_ID_HIGH;
+        return ((v & SUNXI_USB_ISCR_FORCE_ID_MASK) == SUNXI_USB_ISCR_FORCE_ID_HIGH) &&
+               ((v & SUNXI_USB_ISCR_FORCE_VBUS_MASK) == SUNXI_USB_ISCR_FORCE_VBUS_HIGH);
     }
-    return true;
+    return ((v & SUNXI_USB_ISCR_FORCE_ID_MASK) == SUNXI_USB_ISCR_FORCE_ID_HIGH) &&
+           ((v & SUNXI_USB_ISCR_FORCE_VBUS_MASK) == SUNXI_USB_ISCR_FORCE_VBUS_LOW);
 }
 
 static EVT_WDF_INTERRUPT_ISR RoleIsr;
 static EVT_WDF_INTERRUPT_DPC RoleDpc;
+static EVT_WDF_INTERRUPT_ENABLE RoleIrqEnable;
+static EVT_WDF_INTERRUPT_DISABLE RoleIrqDisable;
+
+static NTSTATUS RoleIrqEnable(_In_ WDFINTERRUPT Interrupt, _In_ WDFDEVICE AssociatedDevice)
+{
+    UNREFERENCED_PARAMETER(Interrupt);
+    SUNXI_ROLE_CTX *r = RoleCtx(AssociatedDevice);
+    if (r) r->IrqConnected = TRUE;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS RoleIrqDisable(_In_ WDFINTERRUPT Interrupt, _In_ WDFDEVICE AssociatedDevice)
+{
+    UNREFERENCED_PARAMETER(Interrupt);
+    SUNXI_ROLE_CTX *r = RoleCtx(AssociatedDevice);
+    if (r) r->IrqConnected = FALSE;
+    return STATUS_SUCCESS;
+}
 
 static BOOLEAN RoleIsr(_In_ WDFINTERRUPT Interrupt, _In_ ULONG MessageID)
 {
@@ -117,14 +170,23 @@ static VOID RoleDpc(_In_ WDFINTERRUPT Interrupt, _In_ WDFOBJECT AssociatedObject
 {
     UNREFERENCED_PARAMETER(Interrupt);
     SUNXI_ROLE_CTX *r = RoleCtx(AssociatedObject);
-    if (!r || !r->Mapped || !r->Regs) return;
-    ULONG v = READ_REGISTER_ULONG((volatile ULONG *)(r->Regs + SUNXI_USB_ISCR));
+    if (!r) return;
+
+    ULONG v = 0u;
+    BOOLEAN lockedIrq = RoleAcquireHwLock(r);
+    BOOLEAN active = (r->Mapped && r->Regs && r->InD0);
+    if (active) {
+        v = READ_REGISTER_ULONG((volatile ULONG *)(r->Regs + SUNXI_USB_ISCR));
+    }
+    RoleReleaseHwLock(r, lockedIrq);
+    if (!active) return;
+
     if ((v & SUNXI_USB_ISCR_ID_STAT) == 0u) {
         UrsReportHardwareEvent(r->Device, UrsHardwareEventIdGround);
     } else if (v & SUNXI_USB_ISCR_VBUS_STAT) {
         UrsReportHardwareEvent(r->Device, UrsHardwareEventIdFloat);
     } else {
-        UrsReportHardwareEvent(r->Device, UrsHardwareEventNone);
+        UrsReportHardwareEvent(r->Device, UrsHardwareEventDetach);
     }
 }
 
@@ -147,6 +209,7 @@ static VOID RoleIoControl(
         SUNXI_USB_ROLE_STATUS_OUT *out = NULL;
         status = WdfRequestRetrieveOutputBuffer(Request, sizeof(*out), (PVOID *)&out, NULL);
         if (NT_SUCCESS(status)) {
+            BOOLEAN lockedIrq = RoleAcquireHwLock(r);
             ULONG raw = (r->Mapped && r->Regs)
                 ? READ_REGISTER_ULONG((volatile ULONG *)(r->Regs + SUNXI_USB_ISCR)) : 0u;
             out->CurrentRole = (ULONG)r->CurrentUrsRole;
@@ -154,18 +217,24 @@ static VOID RoleIoControl(
             out->IdPinHigh = (raw & SUNXI_USB_ISCR_ID_STAT) ? 1u : 0u;
             out->VbusValid = (raw & SUNXI_USB_ISCR_VBUS_STAT) ? 1u : 0u;
             out->RoleChanges = (ULONG)InterlockedCompareExchange(&r->RoleChanges, 0, 0);
+            RoleReleaseHwLock(r, lockedIrq);
             info = sizeof(*out);
         }
     } else if (IoControlCode == IOCTL_SUNXI_USB_ROLE_OVERRIDE) {
         PULONG desired = NULL;
         status = WdfRequestRetrieveInputBuffer(Request, sizeof(ULONG), (PVOID *)&desired, NULL);
         if (NT_SUCCESS(status)) {
-            if (*desired == 1u) {
+            WdfSpinLockAcquire(r->Lock);
+            BOOLEAN inD0 = r->InD0;
+            WdfSpinLockRelease(r->Lock);
+            if (!inD0) {
+                status = STATUS_DEVICE_NOT_READY;
+            } else if (*desired == 1u) {
                 UrsReportHardwareEvent(r->Device, UrsHardwareEventIdGround);
             } else if (*desired == 2u) {
                 UrsReportHardwareEvent(r->Device, UrsHardwareEventIdFloat);
             } else if (*desired == 0u) {
-                UrsReportHardwareEvent(r->Device, UrsHardwareEventNone);
+                UrsReportHardwareEvent(r->Device, UrsHardwareEventDetach);
             } else {
                 status = STATUS_INVALID_PARAMETER;
             }
@@ -180,6 +249,8 @@ static EVT_WDF_DRIVER_DEVICE_ADD RoleAdd;
 static EVT_WDF_DEVICE_PREPARE_HARDWARE RolePrepare;
 static EVT_WDF_DEVICE_RELEASE_HARDWARE RoleRelease;
 static EVT_WDF_DEVICE_D0_ENTRY RoleD0Entry;
+static EVT_WDF_DEVICE_D0_ENTRY_POST_INTERRUPTS_ENABLED RoleD0PostIrq;
+static EVT_WDF_DEVICE_D0_EXIT_PRE_INTERRUPTS_DISABLED RoleD0PreIrq;
 static EVT_WDF_DEVICE_D0_EXIT RoleD0Exit;
 static EVT_URS_SET_ROLE RoleSet;
 static EVT_URS_DEVICE_FILTER_RESOURCE_REQUIREMENTS RoleFilter;
@@ -237,13 +308,21 @@ static NTSTATUS RoleSet(WDFDEVICE device, URS_ROLE role)
     else if (role == UrsRoleNone) target = ROLE_DETACHED;
     else return STATUS_INVALID_PARAMETER;
 
-    struct role_io io = { r, RoleSourceCb, RoleSwitchCb, RoleConfirmCb };
-    if (!role_transition(&r->State, &r->Contract, &io, target)) {
-        return STATUS_DEVICE_NOT_READY;
+    NTSTATUS st = STATUS_SUCCESS;
+    BOOLEAN lockedIrq = RoleAcquireHwLock(r);
+    if (role != UrsRoleNone && !r->InD0) {
+        st = STATUS_DEVICE_NOT_READY;
+    } else {
+        struct role_io io = { r, RoleSourceCb, RoleSwitchCb, RoleConfirmCb };
+        if (!role_transition(&r->State, &r->Contract, &io, target)) {
+            st = STATUS_DEVICE_NOT_READY;
+        } else {
+            r->CurrentUrsRole = role;
+            InterlockedIncrement(&r->RoleChanges);
+        }
     }
-    r->CurrentUrsRole = role;
-    InterlockedIncrement(&r->RoleChanges);
-    return STATUS_SUCCESS;
+    RoleReleaseHwLock(r, lockedIrq);
+    return st;
 }
 
 _Use_decl_annotations_
@@ -261,19 +340,27 @@ static NTSTATUS RolePrepare(WDFDEVICE device, WDFCMRESLIST raw, WDFCMRESLIST tra
         }
     }
 
+    PUCHAR regs = NULL;
+    SIZE_T regBytes = 0u;
     if (phyMem) {
-        r->Regs = (PUCHAR)MmMapIoSpaceEx(phyMem->u.Memory.Start, phyMem->u.Memory.Length, PAGE_READWRITE | PAGE_NOCACHE);
-        if (!r->Regs) return STATUS_INSUFFICIENT_RESOURCES;
-        r->RegBytes = phyMem->u.Memory.Length;
-        r->Mapped = TRUE;
+        regs = (PUCHAR)MmMapIoSpaceEx(phyMem->u.Memory.Start, phyMem->u.Memory.Length, PAGE_READWRITE | PAGE_NOCACHE);
+        if (!regs) return STATUS_INSUFFICIENT_RESOURCES;
+        regBytes = phyMem->u.Memory.Length;
     }
 
+    WdfSpinLockAcquire(r->Lock);
+    r->Regs = regs;
+    r->RegBytes = regBytes;
+    r->Mapped = (regs != NULL) ? TRUE : FALSE;
+    r->CurrentUrsRole = UrsRoleNone;
+    role_state_reset(&r->State);
     r->Contract.released = true;
     r->Contract.id_valid = true;
     r->Contract.vbus_owned = true;
     r->Contract.external_vbus_absent = true;
     r->Contract.dbg_reserved = false;
     r->Contract.tcpc_owned = false;
+    WdfSpinLockRelease(r->Lock);
     return STATUS_SUCCESS;
 }
 
@@ -282,11 +369,29 @@ static NTSTATUS RoleRelease(WDFDEVICE device, WDFCMRESLIST translated)
 {
     UNREFERENCED_PARAMETER(translated);
     SUNXI_ROLE_CTX *r = RoleCtx(device);
+    PUCHAR regs = NULL;
+    SIZE_T regBytes = 0u;
+
+    WdfSpinLockAcquire(r->Lock);
     if (r->Mapped && r->Regs) {
-        MmUnmapIoSpace(r->Regs, r->RegBytes);
+        struct role_io io = { r, RoleSourceCb, RoleSwitchCb, RoleConfirmCb };
+        (void)role_transition(&r->State, &r->Contract, &io, ROLE_DETACHED);
+        /* Always force safe detached ISCR even if fault/unknown was latched */
+        RoleForceDetachedIscrLocked(r);
+        regs = r->Regs;
+        regBytes = r->RegBytes;
         r->Regs = NULL;
         r->RegBytes = 0u;
         r->Mapped = FALSE;
+    }
+    r->InD0 = FALSE;
+    r->IrqActive = FALSE;
+    r->CurrentUrsRole = UrsRoleNone;
+    role_state_reset(&r->State);
+    WdfSpinLockRelease(r->Lock);
+
+    if (regs) {
+        MmUnmapIoSpace(regs, regBytes);
     }
     return STATUS_SUCCESS;
 }
@@ -296,16 +401,48 @@ static NTSTATUS RoleD0Entry(WDFDEVICE device, WDF_POWER_DEVICE_STATE previous)
 {
     UNREFERENCED_PARAMETER(previous);
     SUNXI_ROLE_CTX *r = RoleCtx(device);
+    URS_HARDWARE_EVENT ev = UrsHardwareEventDetach;
+
+    WdfSpinLockAcquire(r->Lock);
+    r->InD0 = TRUE;
+    role_state_reset(&r->State);
     if (r->Mapped && r->Regs) {
         ULONG v = READ_REGISTER_ULONG((volatile ULONG *)(r->Regs + SUNXI_USB_ISCR));
-        if ((v & SUNXI_USB_ISCR_ID_STAT) != 0u && (v & SUNXI_USB_ISCR_VBUS_STAT) != 0u) {
-            UrsReportHardwareEvent(device, UrsHardwareEventIdFloat);
-            r->CurrentUrsRole = UrsRoleFunction;
-            return STATUS_SUCCESS;
+        if ((v & SUNXI_USB_ISCR_ID_STAT) == 0u) {
+            ev = UrsHardwareEventIdGround;
+        } else if ((v & SUNXI_USB_ISCR_VBUS_STAT) != 0u) {
+            ev = UrsHardwareEventIdFloat;
+        } else {
+            ev = UrsHardwareEventDetach;
         }
+    } else {
+        ev = UrsHardwareEventIdGround;
     }
-    UrsReportHardwareEvent(device, UrsHardwareEventIdGround);
-    r->CurrentUrsRole = UrsRoleHost;
+    WdfSpinLockRelease(r->Lock);
+
+    UrsReportHardwareEvent(device, ev);
+    return STATUS_SUCCESS;
+}
+
+_Use_decl_annotations_
+static NTSTATUS RoleD0PostIrq(WDFDEVICE device, WDF_POWER_DEVICE_STATE previous)
+{
+    UNREFERENCED_PARAMETER(previous);
+    SUNXI_ROLE_CTX *r = RoleCtx(device);
+    WdfSpinLockAcquire(r->Lock);
+    r->IrqActive = (r->Interrupt != NULL && r->IrqConnected) ? TRUE : FALSE;
+    WdfSpinLockRelease(r->Lock);
+    return STATUS_SUCCESS;
+}
+
+_Use_decl_annotations_
+static NTSTATUS RoleD0PreIrq(WDFDEVICE device, WDF_POWER_DEVICE_STATE target)
+{
+    UNREFERENCED_PARAMETER(target);
+    SUNXI_ROLE_CTX *r = RoleCtx(device);
+    WdfSpinLockAcquire(r->Lock);
+    r->IrqActive = FALSE;
+    WdfSpinLockRelease(r->Lock);
     return STATUS_SUCCESS;
 }
 
@@ -314,10 +451,22 @@ static NTSTATUS RoleD0Exit(WDFDEVICE device, WDF_POWER_DEVICE_STATE target)
 {
     UNREFERENCED_PARAMETER(target);
     SUNXI_ROLE_CTX *r = RoleCtx(device);
+    WdfSpinLockAcquire(r->Lock);
+    r->InD0 = FALSE;
+    r->IrqActive = FALSE;
+    WdfSpinLockRelease(r->Lock);
+
+    UrsReportHardwareEvent(device, UrsHardwareEventDetach);
+
+    WdfSpinLockAcquire(r->Lock);
     if (r->Mapped && r->Regs) {
         struct role_io io = { r, RoleSourceCb, RoleSwitchCb, RoleConfirmCb };
         (void)role_transition(&r->State, &r->Contract, &io, ROLE_DETACHED);
+        /* Always force safe detached ISCR even if fault/unknown was latched */
+        RoleForceDetachedIscrLocked(r);
     }
+    r->CurrentUrsRole = UrsRoleNone;
+    WdfSpinLockRelease(r->Lock);
     return STATUS_SUCCESS;
 }
 
@@ -338,6 +487,8 @@ static NTSTATUS RoleAdd(WDFDRIVER driver, PWDFDEVICE_INIT init)
     callbacks.EvtDevicePrepareHardware = RolePrepare;
     callbacks.EvtDeviceReleaseHardware = RoleRelease;
     callbacks.EvtDeviceD0Entry = RoleD0Entry;
+    callbacks.EvtDeviceD0EntryPostInterruptsEnabled = RoleD0PostIrq;
+    callbacks.EvtDeviceD0ExitPreInterruptsDisabled = RoleD0PreIrq;
     callbacks.EvtDeviceD0Exit = RoleD0Exit;
     WdfDeviceInitSetPnpPowerEventCallbacks(init, &callbacks);
 
@@ -348,20 +499,33 @@ static NTSTATUS RoleAdd(WDFDRIVER driver, PWDFDEVICE_INIT init)
     SUNXI_ROLE_CTX *r = RoleCtx(device);
     RtlZeroMemory(r, sizeof(*r));
     r->Device = device;
+    r->CurrentUrsRole = UrsRoleNone;
+
+    status = WdfSpinLockCreate(WDF_NO_OBJECT_ATTRIBUTES, &r->Lock);
+    if (!NT_SUCCESS(status)) return status;
+
+    URS_CONFIG_INIT(&config, UrsHostInterfaceTypeXhci, RoleFilter);
+    config.EvtUrsSetRole = RoleSet;
+    status = UrsDeviceInitialize(device, &config);
+    if (!NT_SUCCESS(status)) return status;
+
+    UrsSetHardwareEventSupport(device, TRUE);
 
     WDF_INTERRUPT_CONFIG icfg;
     WDF_INTERRUPT_CONFIG_INIT(&icfg, RoleIsr, RoleDpc);
-    (void)WdfInterruptCreate(device, &icfg, WDF_NO_OBJECT_ATTRIBUTES, &r->Interrupt);
+    icfg.EvtInterruptEnable = RoleIrqEnable;
+    icfg.EvtInterruptDisable = RoleIrqDisable;
+    if (!NT_SUCCESS(WdfInterruptCreate(device, &icfg, WDF_NO_OBJECT_ATTRIBUTES, &r->Interrupt))) {
+        r->Interrupt = NULL;
+    }
 
     WDF_IO_QUEUE_CONFIG qcfg;
     WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&qcfg, WdfIoQueueDispatchSequential);
     qcfg.EvtIoDeviceControl = RoleIoControl;
-    (void)WdfIoQueueCreate(device, &qcfg, WDF_NO_OBJECT_ATTRIBUTES, WDF_NO_HANDLE);
-    (void)WdfDeviceCreateDeviceInterface(device, &GUID_DEVINTERFACE_SUNXI_USB_ROLE, NULL);
+    status = WdfIoQueueCreate(device, &qcfg, WDF_NO_OBJECT_ATTRIBUTES, WDF_NO_HANDLE);
+    if (!NT_SUCCESS(status)) return status;
 
-    URS_CONFIG_INIT(&config, UrsHostInterfaceTypeXhci, RoleFilter);
-    config.EvtUrsSetRole = RoleSet;
-    return UrsDeviceInitialize(device, &config);
+    return WdfDeviceCreateDeviceInterface(device, &GUID_DEVINTERFACE_SUNXI_USB_ROLE, NULL);
 }
 
 NTSTATUS DriverEntry(PDRIVER_OBJECT driver, PUNICODE_STRING path)
