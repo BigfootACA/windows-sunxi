@@ -25,3 +25,4 @@ Legend: ✅ Board-verified · 🟡 Build-only / Partial · 🚧 In progress · �
 ## Known Limitations & Notes
 
 - End-to-end USB-C DP video output and USB3 SuperSpeed link debugging remain in progress.
+- `13.46.21.606` (host-verified with C/Python tests and ARM64 WDK `10.0.28000.0` build; A7Z Type-C hardware re-verification pending): extracts portable `tcpci_logic` and `dp_alt_logic`, hardens I2C recovery, async bounds, VBUS rollback, global PLDR reset budget, `ALERT_MASK`/`FAULT` W1C gating, and DP orientation handling.

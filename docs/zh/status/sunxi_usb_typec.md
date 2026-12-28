@@ -25,3 +25,4 @@
 ## 已知限制与备注
 
 - USB-C DP Alt 端到端视频输出及 USB3 SS 链路调试待继续推进。
+- `13.46.21.606`（已通过宿主机 C/Python 单测与 ARM64 WDK `10.0.28000.0` 构建；A7Z Type-C 端口实机复测待补）：拆出可移植的 `tcpci_logic` 与 `dp_alt_logic`，加固 I2C 恢复、异步边界、VBUS 回滚、全局 PLDR 复位预算、`ALERT_MASK`/`FAULT` W1C 门控与 DP 正反插方向处理。
